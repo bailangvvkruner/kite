@@ -126,7 +126,7 @@ impl Value {
     }
 
     /// This value as one read from a document.
-    fn from_yaml(yaml: &serde_yaml::Value) -> Value {
+    pub fn from_yaml(yaml: &serde_yaml::Value) -> Value {
         match yaml {
             serde_yaml::Value::Null => Value::Null,
             serde_yaml::Value::Bool(flag) => Value::Flag(*flag),
@@ -173,8 +173,12 @@ struct Look {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Quote {
-    /// Nothing in particular: the value decides.
+    /// Nothing in particular: the value decides, the way a document with no such
+    /// key would.
     Free,
+    /// The file wrote this value bare, so a replacement is bare too unless it
+    /// would read as something else.
+    Plain,
     Single,
     Double,
 }
@@ -742,7 +746,7 @@ fn quote_of(text: &str) -> Quote {
     match text.chars().next() {
         Some('\'') => Quote::Single,
         Some('"') => Quote::Double,
-        _ => Quote::Free,
+        _ => Quote::Plain,
     }
 }
 
@@ -775,6 +779,12 @@ fn comment_of(rest: &str) -> String {
     String::new()
 }
 
+/// One `key: value` entry, at column zero, as the lines it is written on, for a
+/// document that has no such key yet: what a new file's front matter is built of.
+pub(crate) fn value_lines(key: &str, value: &Value) -> Vec<String> {
+    emit_pair(key, value, Look::FREE, "")
+}
+
 /// One `key: value` entry, at column zero, as the lines it is written on.
 fn emit_pair(key: &str, value: &Value, look: Look, comment: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -804,7 +814,7 @@ fn emit_entry(
         Value::List(items) if look.flow || items.is_empty() => {
             out.push(format!(
                 "{pad}{key}: [{}]{}",
-                flow_items(items),
+                flow_items(items, look.quote),
                 beside(comment)
             ));
         }
@@ -838,8 +848,7 @@ fn emit_entry(
 }
 
 /// The body of a literal block, one line each, indented past its key.
-fn emit_block_lines(out: &mut Vec<String>, body: &[&str], indent: usize) {
-    let pad = " ".repeat(indent);
+fn emit_block_lines(out: &mut Vec<String>, body: &[&str], indent: usize) {    let pad = " ".repeat(indent);
     for line in body {
         out.push(match line.is_empty() {
             true => String::new(),
@@ -849,10 +858,13 @@ fn emit_block_lines(out: &mut Vec<String>, body: &[&str], indent: usize) {
 }
 
 /// A list on one line, each item as the list's own style writes one.
-fn flow_items(items: &[Value]) -> String {
+fn flow_items(items: &[Value], quote: Quote) -> String {
     let body: Vec<String> = items
         .iter()
-        .map(|item| scalar_text(item, Quote::Free))
+        .map(|item| match item {
+            Value::Text(text) => text_scalar_in(text, quote, true),
+            other => scalar_text(other, quote),
+        })
         .collect();
     body.join(", ")
 }
@@ -905,13 +917,33 @@ fn scalar_text(value: &Value, quote: Quote) -> String {
 /// Text as YAML writes it: bare when it can be, in the file's own quotes when it
 /// was quoted, and in single quotes when it holds something a bare word may not.
 fn text_scalar(text: &str, quote: Quote) -> String {
+    text_scalar_in(text, quote, false)
+}
+
+/// [`text_scalar`] where `flow` says the value sits on a line of its own or
+/// between brackets, which allows less to be written bare.
+fn text_scalar_in(text: &str, quote: Quote, flow: bool) -> String {
     match quote {
         Quote::Double => double_quoted(text),
         Quote::Single if quotable(text) => single_quoted(text),
-        // A word that would be read as a flag, a count or a date is forced back
-        // into a string with the quotes that leave nothing to guess.
-        _ if resolves_to_something_else(text) => double_quoted(text),
-        _ if plain(text) => text.to_owned(),
+        // A value the file wrote bare stays bare: it already reads as a string,
+        // and quoting it now would be a change nobody asked for. Only what would
+        // read as nothing, a count, a flag or a date is forced back into quotes,
+        // which is what Go's writer does with a value whose style it did not
+        // choose.
+        Quote::Plain if resolves_to_something_else(text) => double_quoted(text),
+        Quote::Plain if plain(text, flow) => text.to_owned(),
+        Quote::Plain if quotable(text) => single_quoted(text),
+        // A value the document does not have yet is written by the writer's own
+        // rules, which also quote the words YAML 1.1 reads as flags, and the base
+        // 60 numbers it reads as counts: a front matter file is read by such
+        // readers often enough (Hugo and Hexo both are) that the quotes have to
+        // be there.
+        Quote::Free if resolves_to_something_else(text) || is_old_form(text) => {
+            double_quoted(text)
+        }
+        Quote::Free if plain(text, flow) => text.to_owned(),
+        _ if plain(text, flow) => text.to_owned(),
         _ if quotable(text) => single_quoted(text),
         _ => double_quoted(text),
     }
@@ -956,7 +988,7 @@ fn quotable(text: &str) -> bool {
 
 /// Whether text can be written bare, as the YAML writer decides it: nothing
 /// ambiguous, nothing a reader would fold, nothing that reads as another type.
-fn plain(text: &str) -> bool {
+fn plain(text: &str, flow: bool) -> bool {
     if text.is_empty() || !quotable(text) {
         return false;
     }
@@ -975,8 +1007,16 @@ fn plain(text: &str) -> bool {
     for (at, ch) in text.char_indices() {
         match ch {
             // A colon is only punctuation when a space or the end follows it,
-            // and a hash only starts a comment after a space.
-            ':' if text[at + 1..].is_empty() || text[at + 1..].starts_with(' ') => return false,
+            // and a hash only starts a comment after a space. Between brackets
+            // a colon is punctuation wherever it sits, which is why a keyword
+            // of `1:30` is written in quotes there and bare on its own line.
+            ':' if flow
+                || text[at + 1..].is_empty()
+                || text[at + 1..].starts_with(' ') =>
+            {
+                return false
+            }
+            ',' | '[' | ']' | '{' | '}' if flow => return false,
             '#' if at > 0 && text[..at].ends_with(' ') => return false,
             _ => {}
         }
@@ -992,6 +1032,54 @@ fn resolves_to_something_else(text: &str) -> bool {
         || matches!(text, "true" | "True" | "TRUE" | "false" | "False" | "FALSE")
         || is_number(text)
         || is_timestamp(text)
+}
+
+/// Whether text reads as something else to a reader that predates the current
+/// spec: a flag, or a base 60 number.
+///
+/// Go quotes these only when it chooses the style itself, which is what a value
+/// the document does not have yet gets. A value the file already wrote bare is
+/// left as the file had it, so the two cases are separate rules rather than one.
+fn is_old_form(text: &str) -> bool {
+    matches!(
+        text,
+        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" | "n" | "N" | "no" | "No"
+            | "NO" | "off" | "Off" | "OFF"
+    ) || is_base60(text)
+}
+
+/// Whether text is YAML 1.1 base 60 notation: digits, then one or more `:` groups
+/// of at most two digits whose first is below six.
+fn is_base60(text: &str) -> bool {
+    let body = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let body = match body.split_once('.') {
+        Some((head, tail)) => match tail.chars().all(|ch| ch.is_ascii_digit() || ch == '_') {
+            true => head,
+            false => return false,
+        },
+        None => body,
+    };
+    let mut parts = body.split(':');
+    let first = parts.next().unwrap_or("");
+    if !first.starts_with(|ch: char| ch.is_ascii_digit())
+        || !first.chars().all(|ch| ch.is_ascii_digit() || ch == '_')
+    {
+        return false;
+    }
+    let mut groups = 0;
+    for part in parts {
+        let digits: Vec<char> = part.chars().collect();
+        let below_sixty = match digits.len() {
+            1 => digits[0].is_ascii_digit(),
+            2 => digits[0].is_ascii_digit() && digits[0] < '6' && digits[1].is_ascii_digit(),
+            _ => false,
+        };
+        if !below_sixty {
+            return false;
+        }
+        groups += 1;
+    }
+    groups > 0
 }
 
 fn is_number(text: &str) -> bool {
@@ -1138,6 +1226,13 @@ mod tests {
             ("中文", "site:\n  title: 中文\n"),
             ("a#b", "site:\n  title: a#b\n"),
             ("yes", "site:\n  title: yes\n"),
+            // A file that wrote these bare keeps them bare; they are quoted only
+            // where the writer itself picks the style, which is a key the file
+            // does not have yet (see `a_new_key_is_written_by_the_writers_rules`).
+            ("on", "site:\n  title: on\n"),
+            ("1:30", "site:\n  title: 1:30\n"),
+            ("0x1f", "site:\n  title: \"0x1f\"\n"),
+            ("12e3", "site:\n  title: \"12e3\"\n"),
         ] {
             assert_eq!(
                 edited("site:\n  title: seed\n", &["site"], "title", Some(&text(written))),
@@ -1175,6 +1270,48 @@ mod tests {
                 Some(&text("U"))
             ),
             "site:\n  title: U # the note\n"
+        );
+    }
+
+    #[test]
+    fn a_new_key_is_written_by_the_writers_rules() {
+        // A key the document does not have yet gets the style Go's writer picks,
+        // which also quotes the words a YAML 1.1 reader would take for flags and
+        // the base 60 numbers it would take for counts.
+        for (written, expected) in [
+            ("yes", "title: \"yes\""),
+            ("on", "title: \"on\""),
+            ("1:30", "title: \"1:30\""),
+            ("10", "title: \"10\""),
+            ("plain", "title: plain"),
+            ("a#b", "title: a#b"),
+        ] {
+            let line = value_lines("title", &text(written)).join("\n");
+            assert_eq!(line, expected, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_list_on_one_line_quotes_a_colon_where_a_bare_word_may_not_hold_one() {
+        // Between brackets a colon is punctuation wherever it sits, so `1:30` is
+        // quoted there and bare on a line of its own.
+        assert_eq!(
+            edited(
+                "site:\n  keywords: [a, b]\n",
+                &["site"],
+                "keywords",
+                Some(&words(&["1:30", "on"]))
+            ),
+            "site:\n  keywords: ['1:30', on]\n"
+        );
+        assert_eq!(
+            edited(
+                "site:\n  keywords:\n    - a\n    - b\n",
+                &["site"],
+                "keywords",
+                Some(&words(&["1:30", "on"]))
+            ),
+            "site:\n  keywords:\n    - 1:30\n    - on\n"
         );
     }
 

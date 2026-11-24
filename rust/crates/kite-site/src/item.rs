@@ -55,6 +55,12 @@ pub struct Item {
     pub created_at: i64,
     pub updated_at: i64,
     pub published_at: Option<i64>,
+    /// The fraction of a second `published_at` names, in nanoseconds.
+    ///
+    /// The index keeps whole seconds; the fraction is kept so that a file
+    /// written back says what it was given, which is what the Go side's
+    /// `time.Time` does. Zero for an instant that names none.
+    pub published_at_nanos: u32,
     pub deleted_at: Option<i64>,
     pub body: String,
     /// The source bytes' own hash, so that a change shows up in the index
@@ -88,6 +94,7 @@ pub fn decode(kind: &Kind, locator: &str, path: &str, data: &[u8]) -> Result<Ite
     if updated_at == 0 {
         updated_at = created_at;
     }
+    let published = first_stamp(&doc, &["published_at", LEGACY_DATE]);
 
     Ok(Item {
         path: path.to_owned(),
@@ -103,15 +110,33 @@ pub fn decode(kind: &Kind, locator: &str, path: &str, data: &[u8]) -> Result<Ite
         meta: decode_meta(&doc, kind),
         created_at,
         updated_at,
-        published_at: first_time(&doc, &["published_at", LEGACY_DATE]).into_non_zero(),
+        published_at: published.map(|(unix, _)| unix),
+        published_at_nanos: published.map_or(0, |(_, nanos)| nanos),
         deleted_at: first_time(&doc, &["deleted_at"]).into_non_zero(),
-        body: doc
-            .body()
-            .trim_end_matches(['\r', '\n'])
-            .trim_start_matches(['\r', '\n'])
-            .to_owned(),
+        body: body_of(doc.body()),
         revision: revision(data),
     })
+}
+
+/// The body as the Go side reads one: a document is lines, and a line carries
+/// no line ending of its own.
+///
+/// The region's line ending is the one its *first* line ends with. A file Kite
+/// laid out begins that region with the blank line after the front matter, so
+/// the ending is the writer's and a body pasted from Windows is read back with
+/// plain newlines. A region that starts with text -- a file with no front
+/// matter, or one whose body begins on the closing delimiter's next line --
+/// keeps the ending it spells, carriage returns and all.
+fn body_of(region: &str) -> String {
+    let eol = match region.find('\n') {
+        Some(at) if at > 0 && region.as_bytes()[at - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    };
+    let lines: Vec<&str> = region
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    lines.join(eol).trim_matches(['\r', '\n']).to_owned()
 }
 
 /// `sha256:` and the digest, which is what the Go side derives from the same
@@ -225,6 +250,21 @@ fn first_time(doc: &Document, keys: &[&str]) -> i64 {
         }
     }
     0
+}
+
+/// The first of `keys` that names an instant, with the fraction of a second it
+/// names: the same key [`first_time`] would take, read for both parts at once so
+/// that a file written back says what it was given.
+fn first_stamp(doc: &Document, keys: &[&str]) -> Option<(i64, u32)> {
+    for key in keys {
+        let Some(Value::String(text)) = doc.get(key) else {
+            continue;
+        };
+        if let Some(seconds) = time::parse(text) {
+            return Some((seconds, time::fraction(text)));
+        }
+    }
+    None
 }
 
 fn value_time(value: &Value) -> Option<i64> {
@@ -367,6 +407,26 @@ mod tests {
     fn the_body_is_trimmed_of_the_blank_lines_around_it() {
         let item = decode_text(&post(), "content/posts/a", "---\nid: a\n---\n\nHello\n\n");
         assert_eq!(item.body, "Hello");
+    }
+
+    #[test]
+    fn a_body_pasted_from_windows_is_read_back_with_plain_newlines() {
+        // The blank line after the front matter ends the region's first line, so
+        // the region's ending is the writer's.
+        let item = decode_text(
+            &post(),
+            "content/posts/a",
+            "---\nid: a\n---\n\none\r\ntwo\r\n",
+        );
+        assert_eq!(item.body, "one\ntwo");
+    }
+
+    #[test]
+    fn a_file_with_no_front_matter_keeps_the_line_endings_it_spells() {
+        let item = decode_text(&post(), "content/posts/a", "one\r\ntwo\r\n");
+        assert_eq!(item.body, "one\r\ntwo");
+        let item = decode_text(&post(), "content/posts/a", "one\ntwo\n");
+        assert_eq!(item.body, "one\ntwo");
     }
 
     #[test]

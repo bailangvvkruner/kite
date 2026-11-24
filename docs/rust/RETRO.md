@@ -1252,4 +1252,61 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **`sameRecorded` 抽出来后，旧测试的报错头从“路径”变成“方法 + 路径”**：读日志时别把它当成新失败。
 
 
+---
+
+## S21 主干：`POST /contents` —— 第一条“建东西”的写
+
+**做了什么**
+
+- `kite-site` 四个构建块：`paths.rs`（slugify/locator/source path）、`codec.rs`（`encode_new` 的键序 + 两层引号 + meta 键序）、
+  `time.rs`（小数秒/RFC3339 文本/civil 日期）、`yaml.rs`（`Quote::Plain|Free`、`plain(text,flow)`）、
+  `item.rs`（`published_at_nanos`、`body_of`）。
+- `kite-cli/src/create.rs`（新，~660 行/10 单测）：六道门的顺序 = Go，settle（typed slug/重名后缀/首放 folder）、
+  服务端铸 ULID、`encode_new`+`write_atomically`、**读回落盘文件**再答 201。
+- 对拍 `internal/serve/create_parity_test.go`（~430 行/3 测试）：16 条创建 + 7 条拒收 + 只读，**比答案也比整棵内容树**。
+
+**哪里判断错了**
+
+1. **最先错的是“行尾该在哪一层归一化”**。CRLF 那条一上来就红（Go `one\ntwo` / Rust `one\r\ntwo`），
+   我的第一反应是去改**写盘**（`layout_body` 里把 `\r\n` 换掉）——那是错的：Go 把 `\r\n` 原样写进文件，
+   归一化在**读**（`frontmatter.Parse` 按区域首行定 `eol`，`joinLines` 逐行去尾 `\r`）。
+   而“改写入”这个错误恰好是**能红的**（文件字节不对），所以反证把它抓了：**答案相等、文件不等**。
+   这是整个 S21 里最典型的一课：**两张脸（应答 / 磁盘）都要看**。
+2. **以为“两边都算对”就没事**：早一点的版本只比应答+文件，没有“每侧对自己负责”的断言。
+   后来加上后，ETag 的反证报的是“你的 revision 不是你写的字节的摘要”，而不是“两个字符串不等”——
+   同一份红，后者能让人多花一小时。
+3. **以为 `%s` 打出来的两个文件能看出差**。CRLF 那个文件用 `%s` 打出来**一模一样**；
+   加 `differ()`（首个不同字节位置 + 两侧 `%q` 窗口）才看见那个 `\r`。
+4. **以为 e2e 红数不动就是没进展**（第三次）。但解开 trace 读 `*.network`：编辑器那一屏的
+   `POST /contents` 已经 **201**、`POST /wordcount` 已经 **200**；剩下的 501 是 `/account`、`/publish`、
+   `/contents/{id}/media`。**红名单一模一样，红的原因全换了**。
+5. **测试自己的错也占了一半时间**：`before` 快照是在 setup 那次创建**之前**拍的，于是“拒收后树不对”
+   其实是 setup 写的文件；拒收断言直接在 body 里找 `unknown status "bogus"`，而 JSON 里是 `\"bogus\"`。
+   两条都是“先怀疑测试自己”（铁律 #21）的实例。
+
+**对计划的修正**
+
+- **写路径的下一条仍是 `PUT`，但先得确认 TOML**：`POST` 只落在空 locator，`PUT` 会撞上作者已有的文件，
+  而 Rust 的 `frontmatter.rs` 对 `+++` 是**明确拒绝**的（§7-12）。先花半小时把 Go 的 `tomlFront`/`parseTOMLBlock` 读清楚，
+  再决定是“这一片支持读、写仍然保形”还是“先拒”。
+- **`syncDir` 变成硬尾巴**：create 是整个系统第一条“内容文件”的写，而佐久性（rename 之后目录项落盘）今天只写到一半（§7-40）。
+  它不可观测，所以只能按代码审查对齐，不能等红。
+- **e2e 的下一个开口不是写路径而是三个读**：`/account`、`/publish`、`/contents/{id}/media`——
+  它们卡着 8 条编辑器用例和 2 条 apps 用例。搬写路径不会动红数，搬这三条才会。
+
+**未验证的假设**
+
+- 时间归一化是“打掉”而不是“冻结”（§7-50）：验不了“时间写对了没”，只能靠每侧自己那一条绑真实时钟。
+- `body_of` 的第三条分支（正文紧接关闭分隔符且 CRLF）没有语料（§7-51）。
+- `If-Match: *` 没试（§7-53）。
+- 8 MiB 边界仍只单侧（§7-49）。
+
+**地雷**
+
+- **不要用 `Set-Content`/`-NoNewline` 生产源码**：write/edit 工具落盘（铁律 #20，本轮又差点踩）。
+- **`codec::encode_new` 的 meta 必须排序**：`Item.meta` 的插入序是调用方的（铁律 #48）——这条只有具体字符串的单测抓得到。
+- **`impl RngCore` 在签名里要按名 import**；**`serde_yaml::Value::from(f64)`**；**`Value::Object(map)`**（#44–#46）。
+- **`cargo fmt` 只碰本轮文件**（#53）：全仓 `--check` 的存量 diff 是另一刀。
+
+
 

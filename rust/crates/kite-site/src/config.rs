@@ -165,7 +165,7 @@ pub(crate) fn go_f64<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, 
 /// that range: `1e+06` rather than `1000000`. A template handed the same
 /// configuration has always seen the former, and a settings form that read the
 /// latter would look like a different value.
-pub(crate) fn go_float_text(value: f64) -> String {
+pub fn go_float_text(value: f64) -> String {
     if value == 0.0 {
         return "0".to_owned();
     }

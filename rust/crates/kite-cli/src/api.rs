@@ -9,8 +9,9 @@
 //! side forgot it publishes, and a 501 is the truth.
 //!
 //! Ported so far: `GET /setup`, `GET /site`, `GET /auth/session`, `GET
-//! /content-types`, `GET /settings`, `GET /contents`, `GET /contents/{id}`,
-//! `GET /taxonomies`, `GET /taxonomies/{taxonomy}/terms`.
+//! /content-types`, `GET /settings`, `PUT /settings`, `GET /contents`, `POST
+//! /contents`, `GET /contents/{id}`, `GET /taxonomies`, `GET
+//! /taxonomies/{taxonomy}/terms`, `POST /wordcount`.
 //! The order they were ported in is the order a
 //! browser meets them: a screen asks for the site, then whether setup is needed,
 //! then who is signed in, and only then for the contents it draws. Working in
@@ -204,6 +205,11 @@ async fn answer(
     // without `--write`.
     if method == Method::PUT && path == "/settings" {
         return crate::settings::update(&state, headers, body).await;
+    }
+    // The first write of an item: everything the store owns -- the id, the
+    // address, the timestamps -- is decided here rather than by the client.
+    if method == Method::POST && path == "/contents" {
+        return crate::create::post(&state, headers, body).await;
     }
 
     // Ported, or not. Until one is, the honest answer is that this

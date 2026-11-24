@@ -10,6 +10,8 @@ mod api;
 mod auth;
 mod content_types;
 mod contents;
+// The first route that writes an item: where its bytes go, and what they say.
+mod create;
 mod db;
 // A draft is the body every write takes, and the word count is the first route
 // that reads one.

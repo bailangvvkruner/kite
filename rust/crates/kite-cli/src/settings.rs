@@ -813,7 +813,7 @@ fn write_settings(
 /// temporary file on the same filesystem, are flushed, and only then replace the
 /// target. A crash therefore leaves either the old file or the new one, never a
 /// truncated mix.
-fn write_atomically(root: &Path, rel: &str, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(root: &Path, rel: &str, data: &[u8]) -> std::io::Result<()> {
     let target = root.join(rel);
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;

@@ -6,12 +6,14 @@
 //! renderer nor the index, and because every later slice is defined in terms of
 //! the values it resolves.
 
+pub mod codec;
 pub mod config;
 pub mod dump;
 pub mod entities;
 pub mod frontmatter;
 pub mod item;
 pub mod items;
+pub mod paths;
 pub mod scan;
 pub mod schema;
 pub mod skim;

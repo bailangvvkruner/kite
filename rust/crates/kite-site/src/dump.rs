@@ -246,8 +246,14 @@ impl Scalar for str {
     }
 }
 
-/// Quotes and escapes text so that a body spanning lines stays one line.
-pub(crate) fn quoted(text: &str) -> String {
+/// Quotes and escapes text the way Go's `%q` does, so that a sentence naming
+/// what a caller sent reads the same on both sides.
+///
+/// It is a replacement for `strconv.Quote` rather than a general escaper: the
+/// characters Go gives a shorthand are spelled with one, and everything else
+/// that is printable is left as it stands -- a refusal about a slug with a
+/// space in it must not differ from the same refusal on the Go side.
+pub fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for ch in text.chars() {

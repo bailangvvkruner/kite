@@ -132,6 +132,63 @@ go test -count=1 -run Parity -v ./internal/cli/
     （`EF BB BF`），`-NoNewline` 也拦不住。serde_yaml 会因为 BOM 报一个看起来无关的错误
     （“more than one document”）；git commit message 会把 BOM 写进标题（`git log` 前多一个不可见字符）。
     **一律用 write 编辑工具落盘**。
+21. **[S18] 对拍 fixture 必须先过 Go 自己的校验**：一份 `kite.yaml` 手写错了，红的是 Go 的 loader 而不是 Rust，
+    排查方向从一开始就是错的。**对拍红了先怀疑测试自己**。
+22. **[S18] ETag 的引号是值的一部分**：Go `etag()` 返回 `"sha256:…"`（含双引号），比较时别只比 hex。
+23. **[S18] 服务中的项目必须跟着磁盘走**：Rust 用 `Live` + **字节摘要**（不是 mtime）比对 `kite.yaml` 与主题描述符，
+    变一次就重读一次；否则“保存成功、界面还是旧的”只有刷新才发现。
+24. **[S20] 探针是临时的，拿到 oracle 就删**：`*_probe_test.go` 进仓库的那天就变成“第二个实现”。
+    但**生成器不删**（D63）：它证明“那张表从哪来”。
+25. **[S20] 一次 edit 只改一处**，且 `oldText` 必须先 **read 精确定位**再改（长文件里靠记忆写 oldText 必错）。
+26. **[S20] Windows 上没有 bash**：git/cargo/go 一律用 PowerShell 跑；PowerShell 把 stderr 包成
+    `NativeCommandError`，管道退出码**假报 1**——只看输出内容，别信 `$?`。
+27. **[S20] `http` crate 的 413 常量叫 `PAYLOAD_TOO_LARGE`**（没有 `CONTENT_TOO_LARGE`）。
+28. **[S20] 写类对拍必须两份项目 + 比答案也比落盘字节**：同一个 body 投给两个同字节的项目，
+    比 201/400 的整份回答，**再比它写出去的文件**；只比答案会漏掉“两边都答对、文件却不同”。
+29. **[S20] e2e 归因一律 `--workers=1`**：并行时 `site.ts` 的“听 0 号端口再关掉”会撞端口，出假红。
+30. **[S20] 反证用临时探针/临时改动，红了必须还原再复跑全绿**；且**反证幅度要大于最细可观测粒度**
+    （改一个 `words+1` 而不是改注释）。
+31. **[S21a] 探针放 `internal/render/markdown` 时，写 Rust 文件的相对路径是
+    `..\..\..\rust\crates\kite-site\src\`**；新增 helper 名先查包内重名。
+32. **[S21a] Rust 测试里别写 `let skim = skim(...)`**：局部绑定会把同名函数遮住（E0618）。
+33. **[S21a] Go 生成 Rust 源码时字符串必须走 `rustQuote`**：只放行 `0x20..=0x7e`，其余 `\u{...}`。
+34. **[S21a] `markdown` 包里已有 `func skim`**：对拍里的同名类型要另起名（`shown`）。
+35. **[S21a] 结构体里有 `[]string` 就不能 `==`**：写 `equal()`。
+36. **[S21a] `entities_generate_test.go` 的 `NameIndex`/`CharactersIndex` 是“长度流”不是“偏移流”**。
+37. **[S21b] serde 自定义 `Deserialize` 的拒绝消息 helper 必须对 `E: de::Error` 泛型**；
+    调 `A::Error::custom` 要先 `use serde::de::Error as _;`。
+38. **[S21b] `published_at` 的 oracle 是 Go `time.Parse(time.RFC3339)` 实测**：zone 偏移 `±24:00` Go **接受**；
+    小数秒在第 9 位截断；错误三种句子（`cannot parse … as …` / `… out of range` / `extra text: …`）；
+    单独日期拒（`cannot parse "" as "T"`）。
+39. **[S21b] 对拍语料的期望值必须先用 Go oracle 探针实测**，不许凭直觉写（词数、slug、时间都一样）。
+40. **[S21b] Go 探针里 `rec.Code` 是 int**——`fmt.Printf("%s", rec.Code)` 过不了 vet，一律 `%d`；
+    **PowerShell `Tee-Object` 的输出是 UTF-16LE**，落 oracle 文件用 `Out-File -Encoding utf8`。
+41. **[S21] 一次创建的时间戳是自由变量**：`serve.NewWithClock` 冻的是服务器的时钟，
+    **`file.NewWriter` 里 `now: time.Now` 写死**——文件 stamp 冻不住，只能在 harness 里归一化。
+42. **[S21] Go 的 YAML 引号规则分两层**：采用旧值时（改已存在的键）只给 null/真 bool/数字/时间加引号
+    （`yes`/`on`/`1:30` 保持裸）；writer 自选风格（新键、新文件）才额外引 YAML 1.1 旧 bool 与 base60。
+    Rust 用 `Quote::Plain` / `Quote::Free` 镜像这两层。
+43. **[S21] flow 列表里的冒号一律是标点**：`[1:30, on]` 写成 `['1:30', on]`；块式 `- 1:30` 保持裸。
+    判定走 `plain(text, flow)` 的 flow 参数。
+44. **[S21] `impl RngCore` 出现在签名里，trait 必须按名 import**（`use rand::RngCore as _;` 报 E0405）。
+45. **[S21] `serde_yaml::Number` 没有 `from_f64`**：用 `serde_yaml::Value::from(f64)`。
+46. **[S21] `serde_json::Map<String, Value>` 不是 `Value`**：要 `Value::Object(map)` 包一层。
+47. **[S21] 落盘文件里的 `created_at` 只有**创建**那一刻，而 201 体里 `updated_at` 会出现**——
+    因为解码时“没有 `updated_at` 就用 `created_at`”。比响应时别以为文件里漏了一行。
+48. **[S21] `codec::encode_new` 的 meta 必须按键序写**（Go 把 map 编成有序键）：`item.meta` 的**插入序不是文件序**。
+    这条只有“具体期望字符串”的单测抓得到，对拍抓不到。
+49. **[S21] 单测里的 `exists` 闭包必须模拟磁盘**：同 locator 已被另一个 locale 的文件占住时，folder 要加 `-2`
+    而 slug 仍是作者的；测试用的 ULID 要**带字母**（纯数字的 26 位在 YAML 里会被引号化）。
+50. **[S21] 正文的行尾归一化发生在“读”而不是“写”**：Go 的 `layoutBody` 只 trim 两端，`\r\n` 原样写进文件；
+    是 `frontmatter.Parse` 按“正文区域第一行的行尾”定 `eol`，再让 `joinLines` 逐行去掉行尾的 `\r`。
+    写路径别自作聪明地 `replace("\r\n","\n")`——那样**答案对、文件错**。
+51. **[S21] 写类对拍要让“每一侧先对自己负责”**：`revision == sha256(自己写的文件)`、`ETag == "revision"`、
+    `Content-Length == len(body)`、`Location == /contents/<自己答的 id>`、`created_at` 是刚过去的时刻。
+    这样“两边都错得一样”也会红，且报错直接说出错在哪一环。
+52. **[S21] 打印文件差异要用 `%q`**：`\r`/`\n` 在 `%s` 下不可见，两个“看起来一样”的文件其实是差一个字节。
+    报“第一个不同字节的位置 + 两边各 40 字节的 `%q` 窗口”。
+53. **[S21] `cargo fmt` 只格式化本轮碰过的文件**：全仓存量 diff（`api.rs`/`settings.rs`/`config.rs`/
+    `entities.rs`/`skim.rs`/`yaml.rs`）单独一刀清，别混进功能提交里。
 
 ---
 
@@ -153,6 +210,7 @@ rust/
       src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
       src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
       src/draft.rs           写路径的请求体：Go 键序的 `Draft` 解码器（逐字拒绝句式）+ `published_at` 自己的 RFC3339 读法
+      src/create.rs          `POST /contents`：settle（typed slug/重名后缀）→ ULID → `codec::encode_new` → 原子写 → 读回文件 → 201
       src/wordcount.rs       `POST /wordcount`：一份未落盘的草稿有多少词（skim 数正文，D66/§7-48）
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
       src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
@@ -178,6 +236,9 @@ rust/
       src/types.rs           内建 post/page + 声明出来的 kind
       src/dump.rs            `kite-site-config v2` 文本（与 internal/config 的 dump 逐字节可比）
       src/yaml.rs            保形 YAML 编辑器（kite.yaml 与 front matter 共用；S20）
+      src/paths.rs           slug/locator/source path：一块内容在磁盘上叫什么（= internal/store/file/paths.go）
+      src/codec.rs           写一份 item 的 front matter：Go 的键序、两层引号、meta 键序（= internal/store/file/codec.go）
+      src/time.rs            时间的文本与数学：RFC3339 写/读、小数秒、civil 日期
       src/skim.rs            markdown.Skim 的 Rust 读法：块/内联分派、词数、摘录、图（§5.15）
       src/entities.rs        HTML5 实体表（生成物，2124 条）+ lookup；生成器在 Go 侧
       src/main.rs            `kite-site config <root>` / `kite-site skim`（开发工具，不是产品面）
@@ -189,6 +250,8 @@ internal/serve/impl.go      StartImpl：起 Rust 子进程、握手、stdin 管�
 internal/serve/impl_parity_test.go  进程内比：flag 除了换人答 API 什么都不改 / 501 带请求原文 / 门还是 Go 的
 internal/render/markdown/entities_generate_test.go  生成 `kite-site/src/entities.rs`（KITE_WRITE_ENTITIES=1）
 internal/render/markdown/skim_parity_test.go        KITE_RUST_SITE_BIN：59 条语料逐格对拍 Skim
+internal/serve/wordcount_parity_test.go          KITE_RUST_BIN：/wordcount 的整份回答（正文语料 + 拒绝）
+internal/serve/create_parity_test.go             KITE_RUST_BIN：16 条创建 + 7 条拒绝 + 只读，比答案也比落盘文件（§5.17）
 internal/cli/impl_e2e_test.go       真进程比：两个 `kite serve` 各占一个端口
 docs/rust/                   本文 + RETRO.md + reference/
 docs/design/rust-port.md     计划（v2）
@@ -1115,6 +1178,103 @@ Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代�
 
 ---
 
+## 5.17 S21 主干：`POST /api/v1/contents` —— 第一条“把字节写进项目”的路
+
+**为什么是它**
+
+`PUT /settings` 只是把两行 YAML 改掉；`POST /contents` 要**凭空造一篇稿件**：铸一个 ULID、把标题变成一个
+还没人用的地址、按 Go 的键序编码 front matter、原子落盘，再把**落盘的那个文件**读回来当 201 的实体。
+它是编辑器那一屏的第一笔写，也是整条写路径（`PUT`/`DELETE /contents`、`/contents/{id}/media`）的样板。
+
+### 第一件：四个构建块（`kite-site`）
+
+| 文件 | 内容 | 为什么在库而不是 handler 里 |
+|---|---|---|
+| `paths.rs`（新，~160 行/4 测试） | `slugify`（unicode 字母/数字保留、其余折 `-`、首尾修剪）、`locator_for`（bundle=`content/<dir>/<key>`、单文件=`…/<key>.md`）、`source_path`、`is_markdown`、`is_bundle` | **地址**是磁盘约定：索器、渲染器、写路径读同一套 |
+| `codec.rs`（新，~330 行/11 测试） | `encode_new(&Item, &[String]) -> String`：`id,title,slug,status,created_at,updated_at,published_at,aliases,locale,taxonomies(声明序),meta(键序)`；`layout_body` | 编码是**文件格式**，不是 HTTP |
+| `time.rs`（增） | `fraction`（第 19 字节是 `.` 才读，至多 9 位、第 10 位直接丢不四舍五入）、`text`/`text_nanos`（RFC3339 UTC，小数去尾零）、`civil_from_days`（Hinnant） | 一个时刻的**文本**在 201 体与 front matter 里各出现一次，得同源 |
+| `yaml.rs`（增） | 引号两层：`Quote::Plain`（采用旧值时只引 null/真 bool/数字/时间）与 `Quote::Free`（新写的值另外引 YAML 1.1 旧 bool 与 base60）；`plain(text, flow)` | 铁律 #42/#43：同一个字符串在“读回来的旧值”与“新写的值”两种语境里该不该引号不同 |
+
+`item.rs` 加 `published_at_nanos: u32`（`first_stamp` 一次读出秒+分数，写回用 `text_nanos`），
+并把正文的读取从“两端 trim”改成 `body_of()`（D80，本轮抓到的真差分，见下）。
+
+### 第二件：`kite-cli/src/create.rs`（新，~660 行/10 单测）
+
+`post()` 的检查顺序**逐条镜像** Go 的 `handleCreate`，因为顺序决定作者先看到哪一句：
+
+| # | 条件 | 回答 |
+|---|---|---|
+| 1 | `!writable` | 405 `read_only` `this server is read only` |
+| 2 | body 读不出（`draft::read`） | 400，`draft` 自己的句子 |
+| 3 | `kind` 为空 | 400 `field:"kind"` `kind is required` |
+| 4 | `kind` 不在站点里 | 400 `field:"kind"` `unknown kind: {kind}` |
+| 5 | `If-Match` 非空 | 400 `field:"If-Match"` `a create has nothing to match; omit the header` |
+| 6 | 校验不过（`invalid`） | 400 `content: invalid: {id}: …`（状态不认 / scheduled 无日期） |
+
+然后：`settle` → `created_at = now_millis()/1000`（**截断到秒**）→ `paths::source_path` → `codec::encode_new`
+→ `write_atomically` → **`item::decode` 把刚落盘的文件读回来** → `wire::item_from` → 201。
+
+- **身份在服务端铸造**（D77）：ULID = 10 位毫秒时间戳（50 bit）+ 10 个 `OsRng` 字节（16 位熵），字母表
+  `0123456789ABCDEFGHJKMNPQRSTVWXYZ`；`new_id_with(impl RngCore)` 让单测能钉住“同毫秒也不同 id”与“可排序”。
+- **201 的体由文件重建**（D75）：Rust 没有 indexer，`wire::item_from` 从解码回来的 `Item` 组装 wire 形状，
+  于是“响应与文件不一致”这类 bug 结构上不可能再出现（`updated_at` 缺省回退 `created_at`、`excerpt` 恒空、
+  `body_format:"markdown"`、meta 走 Go 的数字拼写：整数形态保留、浮点走 `go_float_text`）。
+- **`settle`**（D78）：stored locator 胜出（今天没有 stored，形同空转，但代码与 Go 同形）；
+  typed slug 撞车且不是“自己那个” → `content: invalid: slug "x" is already used by content/posts/x`；
+  无 slug → `slugify(title)`（空则 `untitled`）；folder 只在**首次放置**时跟 slug，重名改名只动 slug
+  （`same-title` → `same-title-2`，folder 保持 `same-title`）。重试名 `base, base-2 … base-1000`，全占才 500。
+- 头：201 + `Cache-Control: no-store` + `Content-Type: application/json; charset=utf-8` + `ETag`（**引号是值**）+
+  `Location: /api/v1/contents/<id>`；体尾加 `\n` 且过 `go_escape`。
+
+### 第三件：对拍（`internal/serve/create_parity_test.go`，3 测试）
+
+| 测试 | 钉住什么 |
+|---|---|
+| `TestTheRustApiCreatesAsTheGoSideDoes` | 16 条草稿**按一个顺序**投给两份同字节的项目：typed slug、scheduled、需要引号的标题、空标题（`untitled`）、五形的 meta、taxonomies/aliases/locale、page、CJK 标题、同名两次（`same-title`/`same-title-2`）、CJK slug、空正文、CRLF 正文、被表单清空的 meta（`description:null` + `keep:"yes"`）、最后一个 slug 被别人占了。末尾**整棵 `content/` 树**逐文件比字节 |
+| `TestTheRustApiRefusesACreateItCannotMake` | 7 条拒绝（空文档、无 kind、未知 kind、坏 status、scheduled 无日期、typed slug 撞车、`If-Match`）逐字比句子；末尾断言**没写出任何文件** |
+| `TestTheRustApiRefusesToCreateInAReadOnlyProject` | `--write` 关掉时 405 `read_only`，且磁盘没动 |
+
+三件让这类“写”能比的办法：
+
+1. **drain 三样本来就会不同的东西**：刚铸的 id（26 位 ULID 文本）、`created_at`/`updated_at`、以及由它们算出的
+   `sha256:` 摘要，换成**同长度**的占位符（铁律 #41：Go 的 writer 时钟不可注入——`file.NewWriter` 里
+   `now: time.Now` 写死，只能归一化，不能冻结）。同长度是故意的：体长不同就还是红。
+2. **每一侧先对自己的文件负责**（铁律 #51）：201 体里的 `id`/`locator`/`revision` 必须指向**这一侧**刚写的文件，
+   `ETag` 必须是这份文件摘要加引号，`Content-Length` 必须等于体长，`created_at` 必须是两分钟内的一个真实时刻。
+3. **不等时打 `%q`**（铁律 #52）：CRLF 那一类差分用 `%s` 打出来一模一样，只有 `\r` 藏着；`differ()` 打
+   “第一个不同字节的位置 + 两边各 40 字节的 `%q` 窗口”。
+
+**反证两次**：`layout_body` 里加 `replace("\r\n","\n")` → **答案仍然相等**，但**文件不等** → 红（铁律 #28 的理由）；
+去掉 ETag 的引号 → 每一条 201 都红。两次都还原后复跑全绿（铁律 #30）。
+
+### 本轮抓到的真差分：正文的行尾是**读**的事
+
+CRLF 那条一上来就红：Go 的答案 `body:"one\ntwo"`，Rust 的 `body:"one\r\ntwo"`。
+第一反应“写入时该把 `\r\n` 归一成 `\n`”是**错的**：Go 的 `layoutBody` 只 `strings.Trim(raw,"\r\n")`，文件里
+就是 `one\r\ntwo`。归一化发生在**读**：`frontmatter.Parse` 用“正文区域第一个 `\n` 前面是不是 `\r`”定 `eol`，
+再让 `joinLines` 把每一行尾的 `\r` 去掉。Kite 落的文件在 front matter 后总有一行空行，所以区域的第一个字符
+就是 `\n` → `eol="\n"` → CRLF 变 LF；而没有 front matter 的文件（区域从正文开始）会保住自己的 CRLF。
+Rust 侧对应的是 `item::decode` 的 `body_of()`（D80），两个单测分别钉住这两种文件。
+
+### e2e 第十次归因：**红名单一模一样，红的原因全换了**
+
+仍是 **13 红 / 5 绿**（3.2m，`--workers=1`）。但解开 `editor.spec.ts:16` 的 trace 读 `*.network`，非 GET 只有两条：
+`POST /api/v1/contents -> 201`、`POST /api/v1/wordcount -> 200`；剩下的 `>=400` 是
+`GET /account -> 501`、`GET /publish -> 501`、`GET /contents/<id>/media -> 501`。
+也就是说**真编辑器的第一次保存已经走 Rust 落地了**，这一屏现在只差三条还没搬的读路由。
+红数不动 ≠ 没进展（§7-16 的第三例；前两例：S21b 的词数、S21a 的 Skim）。
+
+### 本轮的地雷
+
+- 铁律 #50：正文的 `eol` 由“区域第一行的行尾”决定，**写路径不要自己归一化行尾**。
+- 铁律 #48（再次）：`Item.meta` 的插入序不是文件序，`encode_new` 必须先排序。
+- 铁律 #51/#52：每侧对自己负责；差异用 `%q` 打。
+- 铁律 #44–#46：`impl RngCore` 要按名 import；`serde_yaml::Value::from(f64)`；`Value::Object(map)`。
+- 铁律 #53：本轮只 `rustfmt` 了碰过的六个文件（`create.rs`/`wire.rs`/`item.rs`/`codec.rs`/`paths.rs`/`time.rs`），
+  全仓 `cargo fmt --check` 仍有存量 diff，单独一刀清。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1186,6 +1346,21 @@ Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代�
 | D65 | 11-25 | 引用链接的**定义表全 body 预扫**（`[name]: addr`），label 折叠 = 空白合并 + 小写；嵌套引用（quote 里的 Scan）共享同一张表 | CommonMark 的定义可以在用到它的地方之后；一次预扫让“先引用后定义”与“先定义后引用”同解，也让 quote 里的 `[text][ref]` 不变成方括号原文（本轮对拍抓到的第一个差分） |
 | D66 | 11-25 | 请求体的解码**手写 `Visitor`，不用 `derive`**：按文档键序读，并把 Go 的三种错误句子逐字产出 | Go 的 `encoding/json` 顺序报错、`serde_json::Value` 的键是排序的；而 `Draft` 的拒绝文案会被客户端显示给作者。derive 能拿到的只有 serde 自己的句子，这一层就不可能对上 |
 | D67 | 11-25 | `published_at` **自带一套 RFC3339 读法**（`draft::instant`），不复用 `kite_site::time` | 后者答“是不是一个时刻”，前者还得答“是哪个部分错了”，因为那句话会原样发给客户端；且 Go 的 `time.Parse` 按当月天数校验（`2026-02-30` 是拒绝），`time.rs` 的 `civil()` 只到 31。两个问题不同，函数也不同 |
+| D68 | 11-25 | `json_kind` 表**单一来源在 `wire.rs`**（`settings.rs` 改用 `use crate::wire::json_kind`） | 两张表拷贝会漂移，而这两张表决定的是拒绝句里的一个词 |
+| D69 | 11-25 | `POST /wordcount` 是第一条**读草稿**的路由，词数直接数 `kite_site::skim` | 它是 S21 主干的解码器在前、落盘在后的一半；先搬它能把“请求体是文档”这一层单独钉死 |
+| D70 | 11-25 | 对拍 harness 抽出 `sameRecorded(t, what, want, got)`（铁律 #28 接口化） | 新路由只需要造两份 `ResponseRecorder`，不必再抄一遍八个头；报错头统一成“方法 + 路径” |
+| D71 | 11-25 | **创建接口的验收 oracle = `TestCreateOracle` 的 201 全响应 + 落盘文件字节**，探针取到即删（铁律 #24） | 创建是“无中生有”：slug、folder、建建键序、时间戳回退全在那一份输出里；凭直觉写语料必错（S21b 的教训） |
+| D72 | 11-25 | **YAML 引号规则分两层**（铁律 #42）：`Quote::Plain` 只引 null/真 bool/数字/时间；`Quote::Free` 还按 `is_old_form` 引 YAML 1.1 旧 bool 与 base60 | 同一个字符串在“采用旧值”与“writer 自选风格”两种语境下该不该引号不同；一层判定必在一侧错 |
+| D73 | 11-25 | **flow 上下文的裸写判定独立**（铁律 #43）：`plain(text, flow)` 的 flow 参数让 `:`/`,[]{}` 不可裸；`flow_items` 逐项 `text_scalar_in(…, true)` | flow 里的冒号是标点、块式里是文本；一个参数决定两件事，就不会又写成两套 |
+| D74 | 11-25 | **`Item.published_at_nanos` 只随 `published_at` 有意义**：`first_stamp` 一次读出秒+分数，`time::text_nanos` 写回，无小数不带点 | 时间不能拆成两个独立的 `Option`（一个空一个非空是非法状态）；且 Go 把纳秒写在同一个格式串里 |
+| D75 | 11-25 | **Rust 无 indexer，create 的 201 体由落盘文件重建**：`wire::item_from` 从 `item::decode` 回来的 `Item` 组装 | 不靠内存里的 `Item` 拼响应，就不可能出“响应说写了 A、磁盘上是 B”；并天然继承“无 `updated_at` → `created_at`”的解码回退 |
+| D76 | 11-25 | **`codec::encode_new` 的 meta 按键序写**（铁律 #48） | Go 把 map 编成有序键；`item.meta` 的插入序是调用方的，不是文件的 |
+| D77 | 11-25 | **create 的身份在服务端铸造**：ULID 26 字符（50 bit 毫秒 + 16 位熵，`OsRng`），`created_at` 截断到秒，响应前重新 decode 落盘文件 | Go 的 `NewID()` 就是服务端行为；把 id 交给客户端等于把地址簿交给客户端 |
+| D78 | 11-25 | **`settle` 镜像 Go `writer.settle`**：stored locator 胜出；typed slug 撞车且非 kept → 拒绝；空 slug → `key_base(title)`；folder 只在首次放置时跟 slug；重试 `base, base-2 … base-1000` | 地址是作者分享出去的东西：作者填的 slug 被撞就该报错，而不是默默换成另一个地址 |
+| D79 | 11-25 | **create 对拍的时间归一化在 harness 里做**（铁律 #41/#47）：把 ULID 文本、`created_at`/`updated_at`、`sha256:` 摘要换成**同长度**占位符再比 | Go 的 writer 时钟不可注入（`NewWriter` 里 `time.Now` 写死），不归一化就只能每天红；同长度是故意的：体长不同就还是红 |
+| D80 | 11-25 | **正文的行尾归一化归读模型（`item::decode::body_of`），不归写盘** | Go 写文件时把调用方的 `\r\n` 原样写进去，读回来才按“区域第一行的行尾”归一（铁律 #50）；放到写入侧会让“答案对、文件错”，正是对拍能抓到的那类 |
+| D81 | 11-25 | **每一侧先对自己的文件负责，再比两侧**（铁律 #51） | 两侧同错时“字符串相等”会绿；而“revision 不是你自己写的字节的摘要”这句报错直接指明断在哪一环 |
+| D82 | 11-25 | 对拍不等时用 **`differ()` + `%q`** 打第一个不同字节的位置（铁律 #52） | 行尾差异在 `%s` 下不可见，拿到的日志会让人以为两边一模一样 |
 
 ---
 
@@ -1193,11 +1368,12 @@ Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代�
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ **十条读 + 一条写**逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   API 覆盖到「路由存在性」（S7）+ **十条读 + 两条写**逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
-   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法）。写路径的对拍比读多一层：
-   比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14）。剩下的单位仍是屏幕：编辑器一屏
-   （`POST/PUT/DELETE /contents`、`/contents/{id}/media`、`/wordcount`）、`/account`、`/publish`，
+   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法、
+   S21b `POST /wordcount`、S21 `POST /contents`）。写路径的对拍比读多一层：
+   比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。剩下的单位仍是屏幕：编辑器一屏
+   （`PUT/DELETE /contents`、`/contents/{id}/media`）、`/account`、`/publish`，
    然后是认证写面（`POST /auth/login`、`POST /setup`）、`/preview`、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -1219,7 +1395,8 @@ Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代�
    解析表），要么在 Go 侧把它保留成原文——这是下一步要拍的一件事。
 12. **TOML front matter 在 Rust 侧是明确拒绝的**（`frontmatter.rs`：`+++` 直接报错，不静默当正文）。
    理由：读它的正确形状是「保注释的往返编辑」（`toml_edit`），而读只有一半的 TOML 会在写回时丢掉用户的注释。
-   所以 TOML 与写一起做，不单独做读。
+   所以 TOML 与写一起做，不单独做读。**S21 补充：`POST /contents` 永远落在空 locator 上（`settle` 只挑没人占的名字），
+   今天碰不到已存在的 TOML 文件；`PUT /contents/{id}` 一搬就会碰到——那是下一个必须先确认的事。**
 13. **Rust 的 `serve` 能验会话，但还签不出会话**（S12 提出，S14/S15 两次更新）：
    S15 之后它认得 `.kite/secrets/account.json` 与 `KITE_ADMIN_*`，能验 cookie 的 HMAC、过期、账号绑定；
    但 `POST /auth/login`、`POST /setup`、`kite auth set-password` 一行没搬，也还没有「未登录就拦住」的门
@@ -1300,7 +1477,7 @@ Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代�
     （`Area[/Area[/Area]]`，每段字母开头、字母数字`_`/`-`/`+`），`Foo/Bar` 这种“形状对、时区不存在”的值
     Rust 会收、Go 会拒——对拍只试了形状错的那几种。两条出路：联网后加一个**读系统 tzdb** 的库（与 Go 同源），
     或者把规则改成“只认一段写死的名字表”（那就要两边同时改）。**在补上之前，不要把这一条当成已迁移。**
-40. **`write_atomically` 没有 `syncDir`**（S20，未验证假设）：Go 在 `rename` 之后还 `syncDir(filepath.Dir(target))`，
+40. **`write_atomically` 没有 `syncDir`**（S20，**S21 仍在**）：Go 在 `rename` 之后还 `syncDir(filepath.Dir(target))`，
     Rust 只到 `rename`。断电时目录项可能丢，进程不崩就看不出来；对拍看不见这一层。补的时候要两套写法：
     `std::fs::File::open(dir)` 在 Windows 上直接失败（需要 `OpenOptions::write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS)`），
     Unix 上才是 `open(dir)` + `sync_all`。
@@ -1340,3 +1517,17 @@ Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代�
     （有多余文档、空 body、类型错），**没有一条钉语法错的措辞**——那条要真对齐，等于重写 Go 的 JSON 扫描器。
     今天没有客户端依赖它：`useWordCount` 把失败吞掉，写路径的 400 只显示“保存失败”。若有人开始照抄这句话，先看这里。
     另：`without_position` 靠切 `" at line "` 去掉 serde 的位置信息，若 serde 改这句话的写法，切点会静默失效。
+50. **创建的时间归一化是“打掉”而不是“冻结”**（S21，铁律 #41/#47）：`create_parity_test.go` 把 ULID 文本、
+    `created_at`/`updated_at`、`sha256:` 摘要换成同长度占位符再比，所以它**验不了“时间写对了没有”**——
+    只能验“两个文件除了那三样之外逐字节相同”。每侧自己那一条（`created_at == updated_at` 且在两分钟内）
+    是唯一把时间绑到真实时钟的断言。若哪天 Go 的 `NewWriter` 接受一个 `now`，应把这一段收紧成冻结时钟。
+51. **读模型的行尾规则只对“区域以换行开头”的文件有单测**（S21，D80）：`body_of` 镜像 Go 的
+    `frontmatter.joinLines`（第一行定 `eol`、逐行去尾 `\r`），两个单测分别钉住“front matter 之后有空行”（→ LF）
+    与“没有 front matter”（→ 保留原行尾）。第三条分支——“有 front matter 但正文紧接在关闭分隔符下一行且是 CRLF”——
+    只有实现与 Go 阅读一致，**没有对拍语料**（手写这种文件的人极少，但 Hugo 迁移过来的文件可能长这样）。
+52. **`cargo fmt --check` 仍有存量 diff**（S21，铁律 #53）：`api.rs:123`、`settings.rs:292/336/821`、
+    `config.rs:766`、`entities.rs:2167`（生成物）、`skim.rs` 多处、`yaml.rs` 多处。本轮只格式化了碰过的六个文件；
+    剩下的要单独一刀（`entities.rs` 是生成物，得先改生成器的输出或直接加 `#[rustfmt::skip]`）。
+53. **`POST /contents` 的 `If-None-Match`/`If-Match: *` 没上语料**（S21）：Go 的 create 对 `If-Match` 只看
+    “非空”，所以 `*` 与一个具体 revision 同一句拒；对拍只试了一个具体值。今天没人会用 `*` 建稿，但 `PUT`
+    的 `*` 有真实语义（换取“只要存在就写”），搬到 `PUT` 时得单独验。

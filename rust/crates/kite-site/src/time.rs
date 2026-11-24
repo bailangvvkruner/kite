@@ -164,6 +164,75 @@ fn civil(
     Some(civil_at(year, month, day, hour, minute, second, offset))
 }
 
+/// The instant and the fraction of a second it names, when a source file's
+/// timestamp carries one.
+///
+/// The index keeps whole seconds; the fraction is kept only so that a file
+/// written back says what it was given, as the Go side's `time.Time` does. The
+/// text has already been accepted by [`parse`], so this reads the fraction the
+/// same way Go's own parser does: up to nine digits, and any more are dropped
+/// rather than rounded.
+pub fn fraction(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    if bytes.len() < 21 || bytes[19] != b'.' {
+        return 0;
+    }
+    let mut nanos = 0_u32;
+    for (taken, digit) in bytes[20..].iter().take(9).enumerate() {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        nanos += u32::from(digit - b'0') * 10_u32.pow(8 - taken as u32);
+    }
+    nanos
+}
+
+/// An instant as the file and the wire spell it: RFC 3339 in UTC, with the
+/// fraction left out when there is none and without the trailing zeros Go's
+/// layout drops.
+pub fn text(unix: i64) -> String {
+    text_nanos(unix, 0)
+}
+
+/// [`text`], with the fraction of a second it names.
+pub fn text_nanos(unix: i64, nanos: u32) -> String {
+    let (days, seconds) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+    let mut out = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    if nanos > 0 && nanos < 1_000_000_000 {
+        let mut places = format!("{nanos:09}");
+        while places.ends_with('0') {
+            places.pop();
+        }
+        out.push('.');
+        out.push_str(&places);
+    }
+    out.push('Z');
+    out
+}
+
+/// The civil date of a count of days since 1970-01-01, by Howard Hinnant's
+/// `civil_from_days`: the inverse of [`days_from_civil`], which is what a
+/// timestamp is written with.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -242,5 +311,53 @@ mod tests {
         assert_eq!(parse("1970-01-01"), Some(0));
         assert_eq!(parse("2000-02-29"), Some(951_782_400));
         assert_eq!(parse("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+    }
+
+    #[test]
+    fn an_instant_reads_back_as_the_text_it_was_written_from() {
+        assert_eq!(text(1_767_323_045), "2026-01-02T03:04:05Z");
+        assert_eq!(text(0), "1970-01-01T00:00:00Z");
+        for stamp in [
+            "2026-01-02T03:04:05Z",
+            "2024-02-29T23:59:59Z",
+            "1970-01-01T00:00:00Z",
+            "0000-01-02T03:04:05Z",
+        ] {
+            assert_eq!(text(parse(stamp).unwrap()), stamp, "{stamp}");
+            assert_eq!(fraction(stamp), 0, "{stamp}");
+        }
+        // A zone other than UTC names the same instant in another spelling, and
+        // the text is always the UTC one.
+        assert_eq!(
+            text(parse("2026-01-02T03:04:05+11:00").unwrap()),
+            "2026-01-01T16:04:05Z"
+        );
+        assert_eq!(
+            text(parse("2026-01-02T03:04:05-05:00").unwrap()),
+            "2026-01-02T08:04:05Z"
+        );
+    }
+
+    #[test]
+    fn a_fraction_is_read_and_written_the_way_go_keeps_it() {
+        // Nine digits are nanoseconds; the tenth is dropped, not rounded.
+        assert_eq!(fraction("2026-01-02T03:04:05.123456789Z"), 123_456_789);
+        assert_eq!(fraction("2026-01-02T03:04:05.1234567899Z"), 123_456_789);
+        assert_eq!(fraction("2026-01-02T03:04:05.5Z"), 500_000_000);
+        assert_eq!(fraction("2026-01-02T03:04:05.000000001Z"), 1);
+        assert_eq!(fraction("2026-01-02 03:04:05.25"), 250_000_000);
+        assert_eq!(fraction("2026-01-02 03:04"), 0);
+        assert_eq!(fraction("2026-01-02"), 0);
+
+        // And the text keeps it, without the zeros Go's layout drops.
+        assert_eq!(
+            text_nanos(1_767_323_045, 123_456_789),
+            "2026-01-02T03:04:05.123456789Z"
+        );
+        assert_eq!(
+            text_nanos(1_767_323_045, 500_000_000),
+            "2026-01-02T03:04:05.5Z"
+        );
+        assert_eq!(text_nanos(1_767_323_045, 0), "2026-01-02T03:04:05Z");
     }
 }

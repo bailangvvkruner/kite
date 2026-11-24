@@ -14,6 +14,7 @@
 //!   is left out rather than sent as the year 1.
 
 use std::collections::BTreeMap;
+use std::str::FromStr as _;
 
 use kite_site::config::Any;
 use serde::Serialize;
@@ -409,6 +410,101 @@ pub fn item_of(row: &Row, terms: &BTreeMap<String, Vec<String>>, resolver: &Reso
         meta: meta(&row.meta_json),
         aliases: aliases(&row.aliases_json),
         deleted_at: timestamp(row.deleted_at),
+    }
+}
+
+/// Projects an item the server has just written onto the wire, as `itemOf`
+/// does for a row.
+///
+/// The Go side re-reads the item it stored from the index it has just
+/// reconciled. There is no indexer here -- the rows in the read model are the Go
+/// side's -- so the same answer is built from the file that was written. What
+/// the two paths must agree about is the item itself, and both derive it from
+/// the decoded file: the same defaults for a missing title or slug, the same
+/// timestamps, and metadata as the YAML holds it.
+///
+/// A single item has no excerpt: its summary never carries one, and only a
+/// listing has an excerpt to show.
+pub fn item_from(item: &kite_site::item::Item, resolver: &Resolver) -> Item {
+    let summary = Summary {
+        id: item.id.clone(),
+        kind: item.kind.clone(),
+        slug: item.slug.clone(),
+        title: item.title.clone(),
+        status: item.status.clone(),
+        locale: item.locale.clone(),
+        excerpt: String::new(),
+        taxonomies: item.taxonomies.iter().cloned().collect(),
+        url: resolver.for_item(&item.kind, &item.slug, &item.locale),
+        locator: item.locator.clone(),
+        revision: item.revision.clone(),
+        created_at: timestamp(Some(item.created_at)),
+        updated_at: timestamp(Some(item.updated_at)),
+        published_at: timestamp(item.published_at),
+        modified_at: None,
+        pinned: item
+            .meta
+            .iter()
+            .any(|(key, value)| key == "pinned" && value.as_bool() == Some(true)),
+    };
+    Item {
+        summary,
+        body: item.body.clone(),
+        body_format: "markdown".to_owned(),
+        meta: item
+            .meta
+            .iter()
+            .map(|(key, value)| (key.clone(), json_of(value)))
+            .collect(),
+        aliases: item.aliases.clone(),
+        deleted_at: timestamp(item.deleted_at),
+    }
+}
+
+/// A value as the JSON a client reads, with Go's own spelling of a number.
+///
+/// The Go side turns the file into `any` and marshals that: a mapping becomes an
+/// object with its keys sorted, an integer stays an integer, and a float is
+/// written the shortest way back, so `3.0` in a file is `3` on the wire. A row
+/// in the read model holds the same shape already; a file written a moment ago
+/// has no row yet, which is why it is built here.
+fn json_of(value: &serde_yaml::Value) -> Value {
+    match value {
+        serde_yaml::Value::Null => Value::Null,
+        serde_yaml::Value::Bool(flag) => Value::Bool(*flag),
+        serde_yaml::Value::Number(number) => json_number(number),
+        serde_yaml::Value::String(text) => Value::String(text.clone()),
+        serde_yaml::Value::Sequence(items) => Value::Array(items.iter().map(json_of).collect()),
+        serde_yaml::Value::Mapping(entries) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in entries {
+                let key = match key {
+                    serde_yaml::Value::String(text) => text.clone(),
+                    other => format!("{other:?}"),
+                };
+                out.insert(key, json_of(value));
+            }
+            Value::Object(out)
+        }
+        // A tag is a note about a value, not a shape of its own.
+        serde_yaml::Value::Tagged(tagged) => json_of(&tagged.value),
+    }
+}
+
+/// A number as Go writes one: whole when it is whole, and otherwise the shortest
+/// text that reads back as the same value.
+fn json_number(number: &serde_yaml::Number) -> Value {
+    if let Some(whole) = number.as_i64() {
+        return Value::from(whole);
+    }
+    if let Some(whole) = number.as_u64() {
+        return Value::from(whole);
+    }
+    let float = number.as_f64().unwrap_or_default();
+    let text = kite_site::config::go_float_text(float);
+    match serde_json::Number::from_str(&text) {
+        Ok(number) => Value::Number(number),
+        Err(_) => Value::from(float),
     }
 }
 
