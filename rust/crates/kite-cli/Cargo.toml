@@ -15,5 +15,5 @@ path = "src/main.rs"
 
 [dependencies]
 kite-core = { path = "../kite-core" }
-clap = { version = "4", features = ["derive"] }
+clap = { workspace = true }
 serde_json = "1"

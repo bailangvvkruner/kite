@@ -1,34 +1,47 @@
-//! `kite-index dump <db>` prints the read model as text.
-//!
-//! A development tool, not a product command: it exists so the Go writer and a
-//! Rust reader can be diffed, and its output is not a contract anyone may depend
-//! on. Exit codes follow the usual convention anyway (0 ok, 2 usage, 1 failure)
-//! because scripts are the ones that call it.
+//! A development tool, not a product surface: `kite-index` exists so that the
+//! Rust read model can be compared against the Go one. The product binary is
+//! `kite`; this one is allowed to be small.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd, path] if cmd == "dump" => match dump(path).await {
-            Ok(text) => {
-                print!("{text}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("kite-index: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        _ => {
-            eprintln!("usage: kite-index dump <db>");
-            ExitCode::from(2)
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "kite-index", version, about = "Inspect a kite read model")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print the read model as text, in the form both implementations produce.
+    Dump {
+        /// Path to the database, usually .kite/cache/index.db.
+        db: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("kite-index: {err:#}");
+            ExitCode::FAILURE
         }
     }
 }
 
-async fn dump(path: &str) -> kite_index::Result<String> {
-    let conn = kite_index::open(path).await?;
-    kite_index::dump::render(&conn).await
+#[tokio::main]
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.command {
+        Command::Dump { db } => {
+            let index = kite_index::Index::open(&db).await?;
+            let mut out = String::new();
+            kite_index::dump::render(&index, &mut out).await?;
+            print!("{out}");
+        }
+    }
+    Ok(())
 }

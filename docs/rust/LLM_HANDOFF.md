@@ -92,6 +92,10 @@ go test -count=1 -run Parity -v ./internal/cli/
 12. front matter 往返不许丢注释、不许重排键。
 13. **[S1] 每个里程碑的合并门槛**：Go 侧必须有净删除 + parity/golden 绿。只有新增没有删除的 PR 不是迁移，是第二个实现。
 14. **[S1] 输出对齐是逐字节的，不是"看起来一样"**：换行数、JSON 键序、退出码都算契约。
+15. **[S3] Rust 侧的代码用 Rust 的写法写，不逐行翻译 Go**：要逐行对齐的是**边界上的字节**，不是内部的形状。
+    Go 用 `strings.Builder`，Rust 就用 `impl fmt::Write`；Go 的 `error` 字符串拼接，Rust 用 `thiserror` 枚举；
+    Go 的 `flag` 解析，Rust 用 `clap` derive；Go 的 `for` + 计数，Rust 用迭代器。
+    反之，如果 Go 那条规则本身就是契约（比如 blob 在 TEXT 列里当文本打印），那就要**照着抄**，并在注释里写清楚为什么。
 
 ---
 
@@ -108,10 +112,10 @@ rust/
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
       tests/version.rs       把输出形状钉死
-    kite-index/             读 read model（turso），目前只有一个 dump 工具
-      src/lib.rs             SCHEMA = include_str!(内部那条 schema.sql)
-      src/dump.rs            规范化文本 dump（格式见 RETRO S3）
-      src/main.rs            `kite-index dump <db>`
+    kite-index/             读 read model（turso）
+      src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
+      src/dump.rs            规范化文本 dump（格式见 RETRO S3）+ 单元测试
+      src/main.rs            `kite-index dump <db>`（clap；开发工具，不是产品面）
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
 docs/rust/                   本文 + RETRO.md + reference/
@@ -164,6 +168,8 @@ parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help
 | D8 | 11-24 | HTTP 框架定 **axum 0.8.9** | 已在本机 cache 里，与 tokio/hyper 同一生态 |
 | D9 | 11-24 | read model 用 **turso 0.9.0-pre.6**，不用 rusqlite | 纯 Rust、无 C 依赖；实测能读写 Go 生成的 WAL 库，SQL 面也够用（RETRO S2） |
 | D10 | 11-24 | turso 版本**精确锁定**（`="0.9.0-pre.6"`），且只在一个模块里出现 | 它是 pre-release，`limbo`→`turso` 已经改过一次名；换回 rusqlite 应该是改一个文件 |
+| D11 | 11-24 | **Rust 侧用 Rust 的写法，不逐行翻译 Go**（见铁律 #15） | 逐行翻译会把 Go 的缺陷和形状一起搬过来，还会让后面每一步都多一次重写 |
+| D12 | 11-24 | 以后的 DTO **从 spec 生成**（TS/OpenAPI → Rust 类型），不从 Go 结构体手抄 | 手抄 270 个字段必有遗漏，且遗漏不会报错；生成器至少会在 spec 变动时重跑 |
 
 ---
 

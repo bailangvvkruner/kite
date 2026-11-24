@@ -1,170 +1,100 @@
-//! Renders a database as text that two implementations can diff.
+//! Renders a read model as text that two implementations can compare byte for
+//! byte.
 //!
-//! Nothing about the format is clever. It exists so that a Rust reader and the
-//! Go writer can be compared byte for byte, which means every choice here has
-//! to be one the Go side can make identically:
-//!
-//! * tables sorted by name, then declared column order, then primary key;
-//! * `NULL` and the empty string are different tokens (`~` and `s""`);
-//! * text is escaped, so a body with newlines stays on one line;
-//! * integers carry their type (`i42`), so a column that changes affinity shows
-//!   up as a diff rather than as a differently-rendered number.
+//! This is a diff format, not a product contract: the Go half lives in
+//! `internal/index/dump_parity_test.go`. Everything here is chosen so that
+//! agreement is *possible* — names sorted, rows ordered by primary key, every
+//! value carrying its type, text escaped onto a single line — and so that a
+//! disagreement lands on a line number instead of hiding.
 
-use std::fmt::Write as _;
+use std::fmt;
 
-use turso::{Connection, Value};
+use crate::{Cell, Index, Result, Table};
 
-use crate::Result;
-
+/// Bumped when the shape of the text changes, so that a stale pair of binaries
+/// fails on the first line instead of comparing two different formats.
 pub const HEADER: &str = "kite-index-dump v1";
 
-struct Column {
-    name: String,
-    type_name: String,
-    notnull: bool,
-    default: Option<String>,
-    pk: i64,
+/// Writes the whole read model to `out`.
+pub async fn render(index: &Index, out: &mut impl fmt::Write) -> Result<()> {
+    writeln!(out, "{HEADER}")?;
+    for table in index.tables().await? {
+        render_table(index, &table, out).await?;
+    }
+    Ok(())
 }
 
-pub async fn render(conn: &Connection) -> Result<String> {
-    let mut out = String::new();
-    out.push_str(HEADER);
-    out.push('\n');
-
-    let mut tables = Vec::new();
-    let mut rows = conn
-        .query("select name from sqlite_master where type = 'table'", ())
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let name: String = row.get(0)?;
-        // SQLite's own bookkeeping is not part of the read model.
-        if !name.starts_with("sqlite_") {
-            tables.push(name);
-        }
-    }
-    tables.sort();
-
-    for table in &tables {
-        let cols = columns(conn, table).await?;
-        let _ = writeln!(out, "table {table} {}", cols.len());
-        for (cid, col) in cols.iter().enumerate() {
-            let _ = writeln!(
-                out,
-                "col {cid} {} {} notnull={} pk={} default={}",
-                col.name,
-                col.type_name,
-                u8::from(col.notnull),
-                col.pk,
-                match &col.default {
-                    Some(d) => encode_text(d),
-                    None => "~".to_string(),
-                }
-            );
-        }
-
-        let mut counted = conn
-            .query(&format!("select count(*) from \"{table}\""), ())
-            .await?;
-        let count: i64 = match counted.next().await? {
-            Some(row) => row.get(0)?,
-            None => 0,
-        };
-        let _ = writeln!(out, "rows {count}");
-
-        let sql = format!("select * from \"{table}\" {}", order_by(&cols));
-        let mut rows = conn.query(&sql, ()).await?;
-        while let Some(row) = rows.next().await? {
-            out.push_str("row");
-            for i in 0..row.column_count() {
-                out.push(' ');
-                out.push_str(&encode(row.get_value(i)?));
-            }
-            out.push('\n');
-        }
-    }
-
-    Ok(out)
-}
-
-async fn columns(conn: &Connection, table: &str) -> Result<Vec<Column>> {
-    let mut rows = conn
-        .query(&format!("pragma table_info(\"{table}\")"), ())
-        .await?;
-    let mut cols = Vec::new();
-    while let Some(row) = rows.next().await? {
-        cols.push(Column {
-            name: row.get(1)?,
-            type_name: row.get(2)?,
-            notnull: row.get::<i64>(3)? != 0,
-            default: match row.get_value(4)? {
-                Value::Null => None,
-                Value::Text(s) => Some(s),
-                other => {
-                    return Err(
-                        format!("default of {table}.{}: {other:?}", row.get::<String>(1)?).into(),
-                    );
-                }
+async fn render_table(index: &Index, table: &Table, out: &mut impl fmt::Write) -> Result<()> {
+    writeln!(out, "table {} {}", table.name, table.columns.len())?;
+    for (cid, column) in table.columns.iter().enumerate() {
+        writeln!(
+            out,
+            "col {cid} {} {} notnull={} pk={} default={}",
+            column.name,
+            column.type_name,
+            u8::from(column.not_null),
+            column.pk,
+            match &column.default {
+                Some(text) => Cell::Text(text.clone()).canonical(),
+                None => "~".to_owned(),
             },
-            pk: row.get(5)?,
-        });
+        )?;
     }
-    Ok(cols)
-}
 
-/// Primary key order, which is the only ordering both sides can agree on
-/// without inventing one.
-fn order_by(cols: &[Column]) -> String {
-    let mut keys: Vec<&Column> = cols.iter().filter(|c| c.pk > 0).collect();
-    if keys.is_empty() {
-        return "order by rowid".to_string();
-    }
-    keys.sort_by_key(|c| c.pk);
-    let names: Vec<String> = keys.iter().map(|c| format!("\"{}\"", c.name)).collect();
-    format!("order by {}", names.join(", "))
-}
+    writeln!(out, "rows {}", index.count(&table.name).await?)?;
 
-fn encode(value: Value) -> String {
-    match value {
-        Value::Null => "~".to_string(),
-        Value::Integer(n) => format!("i{n}"),
-        Value::Real(f) => format!("r{f}"),
-        Value::Text(s) => encode_text(&s),
-        Value::Blob(b) => {
-            let mut out = String::with_capacity(1 + b.len() * 2);
-            out.push('b');
-            for byte in b {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out
+    let sql = format!("select * from \"{}\" {}", table.name, table.order_by());
+    let mut rows = index.connection().query(&sql, ()).await?;
+    while let Some(row) = rows.next().await? {
+        out.write_str("row")?;
+        for (at, column) in table.columns.iter().enumerate() {
+            out.write_char(' ')?;
+            out.write_str(&token(Cell::from(row.get_value(at)?), &column.type_name))?;
         }
+        out.write_char('\n')?;
     }
+    Ok(())
 }
 
-/// Text is printed as `s"..."` with the same escapes the Go side applies, so
-/// that a body containing newlines, quotes or control characters stays on one
-/// line and cannot be mistaken for two rows.
-fn encode_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 3);
-    out.push_str("s\"");
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
+/// The token for one value, in the context of the column that holds it.
+///
+/// A blob inside a column that declares TEXT affinity is text: SQLite stores no
+/// type with the value, so Go's driver hands it over as a string and turso hands
+/// it over as bytes. Rendering both as text is what lets the two dumps agree on
+/// a database neither side would describe differently.
+fn token(cell: Cell, declared_type: &str) -> String {
+    match cell {
+        Cell::Blob(bytes) if declares_text(declared_type) => {
+            Cell::Text(String::from_utf8_lossy(&bytes).into_owned()).canonical()
         }
+        other => other.canonical(),
     }
-    out.push('"');
-    out
 }
 
-impl std::fmt::Debug for Column {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.name, self.type_name)
+fn declares_text(declared_type: &str) -> bool {
+    declared_type.to_ascii_uppercase().contains("TEXT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blob_in_a_text_column_reads_as_text() {
+        let bytes = "正文".as_bytes().to_vec();
+        assert_eq!(token(Cell::Blob(bytes.clone()), "TEXT"), "s\"正文\"");
+        // The same bytes in a column that does not claim to be text are bytes.
+        assert_eq!(token(Cell::Blob(bytes), "BLOB"), "be6ada3e69687");
+    }
+
+    // The rule is Go's, not SQLite's affinity rules: the two dumps have to agree
+    // on one, and the one that already exists is the one the Go half applies.
+    #[test]
+    fn affinity_is_read_from_the_declared_type() {
+        assert!(declares_text("TEXT"));
+        assert!(declares_text("text"));
+        assert!(declares_text("TEXT(10)"));
+        assert!(!declares_text("INTEGER"));
+        assert!(!declares_text("BLOB"));
     }
 }

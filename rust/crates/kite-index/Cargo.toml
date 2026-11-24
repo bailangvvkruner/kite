@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Reads the derived index: the same schema.sql, rendered as a stable text dump"
+description = "Reads the derived read model: the schema is the Go side's own schema.sql"
 
 [[bin]]
 name = "kite-index"
@@ -13,3 +13,8 @@ path = "src/main.rs"
 [dependencies]
 turso = { workspace = true }
 tokio = { workspace = true }
+thiserror = { workspace = true }
+
+# The binary is a development tool; the library is what another crate would use.
+anyhow = { workspace = true }
+clap = { workspace = true }

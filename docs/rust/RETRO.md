@@ -226,3 +226,36 @@ Go 用 modernc 驱动读库生成文本，Rust 用 turso 读同一个库生成�
 - `REAL` 的打印格式两边未必一致（Rust `{}` vs Go `strconv 'g'`），目前 schema 里没有 REAL 列，
   真加了一列两边会立刻炸——这是**故意**的，比悄悄分叉好。
 
+---
+
+## S4 · 2026-11-24 · 用 Rust 的写法重写一遍
+
+用户的要求：**用 Rust 的思路实现，不要仿 Go**。S3 那一版能跑，但它是 Go 的逐行翻译：
+`strings.Builder` 换成 `String` 累加、`Box<dyn Error>` 顶替 Go 的 `fmt.Errorf`、手写 argv 匹配顶替 `flag`。
+能跑不等于该留。重写了，输出一字节未变。
+
+### 改了什么（都是内部形状）
+
+| 之前（Go 的影子） | 现在（Rust 的写法） |
+|---|---|
+| `encode(v) -> String` | `Cell` 枚举 + `impl Display`，类型自己知道怎么打印 |
+| `enum { Null, Integer… }` 全靠字符串拼 | `From<turso::Value> for Cell` 一处转换 |
+| `Box<dyn Error>` | `thiserror` 的 `Error` 枚举，每个变体一条具体信息 |
+| 手写 `argv[1] == "dump"` | `clap` derive，与 `kite` 同一套（提到了 workspace 依赖） |
+| 先拼整个 `String` 返回 | `render(&Index, &mut impl fmt::Write)`，写到哪由调用者决定 |
+| 没有单元测试，只有跨语言对比 | 6 个单元测试：转义、类型前缀、`NULL` vs `''`、主键排序 |
+| `open()` 返回裸 `Connection` | `Index` 新类型，`tables()` / `count()` 自己知道怎么查 |
+
+### 有意没改的两处
+
+- **blob 在 `TEXT` 列里当文本打印**：这是 Go 那边的规则，抄了。SQLite 不带类型存值，Go 驱动按声明类型给
+  `string`，turso 给 `Blob`——不抄就会在“某列真存了 blob”那天分叉。注释里写了为什么抄。
+- **`REAL` 不重写 Go 的 `%g`**：本可以写一个格式化函数把两者对齐，但那是在模仿 `strconv`。
+  现在 schema 没有 REAL 列，真加了会以 diff 的形式炸——这就够了。
+
+### 结论
+
+边界上的字节要逐字对齐，内部的写法不要。**这个区分越早确立，后面 R3/R4 越省事**：
+axum 会用 extractor + serde 把请求解开，而不是把 Go handler 里的 `json.Decode` + 手动校验翻一遍；
+DTO 会从 spec 生成（D12），而不是手抄 270 个字段。
+

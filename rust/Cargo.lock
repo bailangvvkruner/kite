@@ -1255,6 +1255,9 @@ version = "0.0.0"
 name = "kite-index"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "clap",
+ "thiserror",
  "tokio",
  "turso",
 ]
