@@ -39,16 +39,23 @@
 | Go 模块代理 | `GOPROXY=https://goproxy.cn,direct`（默认 proxy.golang.org 在本机超时）。**`go test` 也需要它**：`internal/cli` 里有用例会当场 `go build` 一个测试插件，缺代理时会报成 40 秒超时失败，看着像自己的改动弄坏了测试 |
 | Rust | 1.100.0，`stable-x86_64-pc-windows-gnu` |
 | `CARGO_HOME` | `D:\rust\cargo` |
-| Cargo 源 | 被 `.cargo/config.toml` 替换为 `rsproxy.cn`；**本机偶尔连不上**（走 127.0.0.1 代理） |
-| 离线构建 | 本地 cache 已有 836 个 crate（含 clap 4.6.7、serde_json 1.0.154）→ `cargo build --offline` 可靠且更快 |
+| Cargo 源 | 被 `D:\rust\cargo\config.toml` 替换为 `rsproxy.cn` |
+| **Cargo 网络** | 直接用 `cargo build` 会报 `over proxy 127.0.0.1`（幽灵代理：系统 `ProxyEnable=0`、环境变量也干净，但 cargo 仍走它）。见下方「禁止代理」 |
+| 离线构建 | 本地 cache 已有 836+ 个 crate（含 clap / serde_json / axum / tokio / turso 全套）→ `cargo build --offline` 可靠且更快 |
 | bash / make | **本机都没有**。本地一律直接调 `cargo` / `go`；`make` 目标只保证在 CI（Linux）上成立 |
-| C 工具链 | `D:\rust\mingw64\bin\{gcc,cc}.exe`，**已在 PATH**。R2 要的 `rusqlite` + `bundled` 的 SQLite 可以直接编，不需要再装东西 |
+| C 工具链 | `D:\rust\mingw64\bin\{gcc,cc}.exe`，已在 PATH。**现在用不上了**（turso 是纯 Rust）；留着作为 rusqlite 备选方案的路 |
+
+长命令要带 `timeout`，`cargo` 的输出走 stderr，PowerShell 会当成错误（不代表失败）。
 
 常用命令：
 
 ```powershell
-# Rust
+# 任何需要联网的 cargo 命令（否则卡在幽灵代理）
+# noproxy.toml 内容只有两行：  [http]  /  proxy = ""
 cd D:\aaa\git\github\kite\rust
+cargo --config ..\docs\rust\noproxy.toml build
+
+# 已经缓存过依赖时
 cargo build --offline
 cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
@@ -112,16 +119,18 @@ docs/design/rust-port.md     计划（v2）
 
 ## 5. 下一步（按顺序，别跳）
 
-**N1（先拍板，1 小时）**：help / usage / 错误文案算不算契约？
-cobra 和 clap 的 help 格式不可能逐字节一致。两个选项：
-- 不算 → 把 parity 的比对范围明确限定为「stdout 结构化输出 + 退出码」，help 只要求"包含 Usage"。
-- 算 → 要自己渲染 help（照抄 cobra 的格式），成本约 2 天，40+ 子命令全部受益。
-**建议：不算**，但同时要求"help 的第一行 + Usage 行"一致，其余自由。拍完写进本节。
+**N1 —— 已拍板（11-24）：help 不算契约。**
+parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help / usage 只要求退出码 0、首行含 `Usage`。
+不要再为对齐 cobra 的空白和换行花时间，那只是在写一个假的 cobra。
 
-**N2（R2，1–2 周）**：read model。
-- `kite-core` 加 `readmodel` 模块，用 `rusqlite`（`bundled` feature）读**同一份** `internal/index/schema.sql`。
-- 只做读，不写：`kite index --dump` 之类，拿 `sqlite3 .dump` 与 Go 逐字节对拍。
-- 完成定义：同一个站点目录，两边 dump 一致。
+**N2（R2，1–2 周）：read model —— 用 `turso`，不用 `rusqlite`。**
+已实测双向兼容（RETRO S2 的四个实验），可以直接开工：
+- 新 crate `crates/kite-index`（或 `kite-core` 里的 `readmodel` 模块，二选一，开工时定）。
+- 读**同一份** `internal/index/schema.sql`（不要抄一份，用 `include_str!("../../../internal/index/schema.sql")`）。
+- 第一步只做 dump：`kite index --dump`，输出一个**规范化文本**（表名排序、行按主键排序、`NULL` 与 `''` 必须可区分、
+  整数/浮点打印规则统一），再和 Go 侧的同一种 dump 做逐字节 diff。
+- 完成定义：同一个站点目录，两边 dump 逐字节一致，且**孤儿行语义也一致**（RETRO S2 实验 4）。
+- **不要**顺手「修好」孤儿行：Go 不会删它们，Rust 也不许删。
 
 **N3（R4 前置，3–5 天）**：`--impl` 骨架。
 - Go 侧 `kite serve --impl=rust --rust-bin=<path>`：只把 `/api/v1/...` 转发给 Rust 进程，其余照旧。
@@ -141,12 +150,18 @@ cobra 和 clap 的 help 格式不可能逐字节一致。两个选项：
 | D4 | 11-24 | `kite version --json` 里 `go` 这个键在 Rust 侧仍然叫 `go` | 键是契约、值是噪声；改键等于改契约 |
 | D5 | 11-24 | 打包 stamp 用 `build.rs` + `cargo:rustc-env`，不用 `option_env!` 直读环境 | Cargo 只把 build script 声明的变量传给 rustc |
 | D6 | 11-24 | 抢救 kiters 的 handoff 到 `docs/rust/reference/` | 它随 `kiters` 分支存在，切到 `main` 就没了；是 R5/R6 的唯一验收依据 |
+| D7 | 11-24 | **help / usage 不算契约**，parity 只比 stdout + stderr + 退出码 | cobra 与 clap 的排版不可能逐字节一致，硬对齐等于手写一个 cobra |
+| D8 | 11-24 | HTTP 框架定 **axum 0.8.9** | 已在本机 cache 里，与 tokio/hyper 同一生态 |
+| D9 | 11-24 | read model 用 **turso 0.9.0-pre.6**，不用 rusqlite | 纯 Rust、无 C 依赖；实测能读写 Go 生成的 WAL 库，SQL 面也够用（RETRO S2） |
+| D10 | 11-24 | turso 版本**精确锁定**（`="0.9.0-pre.6"`），且只在一个模块里出现 | 它是 pre-release，`limbo`→`turso` 已经改过一次名；换回 rusqlite 应该是改一个文件 |
 
 ---
 
 ## 7. 未决问题
 
-1. **help 是否属于契约**（见 N1）——决定 R8 的工作量。
+1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：只覆盖 CLI，还是也要覆盖 HTTP 响应（`X-Kite-Cache`、压缩协商）？后者需要起进程、要端口，成本高一个数量级。
 3. **`--impl` 是 Go 侧开关还是 Rust 侧开关**？建议 Go 侧（Go 仍是默认实现，谁在跑由它决定）。
-4. **增量重建的归属**：见 RETRO S1-8。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
+4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
+5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
+6. **`-wal` 的归属**：turso 关闭时不 checkpoint（RETRO S2-6）。需要定一条：谁负责 checkpoint、什么时候 dump。

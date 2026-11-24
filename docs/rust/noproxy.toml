@@ -1,0 +1,11 @@
+# Pass this file to cargo when a build needs the network:
+#
+#   cargo --config docs/rust/noproxy.toml build
+#
+# Without it, cargo on this machine routes registry requests through a proxy at
+# 127.0.0.1 that is not running, while curl to the same host succeeds. An empty
+# http.proxy is the only way to say "no proxy": the same value in the
+# CARGO_HTTP_PROXY environment variable is treated as unset and falls back to
+# the phantom proxy again.
+[http]
+proxy = ""

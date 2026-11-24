@@ -108,4 +108,74 @@ rust-port.md §1 说 "153 文件 / 37,249 行"。实测：151 个非测试 `.go`
 
 - CI 的 `rust` job 没有缓存，每次全量编译 clap ≈ 40s。可接受，先不做。
 - `rust/crates/kite-core/build.rs` 每次构建都跑一次 `rustc --version`（~20ms）。可接受。
-- 本地 `cargo --offline` 依赖 cache 里恰好有这些 crate；一旦新增依赖而网络不通，会卡住。CI 不受影响。
+- ~~本地 `cargo --offline`~~：S2 找到了 `[http] proxy = ""` 这个开关，网络重新可用，见 S2-5。
+
+---
+
+## S2 · 2026-11-24 · Turso 能不能接住 read model
+
+### 拍板
+
+- **N1：help / usage 文本不算契约。** parity 的范围限定为「stdout 结构化输出 + stderr + 退出码」，
+  help 只要求退出码 0 且首行含 `Usage`。省下 2 天，也避免为了对齐 cobra 的排版而写一个假的 cobra。
+- **技术栈：HTTP 用 axum 0.8.9，read model 用 turso 0.9.0-pre.6。**
+  放弃 rusqlite：多一个 C 依赖只为了读一个纯 SQLite 文件，在「整个项目要变成一套 Rust」的前提下不划算。
+
+### 四个实验（全部本机实测）
+
+| # | 做法 | 结果 |
+|---|---|---|
+| 1 | Go 建站、`kite index` 生成 61,440 字节的 `index.db`，Turso 打开它 | ✅ 14 个 sqlite_master 对象（4 表 + 10 索引）全部可见，2 条 contents / 2 条 files 逐字读出，`pragma journal_mode` 报 `wal` |
+| 2 | Turso 在一个事务里 `insert … on conflict do update` + `update` | ✅ 自读回正确；关掉后留下 `index.db-wal`(12,392B)；**Go 打开同一个文件看到两条写入**，并在关闭时把 WAL 归并掉 |
+| 3 | Turso 用 `execute_batch` 跑 `internal/index/schema.sql`（含两个 PRAGMA、4 表、6 索引）造一个空库 | ✅ 一次通过；Go 在它上面跑 `kite index` → `scanned 2, indexed 2, skipped 0, removed 0` |
+| 4 | 往 contents 塞一条没有对应文件的孤儿行，再 `kite index` | ⚠️ 孤儿行**不会**被删除（`removed 0`，条目数 3）。分别用 Turso 和用 Go 自己的驱动插入，结果一样 → **是 Go 的既有语义，不是 Turso 的问题** |
+
+结论：**双向文件级兼容成立。** Rust 侧的写入是真正的 SQLite WAL 帧，Go 的 modernc 驱动能读；
+Go 留下的库 Rust 也能读能写。R2 不必等「谁先退出」。
+
+### 实验 4 才是真正的收获
+
+`internal/index/schema.sql` 开头写着「删掉这个库再 reindex 必须逐字重现」，但实测：条目没有对应
+`files` 行的孤儿 contents 行会在 `kite index` 后存活。reconcile 是**按磁盘驱动**的，它只清理
+「文件消失了」的行，看不见「行没有文件」。
+
+这不是要修的 bug（也可能是有意的），但它是**必须镜像的语义**：golden 对拍要专门钉住孤儿行、
+`files` 与 `contents` 不一致、以及「同一站点在两个实现下 reindex 后 dump 相同」。
+如果 Rust 侧「顺手做对」把它们清掉，两边 dump 就永远对不上，而错的那一方看起来更正确。
+
+### 好消息：SQL 面很小
+
+`internal/index` 里出现的 SQL 构造只有：`on conflict`(2)、`count(`(9)、`order by`(3)、`limit`(3)、
+`begin`(1)、`savepoint`(10)。没有 FTS5、没有触发器、没有视图、没有窗口函数、没有 json1。
+`internal/store` 里没有任何真实查询（只在一个文件的注释/字符串里出现关键字）。
+这意味着「Turso 只支持 SQLite 子集」这个风险，对本项目几乎不成立。
+
+### 新坑
+
+**S2-5 · cargo 的「幽灵代理」。**
+`cargo build` 报 `Could not connect to rsproxy.cn:443 over proxy 127.0.0.1`，但同一时刻
+`curl https://rsproxy.cn/index/config.json` 返回 200；系统代理 `ProxyEnable=0`，环境变量里也没有
+任何 `*_PROXY`。绕法：把下面两行写进一个 TOML 文件，用 `cargo --config <file> build`：
+
+```toml
+[http]
+proxy = ""
+```
+
+写进 `--config` 文件而不是 `$env:CARGO_HTTP_PROXY=""`：空字符串作为环境变量会被当成「未设置」而回落到
+幽灵代理，只有配置文件里的空值是「明确不使用代理」。
+解决了这条，`turso` 的全套依赖（含 tantivy）1 分 41 秒拉完编译完，`--offline` 不再是唯一出路。
+
+**S2-6 · Turso 不会在关闭时 checkpoint。**
+写完退出后 `index.db-wal` 还在（实验 2）。对「另一个进程读」没影响（Go 读得到，并在关闭时归并），
+但如果部署里指望「Rust 进程退出后磁盘上只有一个文件」，就得显式 `pragma wal_checkpoint(truncate)`。
+
+### 新风险
+
+| # | 风险 | 应对 |
+|---|---|---|
+| R1 | `turso` 是 **pre-release**（`0.9.0-pre.6`），API 已经在 `limbo` → `turso` 改名时漂过一次 | Cargo.toml 里用 `=0.9.0-pre.6` 精确锁定；所有 turso 调用只出现在一个 `readmodel` 模块里，换回 rusqlite 是改一个文件 |
+| R2 | 单写者：两个进程同时写同一个库会锁冲突 | 「谁是 indexer」必须二选一，不能两边都写。这条要在 N3 之前定死 |
+| R3 | 未测：`savepoint`、并发读、大库（>100MB）性能 | 下一个 spike 直接拿 reconcile 的真实语句跑一遍 |
+| R4 | Turso 的 `-wal` 留在盘上会让「删库重建」的判定出现歧义 | golden harness 里先 checkpoint 再 dump |
+
