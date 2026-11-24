@@ -66,6 +66,24 @@ pub struct Item {
     pub deleted_at: Option<String>,
 }
 
+/// One page of results, and the cursor that continues them.
+///
+/// There is no offset and no page number: a cursor is the only position this
+/// API hands out, because over a set that is being edited an offset both
+/// repeats and skips rows, and paging cannot be redesigned once clients depend
+/// on it.
+#[derive(Debug, Serialize)]
+pub struct List {
+    pub items: Vec<Summary>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub next_cursor: String,
+    pub has_more: bool,
+    /// Present only when the request asked for it: counting is a second query
+    /// over the whole filtered set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -92,8 +110,9 @@ pub fn summary_of(
         updated_at: timestamp(Some(row.updated_at)),
         published_at: timestamp(row.published_at),
         // A single item leaves this out: it is for a list that wants a date
-        // when the item records none of its own.
-        modified_at: None,
+        // when the item records none of its own. A listing fills it from the
+        // source file's own modification time.
+        modified_at: timestamp_nanos(row.modified_ns),
         pinned: pinned(&row.meta_json),
     }
 }
@@ -172,12 +191,36 @@ fn aliases(aliases_json: &str) -> Vec<String> {
 /// would try to edit.
 fn timestamp(unix: Option<i64>) -> Option<String> {
     let unix = unix.filter(|unix| *unix != 0)?;
+    Some(rfc3339(unix))
+}
+
+/// A source file's modification time, which is in nanoseconds and is carried
+/// with them: it says when a file changed, and two saves a second apart are two
+/// different answers.
+fn timestamp_nanos(nanos: i64) -> Option<String> {
+    if nanos <= 0 {
+        return None;
+    }
+    let seconds = nanos.div_euclid(1_000_000_000);
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let whole = rfc3339(seconds);
+    if fraction == 0 {
+        return Some(whole);
+    }
+    // Go writes a fraction without its trailing zeros, so `.500` is `.5` there
+    // and has to be here too.
+    let mut places = format!("{fraction:09}");
+    while places.ends_with('0') {
+        places.pop();
+    }
+    Some(format!("{}.{places}Z", whole.trim_end_matches('Z')))
+}
+
+fn rfc3339(unix: i64) -> String {
     let (days, seconds) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
     let (year, month, day) = civil_from_days(days);
     let (hour, minute, second) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
-    ))
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// The civil date of a count of days since 1970-01-01, by Howard Hinnant's
@@ -211,12 +254,37 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// document it is editing.
 pub fn go_escape(json: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(json.len());
-    for byte in json {
-        match byte {
-            b'<' => out.extend_from_slice(b"\\u003c"),
-            b'>' => out.extend_from_slice(b"\\u003e"),
-            b'&' => out.extend_from_slice(b"\\u0026"),
-            _ => out.push(*byte),
+    let mut at = 0;
+    while at < json.len() {
+        match json[at] {
+            // A backspace and a form feed have shorthand escapes in serde_json
+            // and none in encoding/json, so they are spelled out here. The
+            // escape is read as a unit, because `\\b` is a backslash followed by
+            // the letter b and must be left alone.
+            b'\\' if at + 1 < json.len() => {
+                match json[at + 1] {
+                    b'b' => out.extend_from_slice(b"\\u0008"),
+                    b'f' => out.extend_from_slice(b"\\u000c"),
+                    _ => out.extend_from_slice(&json[at..at + 2]),
+                }
+                at += 2;
+            }
+            b'<' => {
+                out.extend_from_slice(b"\\u003c");
+                at += 1;
+            }
+            b'>' => {
+                out.extend_from_slice(b"\\u003e");
+                at += 1;
+            }
+            b'&' => {
+                out.extend_from_slice(b"\\u0026");
+                at += 1;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
         }
     }
     // U+2028 and U+2029 are valid JSON but end a line in some parsers, so Go
@@ -270,6 +338,39 @@ mod tests {
         assert_eq!(
             String::from_utf8(go_escape(json)).unwrap(),
             r#"{"body":"a \u003cb\u003e \u0026 c"}"#
+        );
+    }
+
+    #[test]
+    fn a_control_character_is_escaped_go_style() {
+        // serde_json writes \b and \f; encoding/json does not.
+        let json = serde_json::to_vec(&serde_json::json!({"t": "a\u{8}b\u{c}c"})).unwrap();
+        assert_eq!(
+            String::from_utf8(go_escape(&json)).unwrap(),
+            r#"{"t":"a\u0008b\u000cc"}"#
+        );
+        // And a real backslash followed by the letter b keeps its letters.
+        let json = serde_json::to_vec(&serde_json::json!({"t": "a\\b"})).unwrap();
+        assert_eq!(
+            String::from_utf8(go_escape(&json)).unwrap(),
+            r#"{"t":"a\\b"}"#
+        );
+    }
+
+    #[test]
+    fn a_file_modification_time_keeps_its_fraction_but_not_its_zeros() {
+        assert_eq!(timestamp_nanos(0), None);
+        assert_eq!(
+            timestamp_nanos(1_767_323_045_500_000_000).unwrap(),
+            "2026-01-02T03:04:05.5Z"
+        );
+        assert_eq!(
+            timestamp_nanos(1_767_323_045_000_000_000).unwrap(),
+            "2026-01-02T03:04:05Z"
+        );
+        assert_eq!(
+            timestamp_nanos(1_767_323_045_000_000_001).unwrap(),
+            "2026-01-02T03:04:05.000000001Z"
         );
     }
 }

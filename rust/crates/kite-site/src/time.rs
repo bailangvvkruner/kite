@@ -41,6 +41,25 @@ pub fn parse(text: &str) -> Option<i64> {
     }
 }
 
+/// Reads an RFC 3339 timestamp, the one shape an API parameter may name an
+/// instant in, or returns `None`.
+///
+/// Stricter than [`parse`] on purpose: a date alone names no instant, and Go's
+/// `time.Parse(time.RFC3339, …)` refuses it. The two functions are separate so a
+/// widening of what a source file may say cannot widen what a query may ask.
+pub fn rfc3339(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    let (year, month, day, rest) = date(b)?;
+    let rest = rest.strip_prefix(b"T")?;
+    // The layout has seconds in it: `HH:MM:SS`, then an optional fraction.
+    if rest.len() < 8 || rest[2] != b':' || rest[5] != b':' {
+        return None;
+    }
+    let (h, m, s, rest) = hms(rest, true)?;
+    // And it says where the instant is: without a zone there is no one answer.
+    civil(year, month, day, h, m, s, zone(rest)?)
+}
+
 /// Consumes `YYYY-MM-DD`.
 fn date(b: &[u8]) -> Option<(i64, i64, i64, &[u8])> {
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {

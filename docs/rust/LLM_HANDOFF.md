@@ -20,6 +20,8 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 / §5.6 / §5.7，未决看 §7。
+
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
@@ -230,7 +232,10 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 - ⬜ **第二步下半：写 + TOML + 主题声明的内容类型落盘。** 读已经通了，写（`content.Writer`）还没开工；
   TOML front matter（`+++`）在 Go 侧是支持的，`toml_edit` 能保注释地改写——这是真正需要它的地方。
 - ✅ **第三步第一条（S12）：`GET /api/v1/contents/{id}`。** 见 §5.6。索引库用 turso 异步读，
-  答案与 Go 逐字节相同（`internal/serve/contents_parity_test.go`）。剩下的 `/site`、`/settings`、`/contents` 列表排队。
+  答案与 Go 逐字节相同（`internal/serve/contents_parity_test.go`）。
+- ✅ **第三步第二条（S13）：`GET /api/v1/contents` 列表。** 见 §5.7。过滤/排序/游标/taxonomy 一整条 SQL，
+  连 7 种拒绝一起对拍（`contents_list_parity_test.go`），且 Go 的游标能接住 Rust 的页。
+  剩下的第一梯队：`/site`（所有页面的门）→ 写路径（`PUT/POST/DELETE`）→ `/settings`、`/taxonomies`、`/preview`、媒体。
 
 **第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
 上面三步都是“把项目读出来”，下面每一族端点要的是“把索引库查出来”。具体门槛：
@@ -239,10 +244,11 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   加上 `internal/content/query.go` 的 `Query`（Kinds/Statuses/Locales/IDs/PublicAt/TermsAny/TermsAll/
   Published/Updated/Text/IncludeDeleted/DeletedOnly/Sort/Cursor/Limit）与 `Cursor`——这是下一页必须整块拿下的东西。
 - 三件需要先拍的事（不然搬出来只是“看着像”）：
-  1. **cursor 兼容**：`Cursor` 是 `{"v":[...]}` 的 JSON 再 URL-safe 编码，值是各 sort key 的字符串。
-     两边必须能相互接住对方的 cursor（否则切实现的那一瞬间，正分页的浏览器会跳）。
-  2. **term 匹配**：`Query.TermsAny/TermsAll` 按 `TermSlug` 匹配，而 term 的 slug 规则与 `Slugify` 不是一回事。
-  3. **`Text` 搜索**：要弄清楚它是 SQL `LIKE` 还是 FTS5；前者能逐字节对拍，后者是两套排名词典。
+  1. ~~**cursor 兼容**~~ → **已拍（S13）**：同一份 `{"v":[...]}` + raw URL base64，
+     `TestTheRustApiContinuesAGoCursor` 用 Go 的游标问 Rust 的第二页、第三页。
+  2. ~~**term 匹配**~~ → **已拍（S13）**：走 `TermSlug`（ASCII 折小写、空格/斜杠/制表符 → 一个 `-`、trim `-`），
+     而 `Slugify` 是另一套（它还要处理 unicode/URL 段）。
+  3. ~~**`Text` 搜索**~~ → **已拍（S13）**：SQL `LIKE %q%` 对 `title/excerpt/body`，不是 FTS5。
 - 端点侧的两个额外依赖（别在第四步才撞上）：`GET /site` 的 `kite` 字段走 `kitew.Release` + `kite.lock`
   + wrapper + `latest`，`problems` 来自 `site.Open` 的扫描；`GET /settings` 还要主题 manifest 自己声明的 schema。
   也就是说：**READ 真搬通了，`/site` 也不等于明天就能开**，它要先把 `kitew`/`lock` 那几个小包围进来。
@@ -326,6 +332,66 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 **独立运行的安全事实**：Rust 的 `serve` 还没有认证/会话，它假设自己站在 Go 的门后面（`--impl=rust` 时确实是）。
 所以今天**不能**把 Rust 的服务直接暴露出去——不是「不够完善」，是「没有门」。这条写进 §7。
 
+## 5.7 S13：`GET /contents` 列表由 Rust 答——过滤、排序、游标、taxonomy
+
+第二条路由，也是同一个读模型的另一半：一条查询里同时有过滤、排序、游标继续、taxonomy 聚合。
+它比单条难的地方全是「一句 SQL 里藏着一条规则」。
+
+**做了什么**
+
+- `query.rs`（新）：`parse` + `normalize` + `Cursor`。
+  - **17 个参数先登记再读**：`?stat=draft` 这种拼错的必须**拒**，因为静默忽略会回一页
+    「看起来对、其实全错」的结果，而调用方无法察觉（这是 Go 侧原话，也是 API 的立场）。
+  - 未知参数 → `badParam` 形状的 400（`invalid_request` + `field`）；
+    排序字段不认识 / 状态不认识 / 游标长度和排序不匹配 → 400 `unsupported_query`（**没有** `field` 的另一种形状）。
+    两种 400 形状不同，客户端就靠这个知道该改哪儿。
+  - `sort` 解析保留 Go 的一个细节：`-` 前缀裁在 trim 之后，所以 `"- title"` 的字段名是 `" title"`（拒绝）。
+  - `limit` 用 `i64::parse`（和 `strconv.Atoi` 一样接受 `+7`、拒 `7x`、拒空），0 → 默认 50，>500 → 500。
+  - `include_deleted` / `deleted_only` 只认 `strconv.ParseBool` 的那 6+6 种拼写；
+    `count` 则相反：**读不成布尔就等于没问**（Go 的 `wantsCount` 就是这样）。
+- `db.rs` 加了另一半：`where_clause` / `order_clause` / `cursor_clause` / `list` / `count` / `terms_for`。
+  - `where_clause(query, with_cursor)` 被 `list` 和 `count` 共用——这是 Go 的 `Count` 与 `Query` 共用
+    `buildWhere` 的同一个理由：**总数不可能描述一个和它那些行不同的集合**。
+  - 游标是字典序区间：`(a < ?a) OR (a = ?a AND b < ?b)`。它之所以不是 offset，是因为
+    被编辑的集合上 offset 会既重复又漏行，而这个 API 只有游标、没有页码，选了就收不回。
+  - taxonomy 一条查询取整页（`terms_for(ids)`），不是每行一次往返。
+  - `Text`（`?q=`）是 **SQL LIKE**（`title/excerpt/body LIKE %q%`），不是 FTS5——这回答了 N3.5 三问里的第三问。
+    好处：能逐字节对拍。代价：LIKE 只对 ASCII 折大小写，中文搜索是**子串**语义。
+- `contents.rs::list`：`parse` → `normalize` → 游标长度检查 → `index.list` → `?count=true` 时再加一次 `index.count`。
+- `api.rs`：`fail_field` 与 `fail` 分开（`field` 是 `omitempty` 的），`answer` 现在把 `uri.query()` 传下去。
+- `wire.rs`：`List{items, next_cursor, has_more, total}`；`Summary.modified_at` 改由**源文件 mtime（纳秒）**填；
+  `go_escape` 补了 `\b`/`\f`（见下）。
+
+**对拍方法**：`internal/serve/contents_list_parity_test.go`
+
+- 一张 36 条的查询表：默认/分页/每条一页/按标题/按更新时间/双键排序/`count`/kind/status/两个一起/全文搜索/
+  搜不到/单个 term/`term_all`/两个 term 混用/无匹配 term/locale/id/发布时间区间/更新时间区间/只看回收站/含回收站/
+  全部一次取，以及 **7 种拒绝**（拼错参数、坏排序、坏状态、坏 limit、坏 cursor、坏 term、坏时间、短 cursor、
+  坏布尔、`count=yes`）。
+- 每条都比 status / `Content-Type` / `Cache-Control` / `ETag` / `Content-Length` / **正文字节**；
+  拒绝的那几条还要求 Go 的正文够长（一个不说明原因的 400 不该能过）。
+- 另外一条专门测**游标双向兼容**：Go 发的游标拿去问 Rust（第二页、第三页都要对），
+  因为「两个第一页相同」完全可以在游标其实是两套含义时也通过。
+
+**抓出来的真差异**
+
+1. **零时间的游标值是 `-62135596800`，不是 `0`**（测试先红）。`sort=-updated_at` 时 Go 的 `cursorFor` 用
+   `s.UpdatedAt.Unix()`，而「没有这个时间」是零值 `time.Time`，它的 `Unix()` 是**公元 1 年**。
+   数据库里存的是 0，两者看起来都像「没有」，但游标携带的是**排序比较过的那个值**（D25）。
+   这不是笔误：`sortColumn` 是 `updated_at`（非 `COALESCE`），所以游标也必须拿同一列的值。
+2. **`?q=` 与 term 的 slug 规则不是可选的**：`term=tags:go` 要能找到写着 `Go` 的文章。
+   为此加了三条 `term` 大小写/连字符的用例，并把 `term_slug` 故意改坏做过一次反证（4 条子测试红）。
+3. **`serde_json` 写 `\b`/`\f`，`encoding/json` 写 `\u0008`/`\u000c`**（S12 的 D23 只覆盖了 `<>&`）。
+   这一片读 `wire.go` 时想到的，补了单测；今天的 fixture 里没有这两个字符，但正文是用户写的。
+   修法还是「序列化之后按字节改写」，但要**成对读转义**，否则 `\\b`（反斜杠 + 字母 b）会被改坏。
+
+**`/site` 才是浏览器套件真正的门**（新事实）
+
+列表搬完后再跑 `make e2e-rust`，还是 18 红，但**红的理由变了**：列表页现在拿到的是 500 屏幕，
+因为 studio 每页先问 `/api/v1/site`（站点标题、版本、`writable`、每 kind 计数），而它今天仍是 501。
+所以那 18 条不是「18 个端点」，是「`/site` + 写路径」：搬完 `/site` 才会看到第二层真正的红。
+这条修正了 S12 里「18 红按使用频率排」的读法：**排序单位是屏幕，不是请求**。
+
 ---
 
 ## 6. 决策日志
@@ -356,14 +422,18 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 | D22 | 11-24 | 索引里的 **Unix 0 = 没有这个时间**，不是 1970 | `reader.fromUnix(0)` 返回零值 `time.Time`，而 `omitzero` 把它整格省掉；真 epoch 是另一个值。把 0 当 1970 会让界面上出现作者没写过的日期 |
 | D23 | 11-24 | Rust 写 JSON 时**按 Go 的转义规则**再转一遍（`<` `>` `&` U+2028/9） | `encoding/json` 默认替 HTML 安全；`serde_json` 不。序列化之后按字节替换，是因为这三个字符在合法 JSON 里只可能出现在字符串里 |
 | D24 | 11-24 | 单条 `GET` **不带 `excerpt`**，列表才带 | 不是偏心：Go 的单条投影来自 `Content.Summarize()`，它不填 Excerpt。两边形状必须同源，不能因为“库里明明有”就多发一格 |
+| D25 | 11-24 | 游标里「没有时间」的值是**零值 `time.Time` 的 Unix**（`-62135596800`），不是 `0` | 游标携带的是排序**比较过的那个值**，不是时间的语义。`0` 是 DB 里的写法，`-62135596800` 是比较时的写法；换成 `0` 会让「第二页」和「第一页」的边界落在两处。对拍优先于好看（D19） |
+| D26 | 11-24 | 请求参数的三种失败**形状不同**：未知参数 `invalid_request`+`field`；不认识的排序/状态/游标 → `unsupported_query`（无 `field`）；`count` 读不成布尔 = 没问 | 前两种是调用方的两类错（拼错 vs 值不合法），客户端需要靠形状区分“改名字”与“改值”。`count` 不是过滤器，它只是个“要不要多跑一条查询”的开关，猜错它不该让整页失败 |
+| D27 | 11-24 | 列表对拍**连拒绝一起比**，且拒绝的正文必须是能说明问题的长度 | 只比 200 的话，搬一半的实现（把所有 400 都变成 500）也能绿；错误体是客户端唯一能据以纠正的信息 |
 
 ---
 
 ## 7. 未决问题
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
-2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；API 现在覆盖到「路由存在性」这一层（S7），
-   加上**第一条真路由**（S12：`GET /contents/{id}` 逐字节）。其余端点字节要一条一条搬。
+2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
+   API 覆盖到「路由存在性」（S7）+ 两条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`）。
+   其余端点字节要一条一条搬，且**单位是屏幕**：`/site` 是所有页面的门。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -387,7 +457,11 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 13. **Rust 的 `serve` 没有门**（S12）：没有认证、没有会话、没有 `--write`/`--admin` 判定，它假设自己
    永远站在 Go 后面。今天**不能**把它的端口直接暴露。要么在切走 `/api/v1` 之前先搬 auth（原计划是倒数第二步），
    要么继续用 `--impl=rust` 让 Go 管门。这是次序问题，不是遗漏。
-14. **`GET /contents` 列表还没搬**（S12 把它留给下一片）：它是浏览器套件里剩下最大的一片红。
-   开工前必须拍的三件（cursor 双向兼容 / term 的 `TermSlug` 规则 / `Text` 是否 FTS5）仍写在 N3.5 第四步里，一件未拍。
-15. **`kite serve` 现在要求一个项目**（S12）：`Config::load` 失败就不启动。这让两个 Go 测试改了起子进程的方式，
-   也意味着将来若要一个“只发 admin 不看项目”的模式，得显式加，而不是靠默认。
+14. ~~`GET /contents` 列表还没搬~~ → **已搬（S13）**。三问的答案：`Text` 是 **SQL LIKE** 不是 FTS5；
+    term 匹配走 `TermSlug`（ASCII 折小写、空格/斜杠/制表符 → 一个 `-`）；游标**双向兼容**已由 `TestTheRustApiContinuesAGoCursor` 守着。
+    下一片是 **`/site`**（浏览器套件的门），顺序与 D18 一致：它需要的计数/问题列表已经在 read model 里。
+15. ~~`kite serve` 现在要求一个项目~~ → 保留（S12）：`Config::load` 失败就不启动。将来若要「只发 admin 不看项目」的模式，得显式加。
+16. **`make e2e-rust` 的 18 红是「屏幕」不是「端点」**（S13 修正）：列表搬完后仍是 18，因为每页先问 `/site`。
+    这类「计数不变」最容易骗过自己：**红数不动不代表这一片没进展**，要看红的内容（500 屏幕 vs 缺元素）。
+17. **Rust 的 `/contents` 对 malformed `meta_json` 不报错**：Go 的 `metajson.Unmarshal` 失败会让整页 500，
+    Rust 只是读不到 `pinned`。索引器写的一定是合法 JSON，所以今天不构成差异，但它是一条**已知的不对称**。

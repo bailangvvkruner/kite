@@ -10,6 +10,7 @@ mod api;
 mod contents;
 mod db;
 mod project;
+mod query;
 mod serve;
 mod url;
 mod version;

@@ -108,13 +108,15 @@ pub async fn handle(
         // yet: a plain not-found, the same one a missing admin asset gets.
         return crate::web::not_found();
     };
-    answer(state, method, path).await
+    let query = uri.query().unwrap_or_default();
+    answer(state, method, path, query).await
 }
 
 async fn answer(
     state: std::sync::Arc<crate::contents::State>,
     method: Method,
     path: &str,
+    query: &str,
 ) -> Response {
     match verdict(&method, path) {
         Verdict::Unknown => {
@@ -136,10 +138,13 @@ async fn answer(
 
     // Ported routes, one at a time. The entry in the table above stays either
     // way: it is the API's surface, not this implementation's progress.
-    if method == Method::GET
-        && let Some(id) = capture("/contents/{id}", path)
-    {
-        return crate::contents::get(&state, &id).await;
+    if method == Method::GET {
+        if path == "/contents" {
+            return crate::contents::list(&state, query).await;
+        }
+        if let Some(id) = capture("/contents/{id}", path) {
+            return crate::contents::get(&state, &id).await;
+        }
     }
 
     // Ported, or not. Until one is, the honest answer is that this
@@ -232,13 +237,30 @@ struct Body {
 struct Detail {
     code: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    field: String,
 }
 
 pub(crate) fn fail(status: StatusCode, code: &'static str, message: &str) -> Response {
+    failing(status, code, message, "")
+}
+
+/// [`fail`] for a request whose fault is one input, which the answer names.
+pub(crate) fn fail_field(
+    status: StatusCode,
+    code: &'static str,
+    field: &str,
+    message: &str,
+) -> Response {
+    failing(status, code, message, field)
+}
+
+fn failing(status: StatusCode, code: &'static str, message: &str, field: &str) -> Response {
     let mut body = serde_json::to_vec(&Body {
         error: Detail {
             code,
             message: message.to_owned(),
+            field: field.to_owned(),
         },
     })
     // A struct of a string and a string reference: this cannot fail, and if it

@@ -64,7 +64,8 @@ func TestTheRustApiAnswersAnItemAsTheGoSideDoes(t *testing.T) {
 			}
 			if a, b := want.Header().Get("Content-Length"), got.Header().Get("Content-Length"); a != b {
 				t.Fatalf("Content-Length: go %q, rust %q", a, b)
-			}			// A 200 that is the same because both are empty would pass
+			}
+			// A 200 that is the same because both are empty would pass
 			// everything above and prove nothing.
 			if want.Code == http.StatusOK && want.Body.Len() < 2 {
 				t.Fatalf("go answered %d with an empty body", want.Code)

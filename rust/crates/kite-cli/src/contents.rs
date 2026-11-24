@@ -1,10 +1,9 @@
 //! The content endpoints, as far as they are ported.
 //!
-//! One route so far: `GET /api/v1/contents/{id}`. It is the first one on
-//! purpose. The studio opens an item before it does anything else, so this is
-//! the route that decides whether the browser suite can get past its first
-//! question — and, being a read of a row the Go indexer wrote, it is the one
-//! that proves the two sides agree about the read model at all.
+//! Two routes so far: the listing and one item. They are the first two on
+//! purpose. The studio asks for a page of items before an author does anything
+//! else, and then opens one of them — and, being reads of rows the Go indexer
+//! wrote, they are what proves the two sides agree about the read model at all.
 
 use std::sync::Arc;
 
@@ -14,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use crate::api::{self, PREFIX};
 use crate::db::ReadModel;
 use crate::project::Project;
+use crate::query;
 use crate::wire;
 
 /// What a request needs to be answered: the project, and its index.
@@ -29,6 +29,86 @@ impl State {
         let index = Arc::new(ReadModel::new(project.index_path()));
         Ok(Arc::new(Self { project, index }))
     }
+}
+
+/// `GET /api/v1/contents`.
+pub async fn list(state: &State, raw_query: &str) -> Response {
+    let listing = match query::parse(raw_query) {
+        Ok(listing) => listing,
+        Err(bad) => {
+            return api::fail_field(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &bad.field,
+                &bad.message,
+            );
+        }
+    };
+
+    let mut asked = listing.query;
+    if let Err(query::Unsupported(message)) = asked.normalize() {
+        return api::fail(StatusCode::BAD_REQUEST, "unsupported_query", &message);
+    }
+    // A cursor carries one value per sort key, so one taken from a different
+    // ordering cannot continue this one. The Go side refuses it with this
+    // sentence rather than returning a first page that looks like a next one.
+    if let Some(cursor) = &asked.cursor
+        && cursor.values.len() != asked.sort.len()
+    {
+        return api::fail(
+            StatusCode::BAD_REQUEST,
+            "unsupported_query",
+            "content: unsupported query: cursor does not match the sort order",
+        );
+    }
+
+    let page = match state.index.list(&asked).await {
+        Ok(page) => page,
+        Err(err) => return internal(err),
+    };
+
+    let items = page
+        .rows
+        .iter()
+        .map(|row| {
+            let terms = page.terms.get(&row.id).cloned().unwrap_or_default();
+            wire::summary_of(row, &terms, &state.project.resolver)
+        })
+        .collect::<Vec<_>>();
+
+    let mut out = wire::List {
+        items,
+        next_cursor: page.next_cursor,
+        has_more: page.has_more,
+        total: None,
+    };
+    // Counting is opt-in: it is a second query over the whole filtered set, and
+    // a listing that only wants the next page should not pay for it.
+    if listing.count {
+        match state.index.count(&asked).await {
+            Ok(total) => out.total = Some(total),
+            Err(err) => return internal(err),
+        }
+    }
+
+    let mut body = match serde_json::to_vec(&out) {
+        Ok(body) => body,
+        Err(err) => return internal(err.into()),
+    };
+    body.push(b'\n');
+    let body = wire::go_escape(&body);
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/json; charset=utf-8".to_owned(),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/contents/{id}`.
