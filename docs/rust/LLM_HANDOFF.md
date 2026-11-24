@@ -216,6 +216,21 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   TOML front matter（`+++`）在 Go 侧是支持的，`toml_edit` 能保注释地改写——这是真正需要它的地方。
 - ⬜ **第三步**：`GET /api/v1/site`、`/settings`、`/contents` 一族，按 N3 的开关一条条换掉。
 
+**第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
+上面三步都是“把项目读出来”，下面每一族端点要的是“把索引库查出来”。具体门槛：
+
+- Go 侧的读取面是 `internal/reader/reader.go`（579 行，`Get`/`GetMany`/`GetBySlug`/`Query`/`Count`/`CountTerms`/`Caps`），
+  加上 `internal/content/query.go` 的 `Query`（Kinds/Statuses/Locales/IDs/PublicAt/TermsAny/TermsAll/
+  Published/Updated/Text/IncludeDeleted/DeletedOnly/Sort/Cursor/Limit）与 `Cursor`——这是下一页必须整块拿下的东西。
+- 三件需要先拍的事（不然搬出来只是“看着像”）：
+  1. **cursor 兼容**：`Cursor` 是 `{"v":[...]}` 的 JSON 再 URL-safe 编码，值是各 sort key 的字符串。
+     两边必须能相互接住对方的 cursor（否则切实现的那一瞬间，正分页的浏览器会跳）。
+  2. **term 匹配**：`Query.TermsAny/TermsAll` 按 `TermSlug` 匹配，而 term 的 slug 规则与 `Slugify` 不是一回事。
+  3. **`Text` 搜索**：要弄清楚它是 SQL `LIKE` 还是 FTS5；前者能逐字节对拍，后者是两套排名词典。
+- 端点侧的两个额外依赖（别在第四步才撞上）：`GET /site` 的 `kite` 字段走 `kitew.Release` + `kite.lock`
+  + wrapper + `latest`，`problems` 来自 `site.Open` 的扫描；`GET /settings` 还要主题 manifest 自己声明的 schema。
+  也就是说：**READ 真搬通了，`/site` 也不等于明天就能开**，它要先把 `kitew`/`lock` 那几个小包围进来。
+
 **N4**：`spec/golden/` 落地（生成器在 Go 侧，`make golden`），把 `kite build` 的产物与 `sqlite3 .dump` 一并纳入。**必须早于 R5**。
 
 ---
