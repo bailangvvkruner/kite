@@ -1417,9 +1417,12 @@ dependencies = [
  "axum",
  "clap",
  "kite-core",
+ "kite-site",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tokio",
+ "turso",
 ]
 
 [[package]]

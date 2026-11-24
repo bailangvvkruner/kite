@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -147,11 +148,22 @@ var servingRE = regexp.MustCompile(`serving (http://\S+)`)
 
 // startRustServe starts `kite serve --port 0` and waits for it to say which port
 // it picked; a fixed sleep would either be slow or flaky.
+//
+// It is started inside a project, because it is a project server: asked to serve
+// one that is not there, it says so and exits, and a test that started it
+// anywhere would be comparing the admin against nothing.
 func startRustServe(t *testing.T, bin string) (base string, stop func()) {
 	t.Helper()
 
+	dir := t.TempDir()
+	project := "site:\n  title: Admin parity\n  baseURL: https://example.com\n"
+	if err := os.WriteFile(filepath.Join(dir, "kite.yaml"), []byte(project), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, bin, "serve", "--port", "0")
+	cmd.Dir = dir
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()

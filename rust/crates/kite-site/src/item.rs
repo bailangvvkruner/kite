@@ -257,6 +257,7 @@ mod tests {
             dir: "posts".to_owned(),
             layout: Layout::Bundle,
             taxonomies: vec!["tags".to_owned(), "categories".to_owned()],
+            route: "/posts/:slug".to_owned(),
         }
     }
 
@@ -266,6 +267,7 @@ mod tests {
             dir: "pages".to_owned(),
             layout: Layout::Single,
             taxonomies: Vec::new(),
+            route: "/:slug".to_owned(),
         }
     }
 

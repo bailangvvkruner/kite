@@ -1,0 +1,254 @@
+//! Where an item's page lives.
+//!
+//! The API reports a `url` for every item, and a caller compares it against the
+//! address bar. That makes it a contract, even though nothing here renders a
+//! page: the same item, asked of either implementation, has to be given the
+//! same address. So this is the Go resolver's arithmetic (`internal/render/url`),
+//! not an approximation of it — the base URL's path, the URL style, the locale
+//! prefix and the kind's route, in that order.
+
+use kite_site::config::Config;
+use kite_site::types::Kind;
+
+/// How a link is spelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// `/posts/hello/`, which a static host and a dynamic server both serve.
+    Directory,
+    /// `/posts/hello.html`, for a host without directory indexes.
+    Extension,
+}
+
+/// Builds the site's links.
+pub struct Resolver {
+    /// The base URL's path without its trailing slash: empty for a site at the
+    /// root of its host, `/blog` for one under a path.
+    prefix: String,
+    style: Style,
+    default_locale: String,
+    locale_prefix: bool,
+    routes: std::collections::BTreeMap<String, String>,
+}
+
+impl Resolver {
+    /// Reads the resolver out of a project's configuration.
+    pub fn new(config: &Config, kinds: &[Kind]) -> Self {
+        let style = match config.build.url_style.as_str() {
+            "extension" => Style::Extension,
+            _ => Style::Directory,
+        };
+        Self {
+            prefix: base_path(&config.site.base_url),
+            style,
+            default_locale: config.site.language.clone(),
+            locale_prefix: true,
+            routes: kinds
+                .iter()
+                .map(|kind| (kind.kind.clone(), kind.route.clone()))
+                .collect(),
+        }
+    }
+
+    /// Where an item of `kind` with `slug` appears, for a reader of `locale`.
+    pub fn for_item(&self, kind: &str, slug: &str, locale: &str) -> String {
+        let path = match self.routes.get(kind) {
+            Some(route) => expand(route, &[("slug", slug), ("kind", kind)]),
+            // A kind this project does not declare is linked by its slug
+            // alone, which is what the Go resolver does rather than refusing.
+            None => format!("/{slug}"),
+        };
+        self.finish(locale, &path)
+    }
+
+    fn finish(&self, locale: &str, path: &str) -> String {
+        let mut path = path.to_owned();
+        if self.locale_prefix && !locale.is_empty() && locale != self.default_locale {
+            path = format!("/{locale}{path}");
+        }
+        // The base path goes on last: under the extension style the home page
+        // is /blog/, not /blog.html.
+        format!("{}{}", self.prefix, self.decorate(&path))
+    }
+
+    fn decorate(&self, path: &str) -> String {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return "/".to_owned();
+        }
+        match self.style {
+            Style::Extension => format!("/{trimmed}.html"),
+            Style::Directory => format!("/{trimmed}/"),
+        }
+    }
+}
+
+/// The path part of a base URL, without its trailing slash.
+///
+/// Only the path is needed, so this does not parse a URL properly: a value with
+/// no scheme is a path of its own, which is how a site says "this host, under
+/// /blog".
+fn base_path(base_url: &str) -> String {
+    let rest = match base_url.find("://") {
+        Some(at) => &base_url[at + 3..],
+        None => base_url,
+    };
+    let rest = match base_url.find("://") {
+        Some(_) => match rest.find('/') {
+            Some(slash) => &rest[slash..],
+            None => "",
+        },
+        None => rest,
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    rest.trim_end_matches('/').to_owned()
+}
+
+/// Substitutes `:name` placeholders in a route pattern.
+fn expand(pattern: &str, values: &[(&str, &str)]) -> String {
+    if pattern.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for segment in pattern.trim_matches('/').split('/') {
+        match segment.strip_prefix(':') {
+            Some(name) => {
+                if let Some((_, value)) = values.iter().find(|(key, _)| *key == name) {
+                    out.push(path_segments(value));
+                }
+            }
+            None => out.push(segment.to_owned()),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// Escapes a value one segment at a time, so a slug such as `projects/tideline`
+/// is two segments rather than one holding `%2F`.
+fn path_segments(value: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in value.split('/') {
+        let escaped = match part {
+            "" => continue,
+            // A dot is a step up the path everywhere else; here it is a name.
+            "." | ".." => "%2E".repeat(part.len()),
+            part => path_escape(part),
+        };
+        parts.push(escaped);
+    }
+    parts.join("/")
+}
+
+/// Percent-encodes only what a path segment must escape.
+///
+/// Encoding every non-ASCII byte would turn a Chinese slug into an unreadable
+/// address, so letters and digits of any script stay as they are.
+fn path_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if safe_in_path(ch) {
+            out.push(ch);
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buf).as_bytes() {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn safe_in_path(ch: char) -> bool {
+    match ch {
+        'a'..='z' | 'A'..='Z' | '0'..='9' => true,
+        '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';'
+        | '=' | ':' | '@' => true,
+        ch if ch.is_ascii() => false,
+        ch => ch.is_alphabetic() || ch.is_numeric() || is_mark(ch),
+    }
+}
+
+/// Whether a character is a combining mark, which a slug may keep.
+fn is_mark(ch: char) -> bool {
+    matches!(ch,
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE20}'..='\u{FE2F}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kite_site::types;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A project written to disk and loaded the way the server loads one, so
+    /// that the tests exercise the defaults `config::load` settles rather than
+    /// a struct filled in by hand.
+    fn resolver(yaml: &str) -> Resolver {
+        let config = load(yaml);
+        let kinds = types::kinds(&config);
+        Resolver::new(&config, &kinds)
+    }
+
+    fn load(yaml: &str) -> Config {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "kite-url-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).expect("create the project");
+        std::fs::write(root.join("kite.yaml"), yaml).expect("write the project");
+        let config = kite_site::config::load(&root).expect("load the project");
+        let _ = std::fs::remove_dir_all(&root);
+        config
+    }
+
+    #[test]
+    fn an_item_is_linked_through_its_kind_route() {
+        let r = resolver("site:\n  baseURL: https://example.com\n");
+        assert_eq!(r.for_item("post", "hello", ""), "/posts/hello/");
+        assert_eq!(r.for_item("page", "about", ""), "/about/");
+    }
+
+    #[test]
+    fn the_base_path_comes_before_everything() {
+        let r = resolver("site:\n  baseURL: https://example.github.io/blog/\n");
+        assert_eq!(r.for_item("post", "hello", ""), "/blog/posts/hello/");
+    }
+
+    #[test]
+    fn the_extension_style_names_a_file() {
+        let r = resolver("site:\n  baseURL: https://example.com\nbuild:\n  urlStyle: extension\n");
+        assert_eq!(r.for_item("post", "hello", ""), "/posts/hello.html");
+    }
+
+    #[test]
+    fn a_locale_that_is_not_the_default_goes_in_front() {
+        let r = resolver("site:\n  baseURL: https://example.com\n  language: en\n");
+        assert_eq!(r.for_item("post", "hello", "en"), "/posts/hello/");
+        assert_eq!(r.for_item("post", "hello", "zh"), "/zh/posts/hello/");
+    }
+
+    #[test]
+    fn a_declared_kind_links_where_it_says() {
+        let r = resolver(
+            "site:\n  baseURL: https://example.com\ncontent:\n  types:\n    - kind: note\n      dir: notes\n",
+        );
+        assert_eq!(r.for_item("note", "first", ""), "/notes/first/");
+    }
+
+    #[test]
+    fn a_slug_is_escaped_one_segment_at_a_time() {
+        let r = resolver("site:\n  baseURL: https://example.com\n");
+        assert_eq!(r.for_item("post", "a b", ""), "/posts/a%20b/");
+        assert_eq!(
+            r.for_item("post", "projects/tideline", ""),
+            "/posts/projects/tideline/"
+        );
+        assert_eq!(r.for_item("post", "中文", ""), "/posts/中文/");
+        assert_eq!(r.for_item("post", "..", ""), "/posts/%2E%2E/");
+    }
+}

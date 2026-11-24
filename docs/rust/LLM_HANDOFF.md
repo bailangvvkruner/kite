@@ -229,7 +229,8 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   不是忘了做；理由与下一步见 RETRO S10。
 - ⬜ **第二步下半：写 + TOML + 主题声明的内容类型落盘。** 读已经通了，写（`content.Writer`）还没开工；
   TOML front matter（`+++`）在 Go 侧是支持的，`toml_edit` 能保注释地改写——这是真正需要它的地方。
-- ⬜ **第三步**：`GET /api/v1/site`、`/settings`、`/contents` 一族，按 N3 的开关一条条换掉。
+- ✅ **第三步第一条（S12）：`GET /api/v1/contents/{id}`。** 见 §5.6。索引库用 turso 异步读，
+  答案与 Go 逐字节相同（`internal/serve/contents_parity_test.go`）。剩下的 `/site`、`/settings`、`/contents` 列表排队。
 
 **第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
 上面三步都是“把项目读出来”，下面每一族端点要的是“把索引库查出来”。具体门槛：
@@ -281,6 +282,52 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 ---
 
+## 5.6 S12：`GET /contents/{id}` 由 Rust 答，字节与 Go 相同
+
+这一片是「纯 Rust + Turso 异步」的第一滴血：Rust 有真正的一条读路由了，且它读的是**Go 写的那份索引**。
+
+**做了什么**
+
+- `rust/crates/kite-cli/src/db.rs`：用 `turso::Builder::new_local` 打开 `.kite/cache/index.db`。
+  列名与 `internal/reader` 的 `selectColumns` **同序同拼写**（`SELECT *` 会让索引器加一列时把值悄悄读进错的字段）。
+- `project.rs`：`Config::load` + `types::kinds` → `url::Resolver`，整个 `kite serve` 生命周期只读一次（每次请求重读
+  kite.yaml 会让两个调用方在保存的瞬间看到两个项目）。
+- `url.rs`（上一轮末尾写的）：Go URL resolver 的 Rust 版——路由模板、base path、locale 前缀、
+  `.html`/目录风格、逐段转义（`中文` 保留、`..` → `%2E%2E`）。**这是 `/posts/a-real-post/` 这种 URL 的来源。**
+- `wire.rs`：`Summary`/`Item` 的形状 = `internal/api/wire.go` 的形状（字段名、顺序、omitempty）。
+- `contents.rs`：`GET /api/v1/contents/{id}` → 读行 → 读 terms → 投影 → JSON + `ETag: "<revision>"`。
+- `api.rs`：路由表之外多一个 `verdict()`（404 / 405 / 存在三态），再一层「这条搬了没有」的分发。
+  两件事分开的好处：路由表是 API 的表面，**不是**实现的进度；一条路由排队时仍然诚实回 501。
+
+**对拍方法**：`internal/serve/contents_parity_test.go` 起两套服务器（同一项目、同一个 Go 索引器写的库），
+逐个 id 比 status / `Content-Type` / `Cache-Control` / `ETag` / `Content-Length` / **正文字节**，外加一个不存在的 id。
+四个 id 里三篇是 fixture、一篇是 `kite` 生成的真实文章；还断言 Go 那边真的回了 200 且正文非空——
+否则「两个 404 相同」也会让测试绿。
+
+**抓出来的三个真差异（都是测试先红）**
+
+1. **单条不携带 `excerpt`**。`Reader.Query` 填 `Summary.Excerpt`（给列表用），`Content.Summarize()` 不填，
+   所以 Go 的 `/contents/{id}` 从来没有 `excerpt` 这一格。Rust 一开始照 DB 老实给了——多了 72 字节。
+2. **Unix 0 不是 1970，是「没有」**。`fromUnix(0)` 返回 `time.Time{}`，`omitzero` 把它整格省掉；
+   而 `time.Unix(0,0)`（真 epoch）是另一个值、会被打出来。Rust 必须按「0 = 缺」翻译，否则 mock 出来的
+   `created_at: 1970-01-01` 会出现在界面上，而作者会试着改它。
+3. **`encoding/json` 会转义 `<` `>` `&`**（还有 U+2028/9），`serde_json` 不会。正文里有 HTML 时两边差字节。
+   修法不是逐字段手转义，而是在序列化**之后**按字节替换——这三个字符在合法 JSON 里只可能出现在字符串内部。
+
+**又一次被证明的旧账**：Rust 侧不读项目的时候 `kite serve` 能在任何目录起来；一旦要读项目，
+所有把它当「一个会回 501 的空壳」用的测试地点都得先给它一个项目。`internal/serve` 的 helper 与
+`web/admin_parity_test.go` 都因此改成了「在项目里起子进程」。这是**对的**：Go 的 `kite serve` 也不在项目外启动。
+
+**浏览器套件（`make e2e-rust`）现在过了起跑线**：Rust 能回答 `GET /contents/{id}` 了，套件从
+「never answered」推进到 18 failed（Go 侧是 14 passed / 4 failed）。18 条全部卡在还没搬的端点：
+`/site`（每页都要）、`/contents` 列表（列表页、编辑器侧栏）、`/settings`、`PUT /contents/{id}`、`/taxonomies`、
+`/preview`、媒体上传。**这 18 条就是下一片的待办清单，而且是按使用频率排的。**
+
+**独立运行的安全事实**：Rust 的 `serve` 还没有认证/会话，它假设自己站在 Go 的门后面（`--impl=rust` 时确实是）。
+所以今天**不能**把 Rust 的服务直接暴露出去——不是「不够完善」，是「没有门」。这条写进 §7。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -305,6 +352,10 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 | D18 | 11-24 | **read model 先于端点**：端点先搬的路走不通，因为每条路由都挂在整项目快照 `View` 上 | 连 `wordcount` 都要整条渲染链；先做 `kite-site dump` 把“项目是什么”变成可对拍的契约，再谈 `/api/v1/site` |
 | D19 | 11-24 | 对拍的顺序是**值 → 行为**：先比“解析/归一化之后是什么”，再比“拿它做了什么”（S9 是 config 的值，S7 之前是索引的行） | 值的差异能落在一行 diff 上；行为差异要跑一整个站点才知道。同一个理由也适用于浮点（只打 `f*`）和 schema（不进 v1） |
 | D20 | 11-24 | dump 里**映射与 taxonomy 一律按名排序**，时间一律是 **Unix 秒**，正文只比**字节长度** | 映射没有顺序：文件里写的次序是排版，不是值；同一个映射换个写法就应当是同一条 diff。时间只比瞬间，格式化的字符串是各自的排版。正文本身留给下一步（渲染），今天比它等于提前搬渲染器 |
+| D21 | 11-24 | Rust 读**同一份** `.kite/cache/index.db`，但**惰性打开**：启动时不存在不是错，每个请求一条新连接 | 索引器还是 Go，库可能在服务器跑起来之后才被创建；而“缓存了一个没有索引”的服务器会一直到重启前都说“没这篇文章”。每请求一条连接顺便让读看到索引器的最后一笔写 |
+| D22 | 11-24 | 索引里的 **Unix 0 = 没有这个时间**，不是 1970 | `reader.fromUnix(0)` 返回零值 `time.Time`，而 `omitzero` 把它整格省掉；真 epoch 是另一个值。把 0 当 1970 会让界面上出现作者没写过的日期 |
+| D23 | 11-24 | Rust 写 JSON 时**按 Go 的转义规则**再转一遍（`<` `>` `&` U+2028/9） | `encoding/json` 默认替 HTML 安全；`serde_json` 不。序列化之后按字节替换，是因为这三个字符在合法 JSON 里只可能出现在字符串里 |
+| D24 | 11-24 | 单条 `GET` **不带 `excerpt`**，列表才带 | 不是偏心：Go 的单条投影来自 `Content.Summarize()`，它不填 Excerpt。两边形状必须同源，不能因为“库里明明有”就多发一格 |
 
 ---
 
@@ -312,7 +363,7 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；API 现在覆盖到「路由存在性」这一层（S7），
-   端点字节要等 N3.5 一族一族搬。
+   加上**第一条真路由**（S12：`GET /contents/{id}` 逐字节）。其余端点字节要一条一条搬。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -333,3 +384,10 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 12. **TOML front matter 在 Rust 侧是明确拒绝的**（`frontmatter.rs`：`+++` 直接报错，不静默当正文）。
    理由：读它的正确形状是「保注释的往返编辑」（`toml_edit`），而读只有一半的 TOML 会在写回时丢掉用户的注释。
    所以 TOML 与写一起做，不单独做读。
+13. **Rust 的 `serve` 没有门**（S12）：没有认证、没有会话、没有 `--write`/`--admin` 判定，它假设自己
+   永远站在 Go 后面。今天**不能**把它的端口直接暴露。要么在切走 `/api/v1` 之前先搬 auth（原计划是倒数第二步），
+   要么继续用 `--impl=rust` 让 Go 管门。这是次序问题，不是遗漏。
+14. **`GET /contents` 列表还没搬**（S12 把它留给下一片）：它是浏览器套件里剩下最大的一片红。
+   开工前必须拍的三件（cursor 双向兼容 / term 的 `TermSlug` 规则 / `Text` 是否 FTS5）仍写在 N3.5 第四步里，一件未拍。
+15. **`kite serve` 现在要求一个项目**（S12）：`Config::load` 失败就不启动。这让两个 Go 测试改了起子进程的方式，
+   也意味着将来若要一个“只发 admin 不看项目”的模式，得显式加，而不是靠默认。

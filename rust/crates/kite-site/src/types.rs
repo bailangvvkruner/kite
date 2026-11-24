@@ -17,11 +17,14 @@ pub enum Layout {
     Single,
 }
 
-/// One kind of content, reduced to what finding its files needs.
+/// One kind of content, reduced to what finding its files and linking its
+/// items needs.
 #[derive(Debug, Clone)]
 pub struct Kind {
     pub kind: String,
     pub dir: String,
+    /// Where an item's page lives, with `:slug` standing for its slug.
+    pub route: String,
     pub layout: Layout,
     pub taxonomies: Vec<String>,
 }
@@ -33,12 +36,14 @@ pub fn kinds(config: &Config) -> Vec<Kind> {
         Kind {
             kind: "post".to_owned(),
             dir: "posts".to_owned(),
+            route: "/posts/:slug".to_owned(),
             layout: Layout::Bundle,
             taxonomies: vec!["tags".to_owned(), "categories".to_owned()],
         },
         Kind {
             kind: "page".to_owned(),
             dir: "pages".to_owned(),
+            route: "/:slug".to_owned(),
             layout: Layout::Single,
             taxonomies: Vec::new(),
         },
@@ -49,8 +54,16 @@ pub fn kinds(config: &Config) -> Vec<Kind> {
         } else {
             declared.dir.clone()
         };
+        // A declared kind that leaves out its route lives at `/<dir>/:slug`,
+        // which is the Go side's default and the reason `dir` is settled first.
+        let route = if declared.route.is_empty() {
+            format!("/{dir}/:slug")
+        } else {
+            declared.route.clone()
+        };
         out.push(Kind {
             kind: declared.kind.clone(),
+            route,
             layout: match declared.layout.as_str() {
                 "single" => Layout::Single,
                 _ => Layout::Bundle,

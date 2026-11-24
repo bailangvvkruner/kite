@@ -31,6 +31,10 @@ impl Serve {
         }
         let listener = tokio::net::TcpListener::bind((self.addr.as_str(), self.port)).await?;
         let local = listener.local_addr()?;
+        // The project is read before the handshake, not after: a parent that
+        // was told "serving" should not then discover this binary cannot open
+        // the very project it was started in.
+        let state = crate::contents::State::open(&std::env::current_dir()?).await?;
         // One line, and early: whatever starts this from a test or a script has
         // to be able to find the port that was picked.
         println!("serving http://{local}");
@@ -38,7 +42,11 @@ impl Serve {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
         // The admin's files first; everything else is the API or a 404.
-        axum::serve(listener, crate::web::router().fallback(crate::api::handle)).await?;
+        let api = move |method, uri| {
+            let state = std::sync::Arc::clone(&state);
+            async move { crate::api::handle(state, method, uri).await }
+        };
+        axum::serve(listener, crate::web::router().fallback(api)).await?;
         Ok(())
     }
 }

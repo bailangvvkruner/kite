@@ -25,9 +25,9 @@ import (
 // has to change who answers the API and nothing else, or a bug in the handover
 // shows up as a 404 somewhere unrelated.
 func TestTheRustApiChangesNothingButWhoAnswers(t *testing.T) {
-	rust := rustImpl(t)
-
 	root := newProject(t, 1)
+	rust := rustImpl(t, root)
+
 	fromGo := newServer(t, root, serve.Options{Admin: true}).Handler()
 	fromRust := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
@@ -73,8 +73,8 @@ func TestTheRustApiChangesNothingButWhoAnswers(t *testing.T) {
 // unfinished" from "your URL is wrong", and so that a half-finished migration
 // is never mistaken for a working one.
 func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
-	rust := rustImpl(t)
 	root := newProject(t, 1)
+	rust := rustImpl(t, root)
 	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
 	for _, ask := range []struct{ method, path string }{
@@ -102,8 +102,8 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 // before anything is forwarded, so a route that has moved is not a way around
 // the door.
 func TestTheRustApiIsStillBehindTheGoDoor(t *testing.T) {
-	rust := rustImpl(t)
 	root := newProject(t, 1)
+	rust := rustImpl(t, root)
 
 	account, err := auth.SetPassword(root, "admin", "correct horse battery")
 	if err != nil {
@@ -125,13 +125,15 @@ func TestTheRustApiIsStillBehindTheGoDoor(t *testing.T) {
 // rustImpl starts the Rust implementation, or skips. It is a child process and
 // not a handler because the point is that the two are separate programs: a
 // shared handler would prove nothing about the way they talk.
-func rustImpl(t *testing.T) *url.URL {
+func rustImpl(t *testing.T, dir string) *url.URL {
 	t.Helper()
 	bin := os.Getenv("KITE_RUST_BIN")
 	if bin == "" {
 		t.Skip("set KITE_RUST_BIN=rust/target/debug/kite to compare implementations")
 	}
-	base, stop, err := serve.StartImpl(context.Background(), bin, t.TempDir(), quietLog())
+	// Started in the project, not in a scratch directory: it reads the project
+	// it is asked about, so a child that cannot open one cannot answer either.
+	base, stop, err := serve.StartImpl(context.Background(), bin, dir, quietLog())
 	if err != nil {
 		t.Fatalf("start the rust implementation: %v", err)
 	}

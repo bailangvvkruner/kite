@@ -97,46 +97,108 @@ const ROUTES: &[(&str, &str)] = &[
 /// Unknown paths are 404 and wrong methods are 405 before a single handler
 /// runs, because a caller has to be able to tell them apart — the distinction a
 /// client needs most when writes arrive next to reads.
-pub async fn handle(method: Method, uri: Uri) -> Response {
+pub async fn handle(
+    state: std::sync::Arc<crate::contents::State>,
+    method: Method,
+    uri: Uri,
+) -> Response {
     let path = uri.path();
     let Some(path) = path.strip_prefix(PREFIX) else {
         // Outside the API this program serves the site, which it does not do
         // yet: a plain not-found, the same one a missing admin asset gets.
         return crate::web::not_found();
     };
-    answer(method.as_str(), path)
+    answer(state, method, path).await
 }
 
-fn answer(method: &str, path: &str) -> Response {
-    let (mut exists, mut allowed) = (false, false);
-    for (route_method, route) in ROUTES {
-        if matches(route, path) {
-            exists = true;
-            allowed |= *route_method == method;
+async fn answer(
+    state: std::sync::Arc<crate::contents::State>,
+    method: Method,
+    path: &str,
+) -> Response {
+    match verdict(&method, path) {
+        Verdict::Unknown => {
+            return fail(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                &format!("no such endpoint: {PREFIX}{path}"),
+            );
         }
+        Verdict::WrongVerb => {
+            return fail(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "invalid_request",
+                &format!("{} is not allowed on {PREFIX}{path}", method.as_str()),
+            );
+        }
+        Verdict::Known => {}
     }
 
-    if !exists {
-        return fail(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            &format!("no such endpoint: {PREFIX}{path}"),
-        );
+    // Ported routes, one at a time. The entry in the table above stays either
+    // way: it is the API's surface, not this implementation's progress.
+    if method == Method::GET
+        && let Some(id) = capture("/contents/{id}", path)
+    {
+        return crate::contents::get(&state, &id).await;
     }
-    if !allowed {
-        return fail(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "invalid_request",
-            &format!("{method} is not allowed on {PREFIX}{path}"),
-        );
-    }
+
     // Ported, or not. Until one is, the honest answer is that this
     // implementation does not answer it, rather than an empty success.
     fail(
         StatusCode::NOT_IMPLEMENTED,
         "internal",
-        &format!("not ported yet: {method} {PREFIX}{path}"),
+        &format!("not ported yet: {} {PREFIX}{path}", method.as_str()),
     )
+}
+
+/// What the route table says about a request, before a handler is involved.
+///
+/// It knows nothing about what is implemented: those are different questions,
+/// and keeping them apart is what lets a route answer 501 honestly instead of
+/// disappearing from the API while it waits its turn.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Unknown,
+    WrongVerb,
+    Known,
+}
+
+fn verdict(method: &Method, path: &str) -> Verdict {
+    let (mut exists, mut allowed) = (false, false);
+    for (route_method, route) in ROUTES {
+        if matches(route, path) {
+            exists = true;
+            allowed |= *route_method == method.as_str();
+        }
+    }
+    match (exists, allowed) {
+        (false, _) => Verdict::Unknown,
+        (true, false) => Verdict::WrongVerb,
+        (true, true) => Verdict::Known,
+    }
+}
+
+/// The value of a single-segment parameter, when the path matches the pattern.
+///
+/// Only the routes this implementation answers need this; the table above turns
+/// existence and verbs into answers without knowing what an id is.
+fn capture(pattern: &str, path: &str) -> Option<String> {
+    let mut route = pattern.split('/');
+    let mut asked = path.split('/');
+    let mut found = None;
+    loop {
+        match (route.next(), asked.next()) {
+            (None, None) => return found,
+            (Some(segment), Some(value)) if segment.starts_with('{') && segment.ends_with('}') => {
+                if value.is_empty() {
+                    return None;
+                }
+                found = Some(value.to_owned());
+            }
+            (Some(segment), Some(value)) if segment == value => {}
+            _ => return None,
+        }
+    }
 }
 
 /// Whether a route pattern matches a path.
@@ -172,7 +234,7 @@ struct Detail {
     message: String,
 }
 
-fn fail(status: StatusCode, code: &'static str, message: &str) -> Response {
+pub(crate) fn fail(status: StatusCode, code: &'static str, message: &str) -> Response {
     let mut body = serde_json::to_vec(&Body {
         error: Detail {
             code,
@@ -203,32 +265,29 @@ fn fail(status: StatusCode, code: &'static str, message: &str) -> Response {
 mod tests {
     use super::*;
 
-    fn status_of(method: &str, path: &str) -> StatusCode {
-        answer(method, path).status()
+    fn verdict_of(method: &str, path: &str) -> Verdict {
+        verdict(&Method::from_bytes(method.as_bytes()).unwrap(), path)
     }
 
     #[test]
     fn a_route_that_does_not_exist_is_a_404() {
-        assert_eq!(status_of("GET", "/nope"), StatusCode::NOT_FOUND);
-        assert_eq!(status_of("GET", "/contents/a/b/c"), StatusCode::NOT_FOUND);
+        assert_eq!(verdict_of("GET", "/nope"), Verdict::Unknown);
+        assert_eq!(verdict_of("GET", "/contents/a/b/c"), Verdict::Unknown);
     }
 
     #[test]
     fn a_route_that_exists_under_another_verb_is_a_405() {
-        assert_eq!(status_of("POST", "/site"), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(
-            status_of("GET", "/auth/login"),
-            StatusCode::METHOD_NOT_ALLOWED
-        );
+        assert_eq!(verdict_of("POST", "/site"), Verdict::WrongVerb);
+        assert_eq!(verdict_of("GET", "/auth/login"), Verdict::WrongVerb);
     }
 
     #[test]
-    fn a_route_that_exists_and_is_not_ported_says_so() {
-        assert_eq!(status_of("GET", "/site"), StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(
-            status_of("GET", "/contents/abc"),
-            StatusCode::NOT_IMPLEMENTED
-        );
+    fn a_route_that_exists_and_is_answered_is_known() {
+        assert_eq!(verdict_of("GET", "/contents/abc"), Verdict::Known);
+        // And one that is not answered yet is still a route: its turn has not
+        // come, which is a different thing from not existing.
+        assert_eq!(verdict_of("GET", "/site"), Verdict::Known);
+        assert_eq!(verdict_of("PUT", "/contents/abc"), Verdict::Known);
     }
 
     #[test]
@@ -240,6 +299,16 @@ mod tests {
             "/contents/{id}/media/{name}",
             "/contents/abc/media/a.png"
         ));
+    }
+
+    #[test]
+    fn a_parameter_is_read_out_whole() {
+        assert_eq!(
+            capture("/contents/{id}", "/contents/01ABC"),
+            Some("01ABC".to_owned())
+        );
+        assert_eq!(capture("/contents/{id}", "/contents"), None);
+        assert_eq!(capture("/contents/{id}", "/site"), None);
     }
 
     #[test]

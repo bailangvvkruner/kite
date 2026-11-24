@@ -7,9 +7,14 @@
 use clap::{CommandFactory, Parser, Subcommand};
 
 mod api;
+mod contents;
+mod db;
+mod project;
 mod serve;
+mod url;
 mod version;
 mod web;
+mod wire;
 
 #[derive(Debug, Parser)]
 #[command(

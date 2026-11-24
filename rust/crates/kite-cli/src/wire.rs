@@ -1,0 +1,275 @@
+//! The JSON the API answers in.
+//!
+//! Every type here is spelled the way `internal/api/wire.go` spells it: the
+//! same field names, in the same order, with the same ones left out when they
+//! are empty. Field order is not decoration — `encoding/json` writes a struct's
+//! fields in declaration order, so a client that diffs two answers (and the
+//! parity tests certainly do) sees a reordering as a change.
+//!
+//! Two Go habits are reproduced on purpose:
+//!
+//! * A string is escaped so that `<`, `>` and `&` never appear literally, which
+//!   `encoding/json` does by default to make a JSON document safe inside HTML.
+//! * A time is written as RFC 3339 in UTC, and a time the item does not record
+//!   is left out rather than sent as the year 1.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::db::Row;
+use crate::url::Resolver;
+
+/// One row of a listing.
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub id: String,
+    pub kind: String,
+    pub slug: String,
+    pub title: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub locale: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub excerpt: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub taxonomies: BTreeMap<String, Vec<String>>,
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub locator: String,
+    pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+/// One item in full: a summary, then what only a single item carries.
+#[derive(Debug, Serialize)]
+pub struct Item {
+    #[serde(flatten)]
+    pub summary: Summary,
+    pub body: String,
+    pub body_format: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Projects an indexed row onto the wire, as `summaryOf` does.
+pub fn summary_of(
+    row: &Row,
+    terms: &BTreeMap<String, Vec<String>>,
+    resolver: &Resolver,
+) -> Summary {
+    Summary {
+        id: row.id.clone(),
+        kind: row.kind.clone(),
+        slug: row.slug.clone(),
+        title: row.title.clone(),
+        status: row.status.clone(),
+        locale: row.locale.clone(),
+        excerpt: row.excerpt.clone(),
+        taxonomies: terms.clone(),
+        url: resolver.for_item(&row.kind, &row.slug, &row.locale),
+        locator: row.locator.clone(),
+        revision: row.revision.clone(),
+        created_at: timestamp(Some(row.created_at)),
+        updated_at: timestamp(Some(row.updated_at)),
+        published_at: timestamp(row.published_at),
+        // A single item leaves this out: it is for a list that wants a date
+        // when the item records none of its own.
+        modified_at: None,
+        pinned: pinned(&row.meta_json),
+    }
+}
+
+/// Projects an indexed row onto the wire, as `itemOf` does.
+///
+/// The excerpt is left out, and that is not an omission: a single item is
+/// projected from the item itself, whose summary does not carry one — only a
+/// listing has an excerpt to show. Sending it anyway would be a field a client
+/// reads for an item and not for the same item in a list.
+pub fn item_of(row: &Row, terms: &BTreeMap<String, Vec<String>>, resolver: &Resolver) -> Item {
+    let mut summary = summary_of(row, terms, resolver);
+    summary.excerpt = String::new();
+    Item {
+        summary,
+        body: row.body.clone(),
+        body_format: row.body_format.clone(),
+        meta: meta(&row.meta_json),
+        aliases: aliases(&row.aliases_json),
+        deleted_at: timestamp(row.deleted_at),
+    }
+}
+
+/// Whether the author pinned the item, which is what `meta.pinned` means.
+fn pinned(meta_json: &str) -> bool {
+    meta(meta_json)
+        .get("pinned")
+        .is_some_and(|value| value.as_bool() == Some(true))
+}
+
+/// An item's metadata, as the reader hands it over.
+///
+/// The index stores it with times as `{"$time": "..."}` and floats keeping a
+/// `.0`, so that a date and a count survive the trip; the wire sends the
+/// values a client can use, which means restoring both on the way out.
+fn meta(meta_json: &str) -> BTreeMap<String, Value> {
+    match serde_json::from_str::<Value>(meta_json) {
+        Ok(Value::Object(map)) => map
+            .into_iter()
+            .map(|(key, value)| (key, restore(value)))
+            .collect(),
+        // A row the indexer wrote cannot be unreadable JSON unless something
+        // outside this server wrote it; an item without metadata is the least
+        // surprising answer then, and the tests compare against a real index.
+        _ => BTreeMap::new(),
+    }
+}
+
+fn restore(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some(Value::String(time)) = map.get("$time")
+            {
+                return Value::String(time.clone());
+            }
+            Value::Object(map.into_iter().map(|(k, v)| (k, restore(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(restore).collect()),
+        // A number that kept its fraction is a float; one that did not is an
+        // integer. Both are written back the way Go writes them.
+        Value::Number(number) => Value::Number(number),
+        other => other,
+    }
+}
+
+fn aliases(aliases_json: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(aliases_json).unwrap_or_default()
+}
+
+/// A unix second as the wire spells it.
+///
+/// Zero means "the item does not record this", not "1970": the index stores
+/// the absence of a time as 0, and the Go reader turns that back into a time it
+/// then leaves out of the answer. An epoch date in a studio is a date an author
+/// would try to edit.
+fn timestamp(unix: Option<i64>) -> Option<String> {
+    let unix = unix.filter(|unix| *unix != 0)?;
+    let (days, seconds) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+/// The civil date of a count of days since 1970-01-01, by Howard Hinnant's
+/// algorithm. It is the inverse of the one that reads a date in `kite-site`,
+/// and it is here rather than in a date crate because one function is not a
+/// dependency.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+/// JSON as Go writes it: the bytes of `serde_json`, with the characters
+/// `encoding/json` escapes so a document can be embedded in HTML left escaped.
+///
+/// None of these characters can appear outside a string in valid JSON, so this
+/// is a byte substitution rather than something that has to understand the
+/// document it is editing.
+pub fn go_escape(json: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(json.len());
+    for byte in json {
+        match byte {
+            b'<' => out.extend_from_slice(b"\\u003c"),
+            b'>' => out.extend_from_slice(b"\\u003e"),
+            b'&' => out.extend_from_slice(b"\\u0026"),
+            _ => out.push(*byte),
+        }
+    }
+    // U+2028 and U+2029 are valid JSON but end a line in some parsers, so Go
+    // escapes them too. They are three bytes each, and never ASCII.
+    let escaped = String::from_utf8_lossy(&out);
+    if escaped.contains(['\u{2028}', '\u{2029}']) {
+        return escaped
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+            .into_bytes();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_is_written_in_utc_seconds() {
+        assert_eq!(timestamp(Some(0)), None);
+        assert_eq!(
+            timestamp(Some(1_795_519_526)).unwrap(),
+            "2026-11-24T11:25:26Z"
+        );
+        assert_eq!(timestamp(None), None);
+    }
+
+    #[test]
+    fn a_time_before_the_epoch_is_still_a_time() {
+        assert_eq!(timestamp(Some(-1)).unwrap(), "1969-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn a_stored_time_becomes_the_string_a_client_can_read() {
+        let value = restore(serde_json::json!({"at": {"$time": "2026-11-24T11:25:26Z"}}));
+        assert_eq!(value["at"], serde_json::json!("2026-11-24T11:25:26Z"));
+    }
+
+    #[test]
+    fn a_pinned_item_says_so() {
+        assert!(pinned(r#"{"pinned":true}"#));
+        assert!(!pinned(r#"{"pinned":"yes"}"#));
+        assert!(!pinned("{}"));
+        assert!(!pinned("not json"));
+    }
+
+    #[test]
+    fn the_document_escapes_what_go_escapes() {
+        let json = br#"{"body":"a <b> & c"}"#;
+        assert_eq!(
+            String::from_utf8(go_escape(json)).unwrap(),
+            r#"{"body":"a \u003cb\u003e \u0026 c"}"#
+        );
+    }
+}
