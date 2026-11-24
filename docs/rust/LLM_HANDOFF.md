@@ -42,6 +42,7 @@
 | Cargo 源 | 被 `.cargo/config.toml` 替换为 `rsproxy.cn`；**本机偶尔连不上**（走 127.0.0.1 代理） |
 | 离线构建 | 本地 cache 已有 836 个 crate（含 clap 4.6.7、serde_json 1.0.154）→ `cargo build --offline` 可靠且更快 |
 | bash / make | **本机都没有**。本地一律直接调 `cargo` / `go`；`make` 目标只保证在 CI（Linux）上成立 |
+| C 工具链 | `D:\rust\mingw64\bin\{gcc,cc}.exe`，**已在 PATH**。R2 要的 `rusqlite` + `bundled` 的 SQLite 可以直接编，不需要再装东西 |
 
 常用命令：
 

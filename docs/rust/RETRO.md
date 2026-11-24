@@ -99,6 +99,11 @@ rust-port.md §1 说 "153 文件 / 37,249 行"。实测：151 个非测试 `.go`
 `go build` 一个插件，等 42 秒超时后报 `exit status 1`。看起来像是新加的 parity 测试搞坏了什么，
 实际与改动无关。已写进 HANDOFF §2。
 
+**S1-8 · R2 不会被 C 工具链卡住（提前查过）。**
+`gcc` / `cc` 在 `D:\rust\mingw64\bin` 且已在 PATH。`rusqlite` 的 `bundled` feature
+（本质是 `libsqlite3-sys` 现场编 SQLite 的 C 代码）不会因为本机缺 MSVC 而失败。
+上一条我曾担心需要在 Windows 上装 LLVM/MinGW，实测不需要。
+
 ### 遗留风险
 
 - CI 的 `rust` job 没有缓存，每次全量编译 clap ≈ 40s。可接受，先不做。
