@@ -496,3 +496,84 @@ Go 侧不做产品工具，只做测试：`internal/config/config_parity_test.go
 另：`site.Open` 里只有 `config.Load` 这一块被复用了，`theme`、`plugin`、`publisher` 都还在原地。
 下次不要因为“config 已经通了”就以为“项目已经通了”。
 
+---
+
+## S10 · 2026-11-24 · 内容树：`kite-site items`
+
+### 做了什么
+
+| 文件 | 内容 |
+|---|---|
+| `rust/crates/kite-site/src/time.rs` | Go 的五个时间布局，手写解析成 Unix 秒（含 Hinnant 民用历法） |
+| `rust/crates/kite-site/src/frontmatter.rs` | `---`/`...`/BOM/CRLF/无 FM = 全文；`+++` 明确报错 |
+| `rust/crates/kite-site/src/types.rs` | `Kind`（kind/dir/layout/taxonomies）+ registry 顺序（post、page、再声明的）与默认值 |
+| `rust/crates/kite-site/src/item.rs` | 一件内容：slug/title 缺省自文件名、`status` 或 Hugo 的 `draft`、legacy `date`/`lastmod` 填 canonical、taxonomy 标量成单元素列表、`summary`→`description`、正文只去两端 `\r\n`、`revision` = 整文件 sha256 |
+| `rust/crates/kite-site/src/scan.rs` | 每个 kind 扫 `content/<dir>`：bundle 只认 `index.md`、bundle 里的其它 markdown 与 `_index.md` 不算条目、dotfile 不进、single 类型保留所有 `.md`、读不出的是 `Problem` 不是终断 |
+| `rust/crates/kite-site/src/items.rs` | `kite-site-items v1` dump：每值一行、行排序、映射按名排序 |
+| `internal/store/file/items_parity_test.go` | 四组现场 + 逐行对比真实 `file.Scanner.Scan()` 的输出 + 一个自检（dump 不能静默空回）|
+| `Makefile` | `parity` 多跑 `./internal/store/file/` |
+
+反证两次（每次都要先看到红）：① 去掉文件名去 `.md` → `items[0].slug s"about.md"` 红；
+② 把正文的 `trim_end_matches([\r,\n])` 换成 `trim()` → `items[6].body_len i10` vs `i6` 红（`pages/spaces.md`）。
+
+### e2e：一个真的由 CLI 写出来的项目
+
+不看 fixture，用真 CLI 建一个站：
+
+```
+kite init .            →  Initialized a Kite project in D:\aaa\tmp\e2e-site
+kite new post "A real post"  →  content/posts/a-real-post/index.md
+kite index .           →  scanned 1, indexed 1, skipped 0, removed 0
+kite list              →  2026-11-24  post     published A real post
+```
+
+然后拉两边的结果比：Go 写进 `.kite/cache/index.db` 的那一行，和 Rust 从文件读出来的一件：
+
+```
+row s"01M86MVE045AYSKVGWNQ0TTW8M" s"post" s"a-real-post" s"A real post" s"published" s"" \
+    s"content/posts/a-real-post" s"content/posts/a-real-post/index.md" \
+    s"sha256:baa7ecde0badaa3bdd73c89cf519e01db56f23806e12d5207bf5499ba8625203" … i1795519526 …
+```
+
+Rust 侧同一件：`id`/`kind`/`slug`/`title`/`status`/`locale`/`locator`/`path`/**revision**/`created_at`/`updated_at`/`published_at`
+逐个相同。这是“端到端”今天能拿到的最硬的证据：文件 → Go 索引 → 库里的行，和文件 → Rust，落在同一件事上。
+这也第一次证明了 `revision` 的哈希规则（整文件 sha256）两边一致，而不只是“都有个 sha256”。
+
+### 哪里判断错了
+
+1. **`2026-01-02 03:04:05` 解析成 `None`。** 我把 `b' '` 分支写成“只收 `15:04`”（`seconds_allowed=false`），
+   结果剩下 `:05` → 非空 → 拒绝。Go 的布局表里 `15:04:05` 在 `15:04` 之前，长的那条先匹配。
+   修法不是“再分支”，而是让这个分支始终允许秒，短的那条自然留下空尾。
+2. **时区符号抵消了。** `+11:00` 算出比 UTC **晚** 11 小时的瞬间（`1767362645`，应该是 `1767323045`）：
+   `zone()` 已经带符号，`civil()` 又减了一次。单测里两个断言同时指向这处：`+11:00` 与 `-05:00` 都错得刚好相反。
+3. **四个测试共用一个临时目录。** 目录名只带 pid，并行跑的内部测试互相破坏（一个测试写的 `broken/index.md`
+   变成了另一个测试的条目）。四个“扫描器坏了”的红全是假的；加原子计数器就好。
+   教训：测试夹共用资源时，先怀疑夹子。
+4. **“文件里的顺序是值”是错的。** Rust 保留了 front matter 的键序与 kind 里 taxonomies 的声明序，
+   Go 那边是 map + 我的渲染器按名排序，第一次对拍差在 `items[10].meta[0].key`：`cover` vs `pinned`。
+   这不是排版问题：**映射的相等与写入顺序无关**，否则同一个文件换一种写法就会被当成两件事。
+   修法写进 D20（映射与 taxonomy 一律按名排序），也把 Rust 自己的两条单测改对。
+5. **Cargo 的指纹会因为 `Copy-Item` 而不更新。** 反证后用备份覆盖回来，`cargo build` 说 `Finished in 0.08s`，
+   二进制还是坏的，测试继续红。下一次先 `(Get-Item …).LastWriteTime = Get-Date` 再建。
+   这是“红是真红、绿也是真绿”的可信度问题，值得单独记一条。
+
+### 对计划的修正
+
+- N3.5 第二步拆成两半：**读（S10，完成）**与**写 + TOML（下一步）**。原来把它们放在一个切片里，
+  实际上读的边界已经够多（路径规则、时间、taxonomy 简写、legacy 键），再混进写就没有“一次只红一处”的好处了。
+- **TOML 不先做只读。** 读它的正确形状是保注释的往返（`toml_edit`），只做读会在写回时丢掉用户注释；
+  所以 TOML 与写一起做，今天 `frontmatter.rs` 对 `+++` **直接报错**，不是静默当正文。
+- 新增 **D20**：映射/taxonomy 按名排序、时间只比瞬间、正文只比字节长度。
+
+### 未验证的假设
+
+- **YAML 的边界**只证明了我列的 fixture：anchors/merge keys、block scalar 的尾部换行、重复键、
+  `!!str` 显式标签都没对拍。`serde_yaml` 与 yaml.v3 在这些地方不一定同答，下一个 fixture 就该拿它们来撞。
+- **裸写的日期落在 `meta` 里**（`date: 2019-05-06`）今天是不假一致的：Go 侧渲染成 `t<unix>`（yaml.v3 已解成 `time.Time`），
+  Rust 侧是 `s"2019-05-06"`。没有 fixture 踩它，但站点里很常见。要么 Rust 复刻 yaml.v3 的时间解析表，
+  要么 Go 侧保留原文——这一步未拍。
+- **`revision` 的覆盖范围**只在“整文件字节”这一点上对上了（真项目上的一次实测 + fixture 里的多行正文）。
+  如果 Go 哪天改成“哈希去 BOM/去 CRLF 的归一化形式”，现在是不会红的。
+- **扫描的“谁算条目”**只覆盖了 bundle/single/_index/dotfile。`content/posts` 下非 markdown 扩展名的
+  `.md.txt`、大小为 0 的文件、大小写扩展名（`.MD`）没验；Windows 与 Linux 上的路径大小写行为也没验。
+

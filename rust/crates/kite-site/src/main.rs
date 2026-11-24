@@ -24,11 +24,26 @@ enum Command {
         /// The project root, the directory holding kite.yaml.
         root: PathBuf,
     },
+    /// Print every content item the project at ROOT has.
+    Items {
+        /// The project root, the directory holding kite.yaml.
+        root: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Items { root } => match kite_site::config::load(&root) {
+            Ok(config) => {
+                print!("{}", kite_site::items::render(&root, &config));
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Config { root } => match kite_site::config::load(&root) {
             Ok(config) => {
                 print!("{}", kite_site::dump::render(&config));

@@ -203,9 +203,17 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   `site.timezone` 要 tzdata）——见 `config.rs` 的 `KNOWN_GAPS`，它们只会**多拒绝**一个配置，
   不会让一个被接受的配置 dump 出别的字节。
   为什么浮点只打 `f*`：浮点的文字是 `strconv.FormatFloat` 的，Rust 侧要么重写 strconv，要么不比数字。
-- ⬜ **第二步：内容树 + front matter。** 每件的 id/kind/路径/slug/status/时间/taxonomies/title。
-  这一步才会撞上 **YAML front matter**（没有等价 crate）和 **TOML 往返**（`toml_edit` 保注释），
-  也是 `content.Registry`（内置 post/page + 站点声明的类型）第一次真正登场。
+- ✅ **第二步上半（S10）：`kite-site items <root>`。** 内容树逐件读出来——kind/locator/path/id/slug/title/
+  status/locale/revision/时间/taxonomies/meta/正文长度，输出 `kite-site-items v1` 的排序文本；
+  `internal/store/file/items_parity_test.go` 拿它和**真实的 `file.Scanner.Scan()` 结果**逐行比（不是为测试另写一个读文件的人），
+  四组现场：`kite init` 刚写出的站、「一个 hugo 站被打开的那天」（`draft`/`date`/`lastmod`/`_index.md`/
+  bundle 里的图片/CRLF/BOM/`...` 收尾/没有 front matter/scalar taxonomy/嵌套 meta）、声明了自有 kind 的站、
+  一个读不出 front matter 的文件。**故意不比**：YAML 里裸写的日期（`date: 2019-05-06`）若落在 `meta` 里，
+  Go 的 yaml.v3 已把它变成 `time.Time`，Rust 只看到文本——dock 上分别打 `t<unix>` 与 `s"…"`，
+  目前没有 fixture 踩它，是**已知未覆盖的一格**。TOML front matter 是 **Rust 侧明确拒绝**（`frontmatter.rs` 直接报错），
+  不是忘了做；理由与下一步见 RETRO S10。
+- ⬜ **第二步下半：写 + TOML + 主题声明的内容类型落盘。** 读已经通了，写（`content.Writer`）还没开工；
+  TOML front matter（`+++`）在 Go 侧是支持的，`toml_edit` 能保注释地改写——这是真正需要它的地方。
 - ⬜ **第三步**：`GET /api/v1/site`、`/settings`、`/contents` 一族，按 N3 的开关一条条换掉。
 
 **N4**：`spec/golden/` 落地（生成器在 Go 侧，`make golden`），把 `kite build` 的产物与 `sqlite3 .dump` 一并纳入。**必须早于 R5**。
@@ -235,13 +243,14 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 | D17 | 11-24 | 子进程靠 **stdin EOF** 退出（`--exit-with-stdin`） | Windows 没有信号、`CommandContext` 只杀直接子进程；管道关闭是两个平台都成立的死亡通知 |
 | D18 | 11-24 | **read model 先于端点**：端点先搬的路走不通，因为每条路由都挂在整项目快照 `View` 上 | 连 `wordcount` 都要整条渲染链；先做 `kite-site dump` 把“项目是什么”变成可对拍的契约，再谈 `/api/v1/site` |
 | D19 | 11-24 | 对拍的顺序是**值 → 行为**：先比“解析/归一化之后是什么”，再比“拿它做了什么”（S9 是 config 的值，S7 之前是索引的行） | 值的差异能落在一行 diff 上；行为差异要跑一整个站点才知道。同一个理由也适用于浮点（只打 `f*`）和 schema（不进 v1） |
+| D20 | 11-24 | dump 里**映射与 taxonomy 一律按名排序**，时间一律是 **Unix 秒**，正文只比**字节长度** | 映射没有顺序：文件里写的次序是排版，不是值；同一个映射换个写法就应当是同一条 diff。时间只比瞬间，格式化的字符串是各自的排版。正文本身留给下一步（渲染），今天比它等于提前搬渲染器 |
 
 ---
 
 ## 7. 未决问题
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
-2. **parity 的适用范围**：CLI、admin、index、config 已覆盖（S3/S5/S6/S9）；API 现在覆盖到「路由存在性」这一层（S7），
+2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；API 现在覆盖到「路由存在性」这一层（S7），
    端点字节要等 N3.5 一族一族搬。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -256,3 +265,10 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
    这不是语义变更，但一个提交里的 lock 差异要能解释。
 10. **三项校验 Rust 侧还没做**（`apps.key` / `defaultCategory` / `site.timezone`）：现在只表现为
    “Go 拒的 Rust 可能收”。这些校验只要上了，就必须和 Go 同一句话；在此之前不要把它们当作已迁移。
+11. **YAML 里裸写的日期落在 `meta` 时没对拍**：Go 的 yaml.v3 把 `date: 2019-05-06` 解成 `time.Time`，
+   Rust 的 `serde_yaml` 给的是文本 `"2019-05-06"`。今天的选择是**不假装一致**：Go 侧渲染成 `t<unix>`、
+   Rust 侧是 `s"…"`，一旦有 fixture 踩到就会红。要么让 Rust 也把“能当时间读的标量”标成时间（等于复刻 yaml.v3 的
+   解析表），要么在 Go 侧把它保留成原文——这是下一步要拍的一件事。
+12. **TOML front matter 在 Rust 侧是明确拒绝的**（`frontmatter.rs`：`+++` 直接报错，不静默当正文）。
+   理由：读它的正确形状是「保注释的往返编辑」（`toml_edit`），而读只有一半的 TOML 会在写回时丢掉用户的注释。
+   所以 TOML 与写一起做，不单独做读。

@@ -208,7 +208,7 @@ impl Scalar for str {
 }
 
 /// Quotes and escapes text so that a body spanning lines stays one line.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for ch in text.chars() {

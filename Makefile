@@ -146,7 +146,7 @@ parity: build rust-build
 	KITE_RUST_INDEX_BIN=$(CURDIR)/$(RUST_INDEX_BIN) \
 		$(GO) test -count=1 -run 'TestTheRust' ./internal/index/
 	KITE_RUST_SITE_BIN=$(CURDIR)/$(RUST_SITE_BIN) \
-		$(GO) test -count=1 -run 'TestTheRust' ./internal/config/
+		$(GO) test -count=1 -run 'TestTheRust' ./internal/config/ ./internal/store/file/
 	KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
 		$(GO) test -count=1 -run 'TestTheRust' ./web/
 	# The handover: one route at a time, the Go server may hand the API to the
