@@ -743,3 +743,58 @@ Rust 侧同一件：`id`/`kind`/`slug`/`title`/`status`/`locale`/`locator`/`path
   Go 也是两次查询（同样不同源），所以这是**共同的**行为，不是差异；但它值得在切走 `/api/v1` 之前想清楚要不要一条快照读。
 - **`meta_json` 非法时 Rust 不 500**（§7 第 17 条）：Go 会（`metajson.Unmarshal`）。索引器写的一定合法，今天不构成差异。
 
+---
+
+## S14：两扇门与两个真差异（`/site` + `/setup`）
+
+上一节说「`/site` 才是浏览器套件的门」。这一节的正事是发现**门是串着的**：
+搬完 `/site` 后 e2e 仍是 18 红，因为 studio 接着问 `/setup`；搬完 `/setup` 仍是 18 红，因为接下来问 `/auth/session`。
+两次「18」除了数字以外什么都一样：同一张 500 屏幕。
+
+### 做了什么
+
+- `release.rs`：站点用哪个 Kite 构建——`kitew.Release` 的版本号规则（手写，不用正则）、`kitew`/`kitew.ps1` 的 `exists()`、
+  `deploy.yml` 里逐字节搜 `kitew`、`kite.lock` 的 pin。`internal/kitew` 的全部测试样本搬成单测。
+- `site.rs`：逐 kind 一条 count（同一个 `where`）、`runtime` 恒 `"serve"`、`problems` 空、`writable` 从 `--write` 来。
+- `setup.rs`+`serve.rs` 的地址门：`/setup` 恒 `required:false`，同时 `serve` 拒绝非本机地址（并带单测 `reachable_from_elsewhere`）。
+- Go `StartImpl`/`implementation` 多一个 `writable` 参数，把 `--write` 传给子进程。
+- `api::succeed`：三处重复的「序列化 + `\n` + `go_escape` + 两个头」收成一个函数；`ETag` 改成往响应上插一格。
+- 对拍：`site_parity_test.go`（把 lock/脚本/workflow 在运行中的服务器面前一个个放进去）、`setup_parity_test.go`、
+  `TestTheRustApiReadsAnEscapedIdAsTheGoSideDoes`。反证三次（`writable` 写死、`deploy` 置空、`required:true`），每次都红在预期的那个字段上。
+
+### 哪里判断错了
+
+1. **以为 `/site` 搬完就能看到第二层红。** 错的不是“门在 `/site`”，是“只有一扇门”。
+   修法不是更用力地想，而是**去读证据**：把 `test-results/*/trace.zip` 解开，读 `*.network` 里 `status >= 400` 的那一行。
+   之前三轮都在猜下一扇门，实际上文件里已经写着（S13 是 `/site`，S14 是 `/auth/session`）。
+   **能读的不猜。**
+2. **以为路径参数已经是解过的。** 父进程用 `httputil.ReverseProxy` 转发，我们看的是 `uri.path()`，
+   于是 `%30` 被当成三个字符；而 Go 的 handler 拿到的是 `0`。对拍第一次跑就红在「同一个 id 一边 200 一边 404」。
+   更贵的是：这条对后面**所有** `{name}` 路由都承重（媒体文件名里有空格，e2e 明明测着）。
+3. **以为只有成功响应需要 Go 式转义。** 第二红就是错误正文：`content: not found: a&b` vs `a\u0026b`。
+   错误里引用的正是调用方发来的东西（id、字段名），所以它比成功响应更该防。
+4. **第一次把「`--write` 缺了下传」当成小事。** 它实际是一个会误导浏览器的错误：studio 拿 `writable` 决定要不要画编辑器，
+   一个只读的子实现会把可写站点说成只读。**部署的状琢是父进程的，不是实现的。**
+5. **数字同字的假象没被一次拆穿。** S13 已经写过「红数不动不代表没进展」，S14 又在同一个坑里踩了两次（`/site` 搬完、`/setup` 搬完）。
+   所以把「先读那个 5xx 请求」写成了纪律（§7 第 16 条），不只是心得。
+
+### 对计划的修正
+
+- **下一片是认证，不是内容。** `/auth/session` 是第三扇门，而且它是安全边界：不搬它，`--impl=rust` 永远只能待在 Go 后面。
+- **D29 给 Rust 加了一条“少做一点”的义务**：拒绝非本机地址。这是迁移里第一次「Rust 主动限制自己的行为」——
+  因为不做就等于把无认证的 studio 送上网。
+- **`succeed` 这样的抽取要等第三个重复出现**（S12/S13 三处一模一样才收），提前抽会造出一个只为两个调用者服务的参数堆。
+
+### 未验证的假设
+
+- **`/site` 的 `problems` 与 `latest` 在真实浏览器里恒空是“可接受”的**：studio 确实把它们渲染成「没有问题」与「已是最新」？
+  今天只验证了「Go 在 fixture 里也返回空」。若 studio 把空当「未检查」而不是「没有」，那就是另一回事。
+- **`kitew.Release` 手写的版本规则与 Go 的正则完全等价**：只覆盖了 `internal/kitew` 里现有的样本（含 `-dirty`、
+  `-3-gabc1234`、`0.1.1-snapshot-abc`、空串）。没试过 `v1.2.3.4.5`、越界数字、非 UTF-8 版本字符串。
+- **`deploy.yml` 的判定是「任一处出现 `kitew`」**：与 Go 一样是不看上下文的字节搜索，所以注释里提一句 `kitew` 也会被判成 `"kitew"`。
+  行为一致，但两边可能一起错。
+- **`lockfileVersion` 更高时两边答案一样是巧合**：Go 是读错当没 pin，Rust 是显式当没 pin（D32）；没拿真新版 lock 试过。
+- **`count_kind` 逐 kind 一条查询在很碎的站点上会慢**（客户端可见）：今天只在小 fixture 上验证。
+- **`reachable_from_elsewhere` 对 IPv6 字面量与域名后缀的判断**只覆盖了几个样本（`::1`、`::`、`example.com`）；
+  而 Go 用 `net.IP.IsLoopback` + `localhost`，两者的边界（如 `127.0.0.2`、`0:0:0:0:0:0:0:1`）没有逐个对齐。
+

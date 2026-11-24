@@ -22,6 +22,8 @@ serde_json = "1"
 axum = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
+# kite.lock is YAML, and it is read with the same parser as kite.yaml.
+serde_yaml = { workspace = true }
 # The read model is the Go indexer's own SQLite file, so this reads a schema
 # neither side owns alone. Pinned exactly: it is a pre-release.
 turso = "=0.9.0-pre.6"
@@ -29,4 +31,3 @@ turso = "=0.9.0-pre.6"
 [dev-dependencies]
 # Tests build a project from YAML, the way the Go tests do, rather than hand
 # filling a Config: the defaults are most of what a config test is about.
-serde_yaml = { workspace = true }

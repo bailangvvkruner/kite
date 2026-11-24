@@ -96,7 +96,7 @@ func TestWhoAnswersTheApiIsAChoiceBetweenTwo(t *testing.T) {
 		{impl: "go", bin: "C:/nope/kite.exe", complaint: "means nothing without"},
 	} {
 		t.Run(c.impl+"/"+c.bin, func(t *testing.T) {
-			upstream, stop, err := implementation(context.Background(), c.impl, c.bin, t.TempDir(), quietLog())
+			upstream, stop, err := implementation(context.Background(), c.impl, c.bin, t.TempDir(), false, quietLog())
 			defer stop()
 
 			if c.complaint != "" {
@@ -115,7 +115,8 @@ func TestWhoAnswersTheApiIsAChoiceBetweenTwo(t *testing.T) {
 	}
 }
 
-func implProject(t *testing.T) string {	t.Helper()
+func implProject(t *testing.T) string {
+	t.Helper()
 	// Not t.TempDir: its removal runs before this test's servers are stopped,
 	// and on Windows a directory a process still sits in cannot be removed. The
 	// cleanup below is registered first, so it runs last, and it waits.

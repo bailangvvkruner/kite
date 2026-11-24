@@ -29,7 +29,13 @@ const implStartTimeout = 30 * time.Second
 // StartImpl runs the Rust implementation as a child process and returns the
 // base URL to give to [api.Options.Upstream], with a stop function the caller
 // defers.
-func StartImpl(ctx context.Context, bin, dir string, log *slog.Logger) (*url.URL, func(), error) {
+//
+// writable is whether this server was started to store what the studio sends,
+// and the child is told so that its `/site` answer describes the same
+// deployment this one does. A studio that saw a writable site turn read-only
+// because a route moved would hide the editor from an author who is allowed to
+// use it.
+func StartImpl(ctx context.Context, bin, dir string, writable bool, log *slog.Logger) (*url.URL, func(), error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -37,6 +43,9 @@ func StartImpl(ctx context.Context, bin, dir string, log *slog.Logger) (*url.URL
 	ctx, cancel := context.WithCancel(ctx)
 
 	cmd := exec.CommandContext(ctx, bin, "serve", "--addr", "127.0.0.1", "--port", "0", "--exit-with-stdin")
+	if writable {
+		cmd.Args = append(cmd.Args, "--write")
+	}
 	// Started in the project, so that a handler reading files later reads the
 	// ones the caller meant.
 	cmd.Dir = dir

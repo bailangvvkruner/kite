@@ -20,6 +20,13 @@ pub const INDEX_PATH: &str = ".kite/cache/index.db";
 /// A project as this binary sees it.
 pub struct Project {
     pub root: PathBuf,
+    /// The configuration as read and normalized, which is what every answer
+    /// about the project's own identity comes from (its title, its store, the
+    /// theme it names).
+    pub config: config::Config,
+    /// The kinds the site declares, in the order `content.types` lists them.
+    /// `/site` counts each one, so the order here is the order of that answer.
+    pub kinds: Vec<types::Kind>,
     pub resolver: Resolver,
 }
 
@@ -33,6 +40,8 @@ impl Project {
         let resolver = Resolver::new(&config, &kinds);
         Ok(Arc::new(Self {
             root: root.to_path_buf(),
+            config,
+            kinds,
             resolver,
         }))
     }

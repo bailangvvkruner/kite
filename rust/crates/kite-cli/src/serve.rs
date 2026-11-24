@@ -15,6 +15,15 @@ pub struct Serve {
     #[arg(short = 'p', long, default_value_t = 1717)]
     port: u16,
 
+    /// store what the studio sends, instead of only showing the site
+    ///
+    /// Passed down by the Go server when it hands the API over, so that a
+    /// writable deployment stays writable. This binary refuses the writes
+    /// themselves until they are ported; the flag answers whether the
+    /// deployment takes them, which is what the studio asks.
+    #[arg(long)]
+    write: bool,
+
     /// stop when the process that started this one is gone
     ///
     /// The migration flag: the Go server runs this binary as a child and hands
@@ -26,6 +35,18 @@ pub struct Serve {
 
 impl Serve {
     pub async fn run(self) -> anyhow::Result<()> {
+        // A studio with no account is open to whoever can reach it, and this
+        // binary has no accounts yet. The Go side answers the same address by
+        // guiding the first visitor through setup; refusing here is the honest
+        // version of the same rule, because there is no flow to guide them
+        // through.
+        if reachable_from_elsewhere(&self.addr) {
+            anyhow::bail!(
+                "serve: {addr} can be reached from other machines and this implementation has no \
+                 accounts, so the studio would be open to anyone;\n       bind 127.0.0.1 (or ::1) for now",
+                addr = self.addr
+            );
+        }
         if self.exit_with_stdin {
             watch_owner();
         }
@@ -34,7 +55,7 @@ impl Serve {
         // The project is read before the handshake, not after: a parent that
         // was told "serving" should not then discover this binary cannot open
         // the very project it was started in.
-        let state = crate::contents::State::open(&std::env::current_dir()?).await?;
+        let state = crate::contents::State::open(&std::env::current_dir()?, self.write).await?;
         // One line, and early: whatever starts this from a test or a script has
         // to be able to find the port that was picked.
         println!("serving http://{local}");
@@ -48,6 +69,23 @@ impl Serve {
         };
         axum::serve(listener, crate::web::router().fallback(api)).await?;
         Ok(())
+    }
+}
+
+/// Whether an address is one other machines can reach.
+///
+/// The same question the Go side asks before it decides whether a studio needs
+/// an account: a name is not an address, so only a literal loopback address or
+/// `localhost` counts as this machine.
+fn reachable_from_elsewhere(addr: &str) -> bool {
+    if addr.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        // Something that is not an address at all is not this machine either:
+        // a name can resolve to anywhere.
+        Err(_) => true,
     }
 }
 
@@ -70,4 +108,27 @@ fn watch_owner() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reachable_from_elsewhere;
+
+    #[test]
+    fn this_machine_is_not_elsewhere() {
+        assert!(!reachable_from_elsewhere("127.0.0.1"));
+        assert!(!reachable_from_elsewhere("::1"));
+        assert!(!reachable_from_elsewhere("localhost"));
+        assert!(!reachable_from_elsewhere("LOCALHOST"));
+    }
+
+    #[test]
+    fn anything_else_is_elsewhere() {
+        assert!(reachable_from_elsewhere("0.0.0.0"));
+        assert!(reachable_from_elsewhere("192.168.1.10"));
+        assert!(reachable_from_elsewhere("::"));
+        // A name might resolve to a public address, so it is not this machine
+        // until somebody proves it.
+        assert!(reachable_from_elsewhere("example.com"));
+    }
 }

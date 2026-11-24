@@ -88,6 +88,58 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The site itself: what an author opened, and what a client needs to draw a
+/// shell around it before any item exists.
+///
+/// It is the first request the studio makes, which makes it the answer that
+/// decides whether a screen can be drawn at all — the counts it carries are
+/// what the sidebar reads, and `writable` is what tells the editor whether it
+/// may offer a save button.
+#[derive(Debug, Serialize)]
+pub struct SiteInfo {
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub base_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub language: String,
+
+    /// The cell of the store x runtime matrix this server is running in, so a
+    /// client can tell what it is talking to without guessing from behavior.
+    pub store: String,
+    pub runtime: String,
+
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub theme: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// The Kite release this site builds with.
+    pub kite: crate::release::KiteRelease,
+
+    /// Whether this server stores what the studio sends. One started without
+    /// `--write` shows the site and refuses every change.
+    pub writable: bool,
+
+    /// Content the index refused to load, such as a file with no id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+
+    /// The number of items per kind.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts: BTreeMap<String, i64>,
+}
+
+/// What a server says about its first run.
+///
+/// `required` is the whole answer this implementation can give: the rest of the
+/// Go side's `SetupState` describes a form -- the site as configured now, an
+/// account name to suggest, the shortest password that would be kept -- and
+/// none of it is asked for by a server that has no accounts to create.
+#[derive(Debug, Serialize)]
+pub struct SetupState {
+    pub required: bool,
+}
+
 /// Projects an indexed row onto the wire, as `summaryOf` does.
 pub fn summary_of(
     row: &Row,

@@ -275,6 +275,21 @@ impl ReadModel {
         };
         integer(row.get_value(0).map_err(db_error)?)
     }
+
+    /// How many items of one kind the site holds.
+    ///
+    /// `/site` counts each kind it declares, and the studio shows the number
+    /// beside a section. It goes through the same query as a listing with a
+    /// kind filter, so the number and the page can never disagree about what a
+    /// kind is, and the trash stays out of it: an item waiting to be deleted is
+    /// not part of the site's answer about itself.
+    pub async fn count_kind(&self, kind: &str) -> anyhow::Result<i64> {
+        let query = Query {
+            kinds: vec![kind.to_owned()],
+            ..Query::default()
+        };
+        self.count(&query).await
+    }
 }
 
 /// The WHERE clause a query selects, and the values it binds.

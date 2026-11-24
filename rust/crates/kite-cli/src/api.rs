@@ -139,6 +139,12 @@ async fn answer(
     // Ported routes, one at a time. The entry in the table above stays either
     // way: it is the API's surface, not this implementation's progress.
     if method == Method::GET {
+        if path == "/setup" {
+            return crate::setup::get().await;
+        }
+        if path == "/site" {
+            return crate::site::get(&state).await;
+        }
         if path == "/contents" {
             return crate::contents::list(&state, query).await;
         }
@@ -187,6 +193,11 @@ fn verdict(method: &Method, path: &str) -> Verdict {
 ///
 /// Only the routes this implementation answers need this; the table above turns
 /// existence and verbs into answers without knowing what an id is.
+///
+/// The value is decoded the way the router decodes one: a path arrives escaped,
+/// and `%30` is the character `0` rather than the three characters that spell
+/// it. A segment that cannot be decoded is no match, because there is nothing
+/// to hand a handler.
 fn capture(pattern: &str, path: &str) -> Option<String> {
     let mut route = pattern.split('/');
     let mut asked = path.split('/');
@@ -198,12 +209,39 @@ fn capture(pattern: &str, path: &str) -> Option<String> {
                 if value.is_empty() {
                     return None;
                 }
-                found = Some(value.to_owned());
+                found = Some(decode(value)?);
             }
             (Some(segment), Some(value)) if segment == value => {}
             _ => return None,
         }
     }
+}
+
+/// A percent-encoded path segment as the characters it stands for.
+///
+/// Left alone when it holds no escapes, so the ordinary case costs nothing and
+/// an id that happens to contain a `%` is not mistaken for a broken escape --
+/// `%` itself has to be written `%25`, which is the only way it can arrive.
+fn decode(segment: &str) -> Option<String> {
+    if !segment.contains('%') {
+        return Some(segment.to_owned());
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'%' {
+            out.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+        out.push(u8::from_str_radix(hex, 16).ok()?);
+        at += 3;
+    }
+    // A segment is a sequence of bytes that has to be text to be an id, and
+    // text that survives decoding is what the Go side hands its handlers too.
+    String::from_utf8(out).ok()
 }
 
 /// Whether a route pattern matches a path.
@@ -269,6 +307,10 @@ fn failing(status: StatusCode, code: &'static str, message: &str, field: &str) -
     // The Go side writes one line of JSON and a newline; a diff that has to
     // know which side wrote it is a diff nobody can use.
     body.push(b'\n');
+    // And the message quotes what the caller sent -- an id, a field -- so it is
+    // escaped the way the Go side escapes it, or an answer about an id with an
+    // `&` in it would differ from the same answer about the same id.
+    let body = crate::wire::go_escape(&body);
 
     (
         status,
@@ -281,6 +323,23 @@ fn failing(status: StatusCode, code: &'static str, message: &str, field: &str) -
         body,
     )
         .into_response()
+}
+
+/// A successful answer, written the way the Go side writes one: the value as one
+/// line of JSON and a newline, escaped so that the two can be compared byte for
+/// byte, and never cacheable because what it describes changes under the browser.
+pub(crate) fn succeed<T: Serialize>(value: &T) -> Result<Response, serde_json::Error> {
+    let mut body = serde_json::to_vec(value)?;
+    body.push(b'\n');
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        crate::wire::go_escape(&body),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -331,6 +390,33 @@ mod tests {
         );
         assert_eq!(capture("/contents/{id}", "/contents"), None);
         assert_eq!(capture("/contents/{id}", "/site"), None);
+    }
+
+    #[test]
+    fn a_parameter_is_decoded_before_it_is_handed_over() {
+        // The first character of an id, escaped: the same id.
+        assert_eq!(
+            capture("/contents/{id}", "/contents/%301J8"),
+            Some("01J8".to_owned())
+        );
+        // A slash that belongs to the value rather than to the path.
+        assert_eq!(
+            capture("/contents/{id}", "/contents/a%2Fb"),
+            Some("a/b".to_owned())
+        );
+        // Text outside ASCII arrives as bytes and stays text.
+        assert_eq!(
+            capture("/contents/{id}", "/contents/%E4%B8%AD"),
+            Some("中".to_owned())
+        );
+        // An escape that is not one leaves nothing to look up.
+        assert_eq!(capture("/contents/{id}", "/contents/%zz"), None);
+        assert_eq!(capture("/contents/{id}", "/contents/a%4"), None);
+        // A percent that was escaped is a percent.
+        assert_eq!(
+            capture("/contents/{id}", "/contents/100%25"),
+            Some("100%".to_owned())
+        );
     }
 
     #[test]

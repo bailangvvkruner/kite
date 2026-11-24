@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
 
 use crate::api::{self, PREFIX};
 use crate::db::ReadModel;
@@ -20,14 +20,25 @@ use crate::wire;
 pub struct State {
     pub project: Arc<Project>,
     pub index: Arc<ReadModel>,
+    /// Whether this server was started to store what the studio sends.
+    ///
+    /// It is the parent's decision, passed down as `--write`: when the Go
+    /// server hands the API over, the studio is looking at the same deployment
+    /// either way, and an answer that changed shape with the implementation
+    /// would hide the editor from an author whose site is writable.
+    pub writable: bool,
 }
 
 impl State {
     /// Opens the project this server was started in.
-    pub async fn open(root: &std::path::Path) -> anyhow::Result<Arc<Self>> {
+    pub async fn open(root: &std::path::Path, writable: bool) -> anyhow::Result<Arc<Self>> {
         let project = Project::open(root)?;
         let index = Arc::new(ReadModel::new(project.index_path()));
-        Ok(Arc::new(Self { project, index }))
+        Ok(Arc::new(Self {
+            project,
+            index,
+            writable,
+        }))
     }
 }
 
@@ -91,24 +102,10 @@ pub async fn list(state: &State, raw_query: &str) -> Response {
         }
     }
 
-    let mut body = match serde_json::to_vec(&out) {
-        Ok(body) => body,
-        Err(err) => return internal(err.into()),
-    };
-    body.push(b'\n');
-    let body = wire::go_escape(&body);
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/json; charset=utf-8".to_owned(),
-            ),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
-        body,
-    )
-        .into_response()
+    match api::succeed(&out) {
+        Ok(response) => response,
+        Err(err) => internal(err.into()),
+    }
 }
 
 /// `GET /api/v1/contents/{id}`.
@@ -132,30 +129,18 @@ pub async fn get(state: &State, id: &str) -> Response {
     };
 
     let item = wire::item_of(&row, &terms, &state.project.resolver);
-    let mut body = match serde_json::to_vec(&item) {
-        Ok(body) => body,
-        Err(err) => return internal(err.into()),
-    };
-    body.push(b'\n');
-    let body = wire::go_escape(&body);
-
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/json; charset=utf-8".to_owned(),
-            ),
-            // Admin data is never cacheable: the files under it change while
-            // the browser holds the page open.
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-            // The revision travels as an entity tag so an editor can send it
-            // straight back in If-Match, rather than digging it out of a body.
-            (header::ETAG, format!("\"{}\"", row.revision)),
-        ],
-        body,
-    )
-        .into_response()
+    match api::succeed(&item) {
+        // The revision travels as an entity tag so an editor can send it
+        // straight back in If-Match, rather than digging it out of a body.
+        Ok(mut response) => match HeaderValue::from_str(&format!("\"{}\"", row.revision)) {
+            Ok(etag) => {
+                response.headers_mut().insert(header::ETAG, etag);
+                response
+            }
+            Err(err) => internal(err.into()),
+        },
+        Err(err) => internal(err.into()),
+    }
 }
 
 /// A failure whose detail is not the caller's business.

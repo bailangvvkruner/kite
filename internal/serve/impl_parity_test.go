@@ -78,7 +78,6 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
 	for _, ask := range []struct{ method, path string }{
-		{http.MethodGet, "/api/v1/site"},
 		{http.MethodPut, "/api/v1/contents/post-00"},
 		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
 		{http.MethodPost, "/api/v1/themes"},
@@ -127,13 +126,20 @@ func TestTheRustApiIsStillBehindTheGoDoor(t *testing.T) {
 // shared handler would prove nothing about the way they talk.
 func rustImpl(t *testing.T, dir string) *url.URL {
 	t.Helper()
+	return rustImplWriting(t, dir, false)
+}
+
+// rustImplWriting is rustImpl for a server that does or does not take writes,
+// which is a fact `/site` reports and a client acts on.
+func rustImplWriting(t *testing.T, dir string, writable bool) *url.URL {
+	t.Helper()
 	bin := os.Getenv("KITE_RUST_BIN")
 	if bin == "" {
 		t.Skip("set KITE_RUST_BIN=rust/target/debug/kite to compare implementations")
 	}
 	// Started in the project, not in a scratch directory: it reads the project
 	// it is asked about, so a child that cannot open one cannot answer either.
-	base, stop, err := serve.StartImpl(context.Background(), bin, dir, quietLog())
+	base, stop, err := serve.StartImpl(context.Background(), bin, dir, writable, quietLog())
 	if err != nil {
 		t.Fatalf("start the rust implementation: %v", err)
 	}

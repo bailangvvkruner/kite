@@ -137,9 +137,16 @@ rust/
       build.rs               把 web/dist 的文件表生成成 include_bytes!（编译期嵌入，与 go:embed 同理）
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
-      src/serve.rs           `kite serve --addr --port --exit-with-stdin`，握手那行 `serving http://…`
+      src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（无账号就不该开窗）
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
-      src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；命中即 501、未命中 404、动词不对 405
+      src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
+      src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable）、投影、三种 400 形状、500 兜底
+      src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
+      src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind、where/order/cursor 子句
+      src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
+      src/release.rs         这个站点用哪个 Kite 构建：kite.lock 的 pin、kitew 脚本、deploy.yml、版本号规则
+      src/site.rs            `GET /site`：每 kind 计数、store×runtime、writable、problems
+      src/setup.rs           `GET /setup`：本实现恒「不需要首跑」
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -235,7 +242,11 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   答案与 Go 逐字节相同（`internal/serve/contents_parity_test.go`）。
 - ✅ **第三步第二条（S13）：`GET /api/v1/contents` 列表。** 见 §5.7。过滤/排序/游标/taxonomy 一整条 SQL，
   连 7 种拒绝一起对拍（`contents_list_parity_test.go`），且 Go 的游标能接住 Rust 的页。
-  剩下的第一梯队：`/site`（所有页面的门）→ 写路径（`PUT/POST/DELETE`）→ `/settings`、`/taxonomies`、`/preview`、媒体。
+- ✅ **第三步第三条（S14）：`GET /api/v1/site` 与 `GET /api/v1/setup`。** 见 §5.8。两扇串着的门：
+  `/site`（标题/版本/`writable`/每 kind 计数 + `kite.lock`、`kitew`、`deploy.yml` 的记账）与 `/setup`（恒「不需首跑」，
+  因为本实现没有账号、`serve` 也拒绝非本机地址）。顺带修了两个真差异：路径参数先解码、错误正文也走 Go 的转义。
+  **下一片是 `/auth/session`**（不是内容）：e2e 的 18 红现在卡在它。
+  再之后的梯队： 写路径（`PUT/POST/DELETE`）→ `/settings`、`/taxonomies`、`/preview`、媒体。
 
 **第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
 上面三步都是“把项目读出来”，下面每一族端点要的是“把索引库查出来”。具体门槛：
@@ -251,7 +262,8 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   3. ~~**`Text` 搜索**~~ → **已拍（S13）**：SQL `LIKE %q%` 对 `title/excerpt/body`，不是 FTS5。
 - 端点侧的两个额外依赖（别在第四步才撞上）：`GET /site` 的 `kite` 字段走 `kitew.Release` + `kite.lock`
   + wrapper + `latest`，`problems` 来自 `site.Open` 的扫描；`GET /settings` 还要主题 manifest 自己声明的 schema。
-  也就是说：**READ 真搬通了，`/site` 也不等于明天就能开**，它要先把 `kitew`/`lock` 那几个小包围进来。
+  → **S14 已把前一小半做完**：`kitew`/`lock`/`deploy.yml` 都有了实现与对拍（`release.rs`，§5.8）；
+  `problems` 与 `latest` **故意留空**（D31）。`GET /settings` 仍未动，它要主题 manifest 的 schema（R5）。
 
 **N4**：`spec/golden/` 落地（生成器在 Go 侧，`make golden`），把 `kite build` 的产物与 `sqlite3 .dump` 一并纳入。**必须早于 R5**。
 
@@ -394,6 +406,70 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 ---
 
+## 5.8 S14：`/site` 与 `/setup` —— 浏览器套件的前两扇门
+
+写完了才发现它们是两扇门而不是两道路由：每一屏都先问 `/site`（标题、版本、`writable`、每 kind 计数），
+`/site` 答了之后studio 接着问 `/setup`（这台服务器有没有主人）与 `/auth/session`（你是谁）。
+**门是串起来的**，所以「搬完 `/site` 就好」是错的：红数一动不动。
+
+**做了什么**
+
+- `release.rs`（新）：`KiteRelease::of(root, version)` —— 站点用哪个 Kite 构建的那一格。
+  - `running`：`kitew.Release(view.Version)` 的手写规则（非 `-dirty`、去掉前缀 `v`、三段数字、后缀 alnum/`.`）。
+    Go 侧用正则，这里不用（D11），但 `internal/kitew` 的测试样本全部搬进了单测（`dev`/`v0.1.6-3-gabc1234`/`26200b0` 等）。
+  - `wrapper`：`kitew` 与 `kitew.ps1` **都存在**（`exists()`，不是 `is_file()`——Go 用 `os.Stat`）。
+  - `deploy`：读 `.github/workflows/deploy.yml`，正文里能搜到字节 `kitew` → `"kitew"`，否则 `"self"`，没文件 → 空。
+  - `pinned`/`checksums`：读 `kite.lock`（YAML）。`lockfileVersion > 1` → 当「没有 pin」，因为答案是关于站点的，
+    不该为一个可无的文件报错。
+  - `latest`/`latest_url`/`container` 恒空：那是 Go 后台联网查 release 才有值的东西，Rust 不做这个检查（D31）。
+- `db.rs::count_kind`：`Query{kinds:[kind]}` 走同一条 `where` → `count`。逐 kind 一条查询，不是一条 GROUP BY：
+  让两个实现各自定义「一个 kind 有多少条」是不值得的优化（同形优于好看，D19）。
+- `project.rs`：`Project` 开项目时把 `config::Config` 与 `types::kinds()` 读一次；counts 的顺序=kind 声明顺序。
+- `site.rs`（新）`GET /site`：
+  `runtime` 恒 `"serve"`（store×runtime 矩阵的格子，不关语言）；`problems` 恒空（reconcile 由 Go 跑，
+  说「没有」而不是猜）；`writable` 来自 `State.writable`。
+- **`--write` 从父进程下传**：Go 的 `StartImpl(ctx, bin, dir, writable, log)` 在参数里多一个 `--write`。
+  理由不是方便：`writable` 是**部署的决定**，父进程是 Go 还是 Rust 不该让 studio 突然看不见编辑器。
+- `setup.rs`（新）`GET /setup`：恒 `{"required":false}`。
+  这不是占位：Go 只在「admin + 没账号 + **地址不是本机**」时开首跑流程（容器场景）；本二进制没有账号，
+  所以它根本不可能在那个状态里——与此同时 `kite serve` 现在**拒绝非本机地址**（`reachable_from_elsewhere`，带单测），
+  这就是同一条规则去掉那个窗口后的形状。
+- `api::succeed`：序列化 → 一个 `\n` → `go_escape` → `Content-Type` + `no-store`，三处重复收成一个函数；
+  `fail` 的正文也改走 `go_escape`（见下）。`contents::get` 的 `ETag` 改成往 `succeed` 的响应上插一格。
+
+**对拍方法**
+
+- `internal/serve/site_parity_test.go`：把答案的两半分着比。
+  项目配置的一半（title/store/theme/counts）在同一个 handler 上直接比；版本记账的一半（pin、wrapper、deploy）
+  **在运行中的服务器面前一个个把文件放进去再比**——因为这些都是每请求重读的事实，
+  「启动时读一次」的实现会在第一个用例绿、后面全红。覆盖：无 lock / 有 pin 带 checksums / 有 pin 没 checksums /
+  `lockfileVersion: 99` / 有 kitew 脚本 / deploy.yml 里没有 kitew（→`self`）/ 有 kitew（→`kitew`）。
+- `TestTheRustApiSaysTheSiteIsWritableWhenItIs`：`--write` 的两边都开，比对 + 断言 Rust 自己那格 `writable:true`。
+- `internal/serve/setup_parity_test.go`：两种部署（读写各一遍）比 `/setup`，并断言 Go 那侧正文**就是** `{"required":false}\n`——
+  否则两边可能一起比的是另一种状态。
+- 反证（照例先红后绿）：把 `writable` 写死 `false`、把 `deploy` 恒置空，两条对拍分别红在 `"writable":false` 与缺 `"deploy":"self"`。
+
+**抓出来的真差异**（都不是 `/site` 本身，是它顺路暴露的）
+
+1. **路径参数必须先解码再查**（`TestTheRustApiReadsAnEscapedIdAsTheGoSideDoes`，先红）：
+   父进程用 `httputil.ReverseProxy` 转发，编码原样带给子进程，而 Go 的 `ServeMux` 交给 handler 的是**解过的值**。
+   所以 `%301J8…` 在 Go 是 id `01J8…`（200），在 Rust 是「找不到 `%301J8…`」（404）。
+   `capture` 现在做 percent-decode（`%2F` 是值里的斜杠，不是一个路径段）；这条对后面所有 `{name}` 路由都承重——
+   媒体文件名里有空格是 e2e 明明测着的东西。
+2. **错误正文也要按 Go 转义**（同上，第二红）：`content: not found: a&b` 在 Go 是 `a\u0026b`。
+   正文里引用的是调用方发来的东西（id、字段名），所以「只有成功响应才需要转义」是错的。
+3. 反证里发现的第三条（不是差异，是纪律）：`--write` 不传下去，`/site` 的 `writable` 就会说假话，
+   而 studio 拿它决定要不要画编辑器。一个只读的子实现会把可写的站点说成只读。
+
+**e2e 归因（第三次修正）**
+
+搬完 `/site` + `/setup` 后仍是 **18 红**，也仍是 500 屏幕。这次不再靠猜：把 `test-results/*/trace.zip` 解开，
+读里边的 `*.network`（HAR 快照），只看 `status >= 400` 的请求——S13 时是 `/site` 501，S14 时是 **`/auth/session` 501**。
+所以门的顺序是：`/site` → `/setup` → `/auth/session` → 内容。下一片是**认证**，不是内容端点。
+这也把 HANDOFF §7-13 那条「切走 `/api/v1` 之前先搬 auth」从计划变成了日程：不搬 auth，studio 连一屏都画不出来。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -425,6 +501,11 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 | D25 | 11-24 | 游标里「没有时间」的值是**零值 `time.Time` 的 Unix**（`-62135596800`），不是 `0` | 游标携带的是排序**比较过的那个值**，不是时间的语义。`0` 是 DB 里的写法，`-62135596800` 是比较时的写法；换成 `0` 会让「第二页」和「第一页」的边界落在两处。对拍优先于好看（D19） |
 | D26 | 11-24 | 请求参数的三种失败**形状不同**：未知参数 `invalid_request`+`field`；不认识的排序/状态/游标 → `unsupported_query`（无 `field`）；`count` 读不成布尔 = 没问 | 前两种是调用方的两类错（拼错 vs 值不合法），客户端需要靠形状区分“改名字”与“改值”。`count` 不是过滤器，它只是个“要不要多跑一条查询”的开关，猜错它不该让整页失败 |
 | D27 | 11-24 | 列表对拍**连拒绝一起比**，且拒绝的正文必须是能说明问题的长度 | 只比 200 的话，搬一半的实现（把所有 400 都变成 500）也能绿；错误体是客户端唯一能据以纠正的信息 |
+| D28 | 11-24 | `--write` 由**父进程下传**给子实现（`StartImpl` 多一个参数） | `writable` 是部署的决定，不是实现的属性；子实现不知道就会把可写站点说成只读，studio 据此把编辑器藏起来 |
+| D29 | 11-24 | Rust 的 `/setup` 恒 `required:false`，同时 `kite serve` **拒绝非本机地址** | 无账号的 studio 只能给本机看；Go 对同一情况的答案是多开一个首跑窗口（容器场景）。拒绝比开窗更接近这个实现的真实能力：密码/会话都还没搬 |
+| D30 | 11-24 | 路径参数**先 percent-decode 再交给 handler**，解码失败 = 这条路由不命中；错误正文也走 Go 的 JSON 转义 | 父进程反代把编码原样送下来，而 Go 的 handler 看到的是解码后的值；不解码会让带转义的 id 变成另一个 id。错误里引用的就是调用方发来的东西，不转义则两边正文在 `&`/`<` 上分叉 |
+| D31 | 11-24 | `/site` 里两格在 Rust 恒空：`problems`（reconcile 在 Go 跑）、`latest`/`latest_url`/`container`（联网查 release 在 Go 跑） | 「说没有」优于「猜一个」：这两格要么要扫整个项目、要么要联网。Once 里它们的空值语义也是「没有」，所以今天不构成虚假 |
+| D32 | 11-24 | `kite.lock` 的 `lockfileVersion > 1` → 当**没有 pin**（不报错） | Go 的 `lock.Read` 会拒，而 `/site` 把读到错当「没 pin」：这个答案关于站点，不该为一个可无的文件整个失败 |
 
 ---
 
@@ -432,8 +513,8 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 两条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`）。
-   其余端点字节要一条一条搬，且**单位是屏幕**：`/site` 是所有页面的门。
+   API 覆盖到「路由存在性」（S7）+ 四条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   S14 `GET /site` 与 `GET /setup`）。其余端点字节要一条一条搬，且**单位是屏幕**：/site → /setup → /auth/session 是串着的门。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -454,14 +535,24 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 12. **TOML front matter 在 Rust 侧是明确拒绝的**（`frontmatter.rs`：`+++` 直接报错，不静默当正文）。
    理由：读它的正确形状是「保注释的往返编辑」（`toml_edit`），而读只有一半的 TOML 会在写回时丢掉用户的注释。
    所以 TOML 与写一起做，不单独做读。
-13. **Rust 的 `serve` 没有门**（S12）：没有认证、没有会话、没有 `--write`/`--admin` 判定，它假设自己
-   永远站在 Go 后面。今天**不能**把它的端口直接暴露。要么在切走 `/api/v1` 之前先搬 auth（原计划是倒数第二步），
-   要么继续用 `--impl=rust` 让 Go 管门。这是次序问题，不是遗漏。
+13. **Rust 的 `serve` 没有认证与会话**（S12 提出，S14 更新）：现在有了 `--write` 与地址门（非本机地址直接拒，D29），
+   但**没有账号、没有 cookie 校验**，它假设自己待在 Go 后面。今天**不能**把它的端口直接暴露。
+   自 S14 起这不再是「次序问题」，而是**下一片就是它**：`/site` 与 `/setup` 答了之后，studio 的下一个请求就是 `/auth/session`。
 14. ~~`GET /contents` 列表还没搬~~ → **已搬（S13）**。三问的答案：`Text` 是 **SQL LIKE** 不是 FTS5；
     term 匹配走 `TermSlug`（ASCII 折小写、空格/斜杠/制表符 → 一个 `-`）；游标**双向兼容**已由 `TestTheRustApiContinuesAGoCursor` 守着。
     下一片是 **`/site`**（浏览器套件的门），顺序与 D18 一致：它需要的计数/问题列表已经在 read model 里。
+    → **S14 已搬 `/site` 与 `/setup`**；实测下一道门是 `/auth/session`（见 §5.8）。
 15. ~~`kite serve` 现在要求一个项目~~ → 保留（S12）：`Config::load` 失败就不启动。将来若要「只发 admin 不看项目」的模式，得显式加。
-16. **`make e2e-rust` 的 18 红是「屏幕」不是「端点」**（S13 修正）：列表搬完后仍是 18，因为每页先问 `/site`。
-    这类「计数不变」最容易骗过自己：**红数不动不代表这一片没进展**，要看红的内容（500 屏幕 vs 缺元素）。
+16. **`make e2e-rust` 的 18 红是「屏幕」不是「端点」**（S13 提出，S14 两次验证）：每页先问 `/site`，
+    再问 `/setup`，再问 `/auth/session`；三次都是 18 红、都是同一张 500 屏幕，**只看红数是看不出来的**。
+    证据只能从 `test-results/*/trace.zip` 里的 `*.network` 读：过滤 `status >= 400`，那一行就是下一扇门。
+    纪律：**红数不动不代表这一片没进展**；每次搬完先读那一个请求，再谈归因。
 17. **Rust 的 `/contents` 对 malformed `meta_json` 不报错**：Go 的 `metajson.Unmarshal` 失败会让整页 500，
     Rust 只是读不到 `pinned`。索引器写的一定是合法 JSON，所以今天不构成差异，但它是一条**已知的不对称**。
+18. **`/site` 的两格在 Rust 恒空**（D31）：`problems` 与 `latest`/`latest_url`/`container`。
+    二者都不是「忘了填」，是「另一个进程才有的信息」。什么时候搬 reconcile / release 检查，什么时候才能填；
+    在那之前，`/site` 的对拍只覆盖其余字段，那几格比的是「两边都没有」。
+19. **`GET /setup` 只搬了「不需要」那一半**：`POST /setup`（建账号 + 写 site 设置 + 当场登录）属于写路径 + 认证，一行没搬。
+    所以对拍只能走「已配置」的 fixture；一台真的未配置服务器在 Rust 下不会存在（D29）。
+20. **`kite.lock` 的向上兼容未对拍**：Rust 把 `lockfileVersion > 1` 当「没有 pin」（D32），
+    Go 是 `lock.Read` 报错后当「没有 pin」——今天两边答案一样，但真拿一份新版 lock 文件试过的不存在（写进 RETRO 未验证假设）。

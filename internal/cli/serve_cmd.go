@@ -141,7 +141,7 @@ func serveCommand(shape commandShape) *cobra.Command {
 			}
 			guard := auth.New(account)
 
-			upstream, stopImpl, err := implementation(ctx, impl, rustBin, s.Project.Root, log)
+			upstream, stopImpl, err := implementation(ctx, impl, rustBin, s.Project.Root, write, log)
 			if err != nil {
 				return err
 			}
@@ -244,7 +244,11 @@ func serveCommand(shape commandShape) *cobra.Command {
 // The flag exists for the migration described in docs/rust/LLM_HANDOFF.md, and
 // is not a product feature: it is how one route at a time is moved out of this
 // program while every other route keeps working.
-func implementation(ctx context.Context, impl, bin, root string, log *slog.Logger) (*url.URL, func(), error) {
+//
+// write is passed down because a child that answered `/site` from its own
+// defaults would tell the studio a writable site is read-only, and the studio
+// believes that answer: it is what draws the editor.
+func implementation(ctx context.Context, impl, bin, root string, write bool, log *slog.Logger) (*url.URL, func(), error) {
 	var none = func() {}
 	switch impl {
 	case "", "go":
@@ -256,7 +260,7 @@ func implementation(ctx context.Context, impl, bin, root string, log *slog.Logge
 		if bin == "" {
 			return nil, none, errors.New("serve: --impl=rust needs --rust-bin=<path to the rust kite binary>")
 		}
-		base, stop, err := serve.StartImpl(ctx, bin, root, log)
+		base, stop, err := serve.StartImpl(ctx, bin, root, write, log)
 		if err != nil {
 			return nil, none, err
 		}
