@@ -10,7 +10,7 @@
 //!
 //! Ported so far: `GET /setup`, `GET /site`, `GET /auth/session`, `GET
 //! /content-types`, `GET /settings`, `GET /contents`, `GET /contents/{id}`,
-//! `GET /taxonomies`.
+//! `GET /taxonomies`, `GET /taxonomies/{taxonomy}/terms`.
 //! The order they were ported in is the order a
 //! browser meets them: a screen asks for the site, then whether setup is needed,
 //! then who is signed in, and only then for the contents it draws. Working in
@@ -169,6 +169,9 @@ async fn answer(
         }
         if path == "/taxonomies" {
             return crate::taxonomies::get(&state).await;
+        }
+        if let Some(taxonomy) = capture("/taxonomies/{taxonomy}/terms", path) {
+            return crate::taxonomies::terms(&state, &taxonomy, query).await;
         }
         if path == "/contents" {
             return crate::contents::list(&state, query).await;

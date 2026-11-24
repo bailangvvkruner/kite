@@ -1017,4 +1017,56 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **对一个“两边都会拒”的 fixture 写“两边都该答”的测试**：测试会以“子进程起不来”的形式红，看起来像实现错了，
   实际是输入不合法。先跑一遍 `kite.yaml ↔ validate` 的直觉检查。
 
+---
+
+## S19：词的列表（`/taxonomies/{t}/terms`）—— 第一次“两边都答空也能绿”的风险
+
+**做了什么**
+
+- `kite-cli/src/db.rs`：`Term{term,count,variants}` + `term_counts`（一条 CTE：按 `(slug,term)` 数行、按 `slug` 数 distinct 条目，
+  再在 Rust 里按 slug 收成 `BTreeMap`）；同一条 SQL 里的 `slug <> ''` 把“没有地址的词”拈在门外。
+- `kite-cli/src/url.rs`：`for_term` + `TERM_ROUTE`（§7-26 挂了三片的那条，终于拆了）。
+- `kite-cli/src/contents.rs`：抽出 `asked()` + `Refusal` 小枚举（clippy `result_large_err` 逼出来的 Rust 写法）。
+- `kite-cli/src/{taxonomies.rs,wire.rs,api.rs}`：handler、`TermCount` DTO、路由接线。
+- 对拍四个测试（14 个 case）**首次即绿**（11.5s）；反证三次全部先红后绿；e2e **14 红/4 绿**——第一次有列表筛选屏转绿。
+
+**哪里判断错了**
+
+1. **以为 `/terms` 会比 `/settings` 便宜很多**。它确实不写盘、不要主题，但 SQL 是新的：聚合把 `where_clause`
+   摊在**子查询**里，与列表查询不是同一个形状。便宜的是“没有新语义”，不便宜的是“新的 SQL 就要新的边界”。
+2. **第一版差点没数对 `count`**：直觉上“一个词有多少篇”就是把行加起来，而一篇写了 `[Go, GO]` 会让它变成 2。
+   真正需要的是 `count(DISTINCT content_id)`；这不是“多一个 DISTINCT”，而是“热度”这个词的定义（D51）。
+   反证把它变成 4 vs 3，一红就看得见。
+3. **把 `Refusal` 写成 `Result<Listing, Response>`**：编译能过，clippy 不过（`result_large_err`，`Response` 128 字节）。
+   这不是风格问题：`Response` 装进 `Err` 就是让每个调用处（包括热路径上的 `Ok` 返回）为一条错误路径付费。
+   写成小枚举后，拒绝的形状仍然只在一处，调用处只多一行 `.response()`。
+4. **以为可以从“红数”看出 `/terms` 是哪个屏的卡点**。不是：这一条同时在“列表筛选屏”和“编辑器标签选择器”上被调，
+   而编辑器那一屏被 `POST /contents` 堵着。归因只能靠 trace：29 条 `terms` 请求全绿之后，唯一转绿的是列表筛选屏。
+5. **写测试时差点让“两边都答空”也能通过**：如果 fixture 里没有词，Go 和 Rust 会笃定地都回一个空 `items`，
+   那一大堆逐字节比较全是白绿。所以每个测试都额外断言了**正文里的具体行**（`{"term":"Go","count":3,…}`）。
+
+**对计划的修正**
+
+- 原计划把 `/wordcount` 与 `/terms` 当作一对小件一起做。**只做了 `/terms`**：`/wordcount` 的贵不在词数，
+  而在 `decodeDraft`（没 id 时造一个、有 id 时继承 Locator/CreatedAt/Meta）——它是写路径的预演，
+  归给 `POST /contents` 那片更便宜（§7-26 已改）。
+- 下一片是**写路径**（`PUT /settings` 或 `POST /contents`），不再是另一条读：剩下的 14 红里已经没有“只差一条读”的屏。
+- `api::capture` 只记最后一个参数的坑现在上了清单（§7-37）：下一个路由（`/terms/{term}`）就会踩到。
+
+**未验证的假设**
+
+- **`/terms` 上的其余筛选参数没逐个试过**（`q`、时间区间、`include_deleted`、`kind`、`locale`），只有 `status`/`term`/`cursor`/`limit`
+  上了对拍（§7-35）。
+- **词表永远不翻页**：`limit=1` 也只得到全量，这是 Go 的行为（§7-36），但一个词过万的站在界面上会推回一万行。
+- **`variants` 的 `omitempty` 只验了“只有一个写法时没有这个键”**，没验过一个词有 5 种写法时的顺序（只验了 2 种）。
+- **词的名字取决于整站的写法分布**（§7-38）：加一篇文章可以让另一篇的词页改标题；这是 Go 的行为，没验过那一瞬。
+
+**地雷**
+
+- **`capture()` 的 `found = Some(...)` 会默默丢掉前面的参数**：单参数路由刚好对，双参数路由会拿错值且不报错。
+- **`where_clause` 摊在子查询里时，`?` 参数的序是“taxonomy 在前”**：最便宜的写法是先拼 SQL 再 `insert(0, …)`，
+  但一旦以后多了一个祖先参数，insert 的下标就会静默地错位。
+- **`List::whole` 的 `has_more:false` 是无条件写的**：它在词表上是对的（聚合没有下一页），但如果以后有人给它加游标，
+  这个字段会先变成一个谎。
+
 

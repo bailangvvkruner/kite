@@ -20,9 +20,9 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.12（S11→S18），未决看 §7。
-> 一句话现状（S18 结束）：`--impl=rust` 下 API 已逐字节搬了九条读，e2e **15 红 / 3 绿**
-> （红数没动，但 `/settings` 那一屏现在只差它的**写**；见 §5.12 末尾的归因）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.13（S11→S19），未决看 §7。
+> 一句话现状（S19 结束）：`--impl=rust` 下 API 已逐字节搬了**十条读**，e2e **14 红 / 4 绿**
+> （第一次有列表筛选屏转绿；`/settings` 那一屏仍只差它的写；见 §5.13 末尾的归因）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -742,6 +742,70 @@ Rust 以前靠“反正 Go 先开门”搭便车，现在到了这一格就搭�
 
 ---
 
+## 5.13 S19：`GET /api/v1/taxonomies/{taxonomy}/terms` —— 第一条“不是条目”的列表
+
+前面的读都在回答「条目是什么样」，这一条回答「它们被归在哪些词下面」：同一个列表形状（`List`、
+同样的 `has_more`）、同样的十八个筛选参数，但单位是**词**。它把 S16 留下的半件事补齐了：
+`/taxonomies` 只数了 distinct slug（D38），这里要把那些 slug **变成一行一行可点的东西**。
+
+**这一条要回答的三个问题（每一个都能单独错）**
+
+1. **一个词叫什么**：`tags: [go]`、`[Go, GO]`、`[Go]` 是**一个**词（slug 都是 `go`），
+   画出来只有一行。名字取**写得最多的那种写法**（`Go`，2 次），其余按用量排进 `variants`（`["GO","go"]`）。
+   取字节序第一（`GO`）会让一个站的名字变成某个作者的输入习惯（D50）。
+2. **数什么**：`count` 是**携带这个词的条目数**（distinct `content_id`），不是 `terms` 表的行数。
+   `[Go, GO]` 那一篇写了一篇的两种写法，它只算一篇。反证时把 `count` 换成行求和，
+   `Go` 立刻从 3 变 4。
+3. **空 slug 不是词**：`tags: ["/"]` 的 slug 是 `""`，它没有页面可去，所以既不列出来、也不进别人的 variants
+   （`term: ""` 在界面上就是一行点不动的空白）。
+
+**做了什么**
+
+- **`kite-cli/src/db.rs`**：`Term{term,count,variants}` + `term_counts(taxonomy, query)`。
+  一条 SQL（`WITH used AS (… slug <> '' AND content_id IN (SELECT id FROM contents{where}))`
+  → 按 `(slug, term)` 分组数行 → 与按 `slug` 数 distinct 条目的聚合 JOIN），
+  Rust 侧把行按 slug 收成 `BTreeMap<slug, (BTreeMap<写法, 行数>, 条目数)>`，
+  再按“用量降序、同量字节序”定名字，最后按“条目数降序、同数按名字”排整张表。
+- **`kite-cli/src/url.rs`**：`Resolver::for_term` + `TERM_ROUTE = "/:taxonomy/:term"`（§7-26 里挂了三片的那条）。
+  两段都过 `db::term_slug`，所以 `Web Dev`/`web-dev` 落在同一个地址上——这正是它们是一行的原因。
+- **`kite-cli/src/wire.rs`**：`TermCount{term,count,url,variants}`，`variants` 用 `skip_serializing_if` 省略空表
+  （Go 是 `omitempty`）。
+- **`kite-cli/src/contents.rs`：抽出 `asked(raw_query)`**——`/contents` 与 `/terms` 读的是**同一套参数、同一句拒绝**，
+  两个 handler 各写一遍是给未来的漂移留位置。它返回 `Result<Listing, Refusal>`，`Refusal` 是一个小枚举
+  （`Parameter{field,message}` / `Unsupported(message)`）**不是 `Response`**：clippy 的 `result_large_err` 说得很直白，
+  `Response` 有 128 字节，装进 `Err` 就是让每个调用处为一条错误路径付费；而这个枚举自己知道怎么变成回答，
+  于是“拒绝长什么样”仍然只有一处。
+- **`kite-cli/src/taxonomies.rs`：`terms(state, taxonomy, raw_query)`**——先按站点的 `TaxonomyNames()` 查名字
+  （未声明 = 404 `no such taxonomy: …`，**不是**空表），再解参数，再把 `cursor` 抹掉（聚合是全量的，游标在这里
+  合法但无意义），最后 `List::whole`。还有一步容易漏：taxonomy 的判定在参数解析**之前**，
+  所以 `?stat=x` 打在未声明的 taxonomy 上是 404 而不是 400（Go 的顺序，对拍钉着）。
+
+**四个对拍测试**（`internal/serve/terms_parity_test.go`，全绿 11.5s）
+
+| 测试 | 钉住什么 |
+|---|---|
+| `ListsTheTermsOfATaxonomy` | 一个五篇的 fixture：`go`/`Go,GO`/`Go`/`Web Dev`/`web-dev,"/"` → 恰好两行、名字与 variants 如上、`count` 是条目数、按用量排、空 slug 不出现 |
+| `FiltersTheTerms` | 五条路径（无参 / `status=draft` / 两个 status / `term=tags:Go` / `cursor=…&limit=1`）逐字节；并断言“草稿的私有词在草稿里、不在已发布里”（否则两边都答空也能过） |
+| `RefusesTermsItCannotAnswer` | 未声明的 taxonomy、错拼的参数（`field` 必须是 `stat`）、未知 status、`sort=body`（`unsupported_query`）、`term=` 打在别的 taxonomy 上 |
+| `AddressesTerms` | 带 base path 的站（`/blog/tags/web-dev/`）与 extension 风格（`/tags/web-dev.html`） |
+
+**三个反证**（每个都先红后绿）
+
+| 改什么 | 红在哪 | 说明 |
+|---|---|---|
+| SQL 去掉 `slug <> ''` | rust 多一行 `{"term":"/","count":1,"url":"/tags/"}` | 空 slug 会变成一个点得到的词，而它的地址是 taxonomy 自己的页 |
+| `count` 改成行求和 | `"count":4` vs Go 的 `3` | 一篇写两种写法只算一篇（D38 的另一半） |
+| 名字取字节序第一 | `"term":"GO"` vs `"Go"` | 名字是用得最多的写法；字节序只用来裁决同量 |
+
+**e2e 第八次归因**
+
+**14 红 / 4 绿**（45.7s），第一次有**列表筛选屏**转绿：`list.spec.ts:26 filters, order and page size live in the address
+and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 滤出来，29 条含 `terms` 的请求**没有一条 `status >= 400`**
+（S18 时它们全是 501）。剩下 14 红的卡点仍是写路径与两条大读：`/account`（keeper）、`/publish`（Publisher/git）、
+`/wordcount`（draft 解码）、`POST/PUT/DELETE /contents`、`/contents/{id}/media`、`PUT /settings`。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -795,6 +859,9 @@ Rust 以前靠“反正 Go 先开门”搭便车，现在到了这一格就搭�
 | D47 | 11-25 | `/settings` 的 **ETag = 引号化的 `"sha256:<hex>"`**，摘要来自打开项目时对 `kite.yaml` 字节的 sha256（`Project.revision`） | 表单保存要带 `If-Match`，而 Go 的 `etag()` 就是把 `ConfigRevision` 加引号；不加引号是一个强验证器变成两个弱字串 |
 | D48 | 11-25 | `Values::field`/`defaults`/`resolve` 必须**摊平 section**（走 `values_of`） | Go 的 `Schema.values()` 明确说“section 的字段就像 section 不在一样”：section 是表单里的小标题，不是值。不摊平则 section 里的字段一个都读不到，而两边 dump 依旧一样 |
 | D49 | 11-25 | 项目**跟着文件走**，但只跟**两份**：`kite.yaml` 与它点名的 `theme.yaml`；比的是**字节的 sha256**，不是 mtime | ① 不搬 Go 的 watcher（那是 R3）：要的只是“一份答案只取决于某些字节”；② 比字节是因为同一时钟滴答内的保存也是保存，mtime 会漏；③ 只跟这两份是因为其余答案来自**实时查的索引库**（内容改动 Go 索引器写完就可见），而“任何文件变了就重算路由”属于站点渲染 |
+| D50 | 11-25 | 一个词的**名字**是**用得最多的写法**，其余写法按用量降序进 `variants`（同量按字节序）；整张表按 `count` 降序、同量按名字 | `Go` 与 `go` 是同一个词，它的名字不能取决于“哪个字符码小”——那会让站的词表名字变成某个作者的输入习惯。而 `variants` 的顺序决定作者在界面上看到哪个备选在前 |
+| D51 | 11-25 | 词的聚合 **`count` 数的是条目**（distinct `content_id`），不是 `terms` 表的行数 | 一篇写了 `[Go, GO]` 只算一篇；行数会把“作者试了几种写法”当成热度。D38 是同一个事实的分子，这里是分母 |
+| D52 | 11-25 | `terms` 与 `contents` **共用 `contents::asked`**；拒绝用一个小枚举 `Refusal` 表达，再到调用处变成 `Response` | 同一套参数必须同一句拒绝，否则同一个错在两条路上会给出两个答案。而把 `Response`（128 字节）装进 `Err` 是拿每个调用处的栈去补一条错误路径——`Refusal` 自己知道怎么变成回答，“拒绝长什么样”仍然只有一处 |
 
 ---
 
@@ -802,11 +869,11 @@ Rust 以前靠“反正 Go 先开门”搭便车，现在到了这一格就搭�
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 九条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   API 覆盖到「路由存在性」（S7）+ 十条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
-   S18 `GET /settings`）。其余端点字节要一条一条搬，且**单位是屏幕**：
+   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`）。其余端点字节要一条一条搬，且**单位是屏幕**：
    /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾、§5.10），
-   现在剩下两条便宜的小件（`/wordcount`、`/taxonomies/{t}/terms`）与三件大的（`/account`、`/publish`、写路径）。
+   现在剩下一件便宜的小件（`/wordcount`）与三件大的（`/account`、`/publish`、写路径）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -860,9 +927,10 @@ Rust 以前靠“反正 Go 先开门”搭便车，现在到了这一格就搭�
     所以 Rust 直接忽略。但搬 `/auth/login` 时必须把两个字段**铸造**出来（并且逐字节同形），否则 Go 的 `Parse` 在别的路线上就会对不上。
 25. ~~`content.types[].fields` 两边形状不一致~~ → **已销（S17）**：`schema::Schema` 建好，dump 升 v2 并把它渲染进去，
     两侧对拍绿。顺手解决了它下面那颗雷：空的 `default`、`required: false`、`showIf` 的形状现在都有对拍盯着。
-26. **`/wordcount` 与 `/taxonomies/{t}/terms` 以前不在清单里**（S17 从 trace 里数出来）：
-    它们都在编辑器那一屏上并行发出。两者都不需要主题也不写盘，是搬完 `/settings` 后最便宜的两块；
-    词的详情端点还带着 S16 留下的 `CountTerms.variants` 未搬（词页要的“几个写法”）。
+26. ~~`/wordcount` 与 `/taxonomies/{t}/terms` 以前不在清单里~~ → **`/terms` 已搬（S19）**；盯住的两条全链成立：
+    词表在最便宜的一类里（只读索引，不要主题也不写盘），且它顺手把 S16 留下的 `CountTerms.variants`、
+    被删条目不计 terms、`slug <> ''` 三个尾巴一起收了。`/wordcount` 仍在原地：它的贵不在词数，
+    而在 `decodeDraft`/`draftItem`（没有 id 时造一个、有 id 时继承 Locator/CreatedAt/Meta）+ 稿件元数据的合并。
 27. **主题 layout 的“有没有模板”Rust 侧不查**（S17）：Go 的 `theme.Load` 会因
     `offers layout "wide" to every type but has no layouts/wide.html` 而不让站点打开，Rust 只看 manifest。
     今天无害（D29：项目总得被 Go 先打开一次），但**Rust 独自开门那天必须补**；内嵌默认主题的模板在 Go 二进制里，
@@ -886,3 +954,16 @@ Rust 以前靠“反正 Go 先开门”搭便车，现在到了这一格就搭�
 34. **`theme.values` 的键序靠 `BTreeMap`**（S18）：Go 那边是 `map[string]any`，`encoding/json` 输出时按**排好序的键**，
     所以对一个 `BTreeMap` 逐字节相同；但这条依赖只在 `TestTheRustApiResolvesAThemesOwnSettings` 的一张“多键”表上验过，
     `go_float_text` 的指数分支（`1e+06`）只在 Rust 单测里验过，**没有与 Go 对拍过**。
+35. **`/terms` 只对拍了 `status`/`term`/`cursor`/`limit`**（S19）：`q`、`published_from/to`、`updated_from/to`、
+    `include_deleted`、`deleted_only`、`kind`、`locale`、`sort` 在词表上没被一个个试过。
+    风险低（`where_clause` 与 `/contents` 共用，那边对拍过）但并非零：聚合把 `where_clause` 摊在**子查询**里，
+    形状与列表查询不同，一套新的 SQL 就可能带出一套新的边界。
+36. **词表的分页形状是“永远不翻页”**（S19）：Go 的 `CountTerms` 要么返回全集、要么不答；没有 `limit`/游标。
+    今天两边一样（对拍带了 `limit=1` 也只得到全量），但一个词过万的站在界面上会一次推回一万行；
+    什么时候需要翻页，是两边一起拍的事，不是 Rust 单方面加。
+37. **`api::capture` 只记得最后一个参数**（S19）：它用 `found = Some(...)` 覆盖，单参数路由（今天的全部）刚好对，
+    但 `/taxonomies/{taxonomy}/terms/{term}`、`/previews/{token}/{*path}` 一上来就会拿错值。
+    要么改成 `captures() -> Option<Vec<String>>`，要么在第一个需要两个参数的路由前把它拆开；**不要靠“反正只有一个参数”**。
+38. **词的名字取决于**整张站**的写法分布**（D50，未验证假设）：一个站把 90% 的篇写 `go`、10% 写 `Go`，
+    那一行的名字就是 `go`，而不是 `Go`。这是 Go 的行为，也对，但它意味着“发布了一篇新文章”可以改变另一篇文章的
+    词页**标题**；对拍只在一个固定的 fixture 上验过，没有验过“加一篇之后名字变了”的那一瞬。

@@ -223,6 +223,21 @@ pub struct SessionInfo {
     pub expires_at: Option<String>,
 }
 
+/// One term, how many items carry it, and where its page lives.
+///
+/// `variants` are the other ways the items wrote this term -- `go` beside `Go`
+/// -- most used first. A term written one way only has none, and an empty list
+/// is left out rather than sent as an empty one: the client draws what it is
+/// given.
+#[derive(Debug, Serialize)]
+pub struct TermCount {
+    pub term: String,
+    pub count: i64,
+    pub url: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
 /// One taxonomy and how many terms it holds.
 ///
 /// The count is of distinct terms, not of the items carrying them: a term list

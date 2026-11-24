@@ -62,6 +62,18 @@ pub struct Row {
     pub modified_ns: i64,
 }
 
+/// One term of a taxonomy, as a term list draws it.
+///
+/// A term is named by the way most items write it, and the other ways are its
+/// variants: `Go` and `go` are one term with two spellings, and a page that
+/// listed them as two would be two halves of one page.
+#[derive(Debug)]
+pub struct Term {
+    pub term: String,
+    pub count: i64,
+    pub variants: Vec<String>,
+}
+
 /// The read model, as long as there is one.
 pub struct ReadModel {
     path: PathBuf,
@@ -318,6 +330,72 @@ impl ReadModel {
             return Ok(0);
         };
         integer(row.get_value(0).map_err(db_error)?)
+    }
+
+    /// One taxonomy's terms, each with how many items carry it and the other
+    /// ways they write it, over the items a query selects.
+    ///
+    /// Terms with one slug are one term: `/tags/go/` is where every spelling of
+    /// `go` leads, so the list draws one row for them and counts each item once
+    /// however many spellings it wrote. The name is the spelling most items use
+    /// -- a tag cloud built out of one author's lowercase typo is not the
+    /// site's word for the tag.
+    pub async fn term_counts(&self, taxonomy: &str, query: &Query) -> anyhow::Result<Vec<Term>> {
+        let Some(conn) = self.connect().await? else {
+            return Ok(Vec::new());
+        };
+        let (where_sql, mut args) = where_clause(query, false);
+        // One row per way a term is written, saying how many items write it so
+        // and how many carry the term at all. The second number is what a term
+        // list shows, so it is the distinct count rather than the sum.
+        let sql = format!(
+            "WITH used AS (SELECT slug, term, content_id FROM terms \
+             WHERE taxonomy = ? AND slug <> '' AND content_id IN \
+             (SELECT id FROM contents{where_sql})) \
+             SELECT spelled.slug, spelled.term, spelled.items, carried.items \
+             FROM (SELECT slug, term, count(*) AS items FROM used GROUP BY slug, term) AS spelled \
+             JOIN (SELECT slug, count(DISTINCT content_id) AS items FROM used GROUP BY slug) AS carried \
+             ON carried.slug = spelled.slug"
+        );
+        args.insert(0, Value::Text(taxonomy.to_owned()));
+        let mut rows = conn
+            .query(sql, args)
+            .await
+            .map_err(|err| anyhow::anyhow!("read terms of {taxonomy}: {err}"))?;
+
+        // slug -> (how many items write it each way, how many carry it)
+        let mut by_slug: BTreeMap<String, (BTreeMap<String, i64>, i64)> = BTreeMap::new();
+        while let Some(row) = rows.next().await.map_err(db_error)? {
+            let slug = text(row.get_value(0).map_err(db_error)?)?;
+            let term = text(row.get_value(1).map_err(db_error)?)?;
+            let spelled = integer(row.get_value(2).map_err(db_error)?)?;
+            let carried = integer(row.get_value(3).map_err(db_error)?)?;
+            let (spellings, items) = by_slug
+                .entry(slug)
+                .or_insert_with(|| (BTreeMap::new(), carried));
+            spellings.insert(term, spelled);
+            *items = carried;
+        }
+
+        let mut out = by_slug
+            .into_values()
+            .map(|(spellings, carried)| {
+                let mut names = spellings.into_iter().collect::<Vec<_>>();
+                // Most used first, and ways used alike in byte order, so that
+                // `Go` is named before `go`.
+                names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut names = names.into_iter().map(|(name, _)| name);
+                let term = names.next().unwrap_or_default();
+                Term {
+                    term,
+                    count: carried,
+                    variants: names.collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        // Most used first, then by name, so that a tag cloud keeps its order.
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.term.cmp(&b.term)));
+        Ok(out)
     }
 }
 

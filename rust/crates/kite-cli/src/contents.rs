@@ -58,24 +58,57 @@ impl State {
     }
 }
 
+/// Why a request's query was refused, and where the refusal says so.
+///
+/// A `Response` is not an error type: it is large enough that carrying one in a
+/// `Result` costs every caller a copy, and the words of a refusal are worth
+/// keeping apart from the answer that writes them anyway -- there is one such
+/// answer per route, and it must not drift.
+pub enum Refusal {
+    /// One parameter the endpoint cannot read, which the answer names so that a
+    /// client knows what to correct.
+    Parameter { field: String, message: String },
+    /// A request this endpoint understands and still cannot answer -- an
+    /// ordering the index cannot produce, for one.
+    Unsupported(String),
+}
+
+impl Refusal {
+    /// The answer that sends this refusal.
+    pub fn response(self) -> Response {
+        match self {
+            Refusal::Parameter { field, message } => {
+                api::fail_field(StatusCode::BAD_REQUEST, "invalid_request", &field, &message)
+            }
+            Refusal::Unsupported(message) => {
+                api::fail(StatusCode::BAD_REQUEST, "unsupported_query", &message)
+            }
+        }
+    }
+}
+
+/// The query a request asks for, or why it was refused.
+///
+/// Both listings and term lists read their parameters the same way, so a
+/// parameter that is refused is refused in the same words on both routes.
+pub fn asked(raw_query: &str) -> Result<query::Listing, Refusal> {
+    let mut listing = query::parse(raw_query).map_err(|bad| Refusal::Parameter {
+        field: bad.field,
+        message: bad.message,
+    })?;
+    if let Err(query::Unsupported(message)) = listing.query.normalize() {
+        return Err(Refusal::Unsupported(message));
+    }
+    Ok(listing)
+}
+
 /// `GET /api/v1/contents`.
 pub async fn list(state: &State, raw_query: &str) -> Response {
-    let listing = match query::parse(raw_query) {
+    let listing = match asked(raw_query) {
         Ok(listing) => listing,
-        Err(bad) => {
-            return api::fail_field(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                &bad.field,
-                &bad.message,
-            );
-        }
+        Err(refusal) => return refusal.response(),
     };
-
-    let mut asked = listing.query;
-    if let Err(query::Unsupported(message)) = asked.normalize() {
-        return api::fail(StatusCode::BAD_REQUEST, "unsupported_query", &message);
-    }
+    let asked = listing.query;
     // A cursor carries one value per sort key, so one taken from a different
     // ordering cannot continue this one. The Go side refuses it with this
     // sentence rather than returning a first page that looks like a next one.

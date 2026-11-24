@@ -73,6 +73,22 @@ impl Resolver {
         self.finish(locale, &path)
     }
 
+    /// Where one term's listing appears, for a reader of `locale`.
+    ///
+    /// Every way of writing a term with the same slug leads here, which is what
+    /// makes `Go` and `go` one term rather than two pages with half the items
+    /// each.
+    pub fn for_term(&self, taxonomy: &str, term: &str, locale: &str) -> String {
+        let path = expand(
+            TERM_ROUTE,
+            &[
+                ("taxonomy", &crate::db::term_slug(taxonomy)),
+                ("term", &crate::db::term_slug(term)),
+            ],
+        );
+        self.finish(locale, &path)
+    }
+
     fn finish(&self, locale: &str, path: &str) -> String {
         let mut path = path.to_owned();
         if self.locale_prefix && !locale.is_empty() && locale != self.default_locale {
@@ -97,10 +113,14 @@ impl Resolver {
 
 /// How a taxonomy's listing is addressed, before the site's own prefix.
 ///
-/// `term_route` (`/:taxonomy/:term`) is the other half of the same pair; it is
-/// not spelled out here yet because nothing in this implementation links a
-/// single term's page. It belongs beside this one on the day something does.
+/// Its terms are addressed by the pair beside it: `/tags/` lists, `/tags/go/`
+/// is one term.
 const TAXONOMY_ROUTE: &str = "/:taxonomy";
+
+/// How one term's listing is addressed: the taxonomy, then the term, both by
+/// their slugs. Both patterns are hard-coded on the Go side, so a site that
+/// could configure one could not the other.
+const TERM_ROUTE: &str = "/:taxonomy/:term";
 
 /// The path part of a base URL, without its trailing slash.
 ///
@@ -258,6 +278,22 @@ mod tests {
             "site:\n  baseURL: https://example.com\ncontent:\n  types:\n    - kind: note\n      dir: notes\n",
         );
         assert_eq!(r.for_item("note", "first", ""), "/notes/first/");
+    }
+
+    #[test]
+    fn a_term_is_addressed_by_its_slug_however_it_is_written() {
+        let r = resolver("site:\n  baseURL: https://example.com\n");
+        assert_eq!(r.for_term("tags", "Web Dev", ""), "/tags/web-dev/");
+        // One slug, one page: the spelling does not change the address.
+        assert_eq!(r.for_term("tags", "web-dev", ""), "/tags/web-dev/");
+        assert_eq!(r.for_term("tags", " GO ", ""), "/tags/go/");
+
+        let under = resolver("site:\n  baseURL: https://example.github.io/blog/\n");
+        assert_eq!(under.for_term("tags", "Go", ""), "/blog/tags/go/");
+
+        let extension =
+            resolver("site:\n  baseURL: https://example.com\nbuild:\n  urlStyle: extension\n");
+        assert_eq!(extension.for_term("tags", "Go", ""), "/tags/go.html");
     }
 
     #[test]
