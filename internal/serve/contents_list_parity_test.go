@@ -142,29 +142,33 @@ func sameAnswer(t *testing.T, fromGo, fromRust http.Handler, path string) {
 // left the cookie out would pass while signing nobody in.
 func sameAnswerWith(t *testing.T, fromGo, fromRust http.Handler, method, path, cookie string) {
 	t.Helper()
+	sameRecorded(t, method+" "+path, callAs(t, fromGo, method, path, cookie), callAs(t, fromRust, method, path, cookie))
+}
 
-	want := callAs(t, fromGo, method, path, cookie)
-	got := callAs(t, fromRust, method, path, cookie)
+// sameRecorded compares two answers to one question: the status, the headers a
+// browser acts on, and the bytes.
+func sameRecorded(t *testing.T, what string, want, got *httptest.ResponseRecorder) {
+	t.Helper()
 
 	if want.Code != got.Code {
 		t.Fatalf("%s: status: go %d, rust %d\n  go:   %s\n  rust: %s",
-			path, want.Code, got.Code, want.Body, got.Body)
+			what, want.Code, got.Code, want.Body, got.Body)
 	}
 	for _, header := range []string{"Content-Type", "Cache-Control", "ETag"} {
 		if a, b := want.Header().Get(header), got.Header().Get(header); a != b {
-			t.Fatalf("%s: %s: go %q, rust %q", path, header, a, b)
+			t.Fatalf("%s: %s: go %q, rust %q", what, header, a, b)
 		}
 	}
 	if a, b := want.Body.String(), got.Body.String(); a != b {
-		t.Fatalf("%s: body differs\n  go:   %s\n  rust: %s", path, a, b)
+		t.Fatalf("%s: body differs\n  go:   %s\n  rust: %s", what, a, b)
 	}
 	if a, b := want.Header().Get("Content-Length"), got.Header().Get("Content-Length"); a != b {
-		t.Fatalf("%s: Content-Length: go %q, rust %q", path, a, b)
+		t.Fatalf("%s: Content-Length: go %q, rust %q", what, a, b)
 	}
 	// A refusal is only half compared by its status: the field it names is
 	// what a client corrects, and a 400 that names nothing would pass.
 	if want.Code >= 400 && want.Body.Len() < 10 {
-		t.Fatalf("%s: go answered %d with a body it did not explain: %q", path, want.Code, want.Body)
+		t.Fatalf("%s: go answered %d with a body it did not explain: %q", what, want.Code, want.Body)
 	}
 }
 

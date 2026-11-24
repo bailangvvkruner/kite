@@ -126,6 +126,24 @@ fn digits(b: &[u8]) -> Option<i64> {
     Some(out)
 }
 
+/// The instant a civil date and a time of day denote, `offset` seconds east of
+/// UTC apart, in Unix seconds.
+///
+/// Fields are not checked: a reader that has to say which part of a timestamp is
+/// wrong does its own checking and then asks for the instant. [`civil`] is the
+/// same arithmetic with the checking in front of it, for callers that have none.
+pub fn civil_at(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    offset: i64,
+) -> i64 {
+    days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset
+}
+
 /// The instant `offset` seconds east of UTC denotes, or `None` when the fields
 /// do not name one.
 fn civil(
@@ -143,7 +161,7 @@ fn civil(
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    Some(civil_at(year, month, day, hour, minute, second, offset))
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {

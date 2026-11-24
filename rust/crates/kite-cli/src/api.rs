@@ -193,6 +193,12 @@ async fn answer(
         }
     }
 
+    // A read that arrives as a request body: a count is about the draft the
+    // editor is holding, which is not on disk anywhere yet.
+    if method == Method::POST && path == "/wordcount" {
+        return crate::wordcount::post(&state, body).await;
+    }
+
     // The first write, and the shape every write that follows keeps: the same
     // `If-Match` requirement and the same refusal for a deployment started
     // without `--write`.

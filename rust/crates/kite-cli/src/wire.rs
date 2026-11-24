@@ -106,6 +106,18 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The name Go's decoder gives a value in its refusal to read it as another.
+pub(crate) fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// A field schema as it travels: `kite_site::schema::Field` with the wire's
 /// own omission rules, which are the Go side's `omitempty` tags.
 pub type Schema = Vec<kite_site::schema::Field>;

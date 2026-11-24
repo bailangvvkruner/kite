@@ -11,6 +11,9 @@ mod auth;
 mod content_types;
 mod contents;
 mod db;
+// A draft is the body every write takes, and the word count is the first route
+// that reads one.
+mod draft;
 mod project;
 mod query;
 mod release;
@@ -24,6 +27,7 @@ mod url;
 mod version;
 mod web;
 mod wire;
+mod wordcount;
 
 #[derive(Debug, Parser)]
 #[command(

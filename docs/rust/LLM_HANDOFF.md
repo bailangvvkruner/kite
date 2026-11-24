@@ -20,10 +20,11 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.15（S11→S21a），未决看 §7。
-> 一句话现状（S21a 结束）：`--impl=rust` 下 API 已逐字节搬了**十条读 + 一条写**（`PUT /api/v1/settings`），
-> 且 `markdown.Skim` 的读法已可单独对拍（59 条语料）；对拍 34 个服务测试 + 3 个 skim 测试全绿，
-> e2e **13 红 / 5 绿**（剩下的红是编辑器的写路径、`/account`、`/publish`；见 §5.14 末尾的归因）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.16（S11→S21b），未决看 §7。
+> 一句话现状（S21b 结束）：`--impl=rust` 下 API 已逐字节搬了**十一条读 + 一条写**（`PUT /api/v1/settings`），
+> 且 `markdown.Skim` 的读法已可单独对拍（59 条语料），写路径的请求体解码也已就位（`Draft` + `published_at`）；
+> 对拍 37 个服务测试 + 3 个 skim 测试全绿，e2e **13 红 / 5 绿**（剩下的红是编辑器的写路径、`/account`、`/publish`；
+> 见 §5.16 末尾的归因）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -151,6 +152,8 @@ rust/
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
       src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
       src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
+      src/draft.rs           写路径的请求体：Go 键序的 `Draft` 解码器（逐字拒绝句式）+ `published_at` 自己的 RFC3339 读法
+      src/wordcount.rs       `POST /wordcount`：一份未落盘的草稿有多少词（skim 数正文，D66/§7-48）
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
       src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
       src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind / count_terms、where/order/cursor 子句
@@ -1039,6 +1042,79 @@ stdout: {"excerpt":…,"words":…,"cjk":…,"images":[…]}   # 每行一条
 
 ---
 
+## 5.16 S21b：`POST /api/v1/wordcount` —— 第一份“请求体是文档”的路由
+
+**为什么是它**
+
+写路径的第一件事不是写，而是**读一份还没落盘的草稿**：`POST /wordcount` 收的是编辑器手里的那个 `Draft`，
+一个字节都不存。它是 S21 主干（`POST /contents`）的前半——**同一个解码器**，只是后半段不落盘。
+所以先做它：解码器一旦逐字对上，`POST /contents` 剩下的就只有“settle → 编码 → 原子写”。
+
+### 第一件：`kite-cli/src/draft.rs`（新，~700 行含 12 单测）
+
+`Draft` 是 Go `api.Draft` 的镜像（`kind/title/slug/status/body/meta/taxonomies/aliases/locale/published_at`），
+解码**不用 `#[derive(Deserialize)]`**，而是手写 `Visitor`，理由有两条：
+
+1. **键序**。Go 的 `encoding/json` 按**文档里写的顺序**逐个字段解码，第一个错的赢。
+   `serde_json::Value` 的对象是 `BTreeMap`（没开 `preserve_order`），按它读会把
+   `{"title":[],"kind":1}` 报成 `kind` 错——两边就对不上了。手写 `MapAccess` 天然是文档序。
+2. **文案**。Go 的错误句子分三种形状，`serde` 一种都不给：
+   - `json: cannot unmarshal <kind> into Go struct field Draft.<field> of type <gotype>`
+   - `json: cannot unmarshal <kind> into Draft.aliases.0 of type string`（**列表里的元素不带“struct field”**）
+   - `json: cannot unmarshal <kind> into Go value of type api.Draft`（顶层不是对象）
+
+`null` 在任何字段上都是“没设”（`text`/`texts`/`lists`/`table` 各自返回空值），顶层 `null` 是零值草稿——
+与 Go 一致（“空文档”因此是**写路径自己的校验**去拒，不是解码器的）。
+
+### 第二件：`published_at` 的读法（`draft::instant`）
+
+Go 的 `time.Time` 只认 `time.RFC3339`，而它的**错误句子是契约的一部分**（`malformed body: parsing time …`）。
+所以这里没有复用 `kite_site::time::rfc3339`，而是照 Go 的 `Parse` 逐元素读一遍，并产出三种句子：
+
+| 形状 | 例子 |
+|---|---|
+| `parsing time "V" as "2006-01-02T15:04:05Z07:00": cannot parse "<剩下的>" as "<元素>"` | `"2026-1-02T…"` → `cannot parse "1-02T…" as "01"`；`"2026-01-02"` → `cannot parse "" as "T"` |
+| `parsing time "V": <month\|day\|hour\|minute\|second> out of range` | `2026-02-30` 是 `day out of range`（Go **按当月天数**校验，不像 Rust 的 `time.rs` 那样只到 31） |
+| `parsing time "V": extra text: "<剩下的>"` | `…05Zx` → `extra text: "x"` |
+
+两个反直觉的实测事实（探针 oracle，`D:/aaa/tmp/timeprobe`）：
+
+- **时区偏移不校验范围**：`+24:00` Go 收，算成前一天的 03:04:05Z。
+- **小数位只读到第 9 位**：`.1234567890123` 收，纳秒是 `123456789`。
+- `0000-01-02T03:04:05Z` 是合法时刻（unix 为负）；`12345-…` 则在第 5 个字符处报 `cannot parse "5-01-02…" as "-"`。
+
+为了让“读完字段后算 unix 秒”这件事只有一套算法，`kite_site::time` 新增 `pub fn civil_at(...)`
+（`civil()` 改成先校验再调它）——**校验归调用者，算术归一处**。
+
+### 第三件：`kite-cli/src/wordcount.rs`（新）与路由
+
+```rust
+if method == Method::POST && path == "/wordcount" { return crate::wordcount::post(&state, body).await; }
+```
+
+回答是 `{"words":N}`，`N = kite_site::skim::skim(&draft.body).words`。**这条与 Go 有一处已知分叉**：
+Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`，短代码先展开），Rust 数的是正文本身。
+不带短代码的正文两边相同——对拍语料全是这一类；带短代码的见 §7-48。
+`?id=` 在 Go 侧只用来取 `Locator`/`CreatedAt`/`Meta`（`draftItem`），三者都不影响词数，所以今天不读它。
+
+### 对拍（`internal/serve/wordcount_parity_test.go`，3 测试）
+
+| 测试 | 钉住什么 |
+|---|---|
+| `TestTheRustApiCountsWordsAsTheGoSideDoes` | 15 条正文（标题+段、列表、表格、引用、行内码、fence、脚注、定义、CJK、`<!--more-->`、软换行、行内 HTML）逐个比整份回答；并且先用 Go 的答案当 oracle 断言具体词数（防“两边都答 0”） |
+| `TestTheRustApiCountsARealPageAsTheGoSideDoes` | 从 `GET /contents/{id}` 取**项目自己那几篇**的正文再喂回去（合成语料说服力不够） |
+| `TestTheRustApiRefusesABadDraftAsTheGoSideDoes` | 30+ 条拒绝：非对象、两段文档、逐字段类型错、键序、以及 10 种坏 `published_at`；末尾另有 4 条“必须被接受”的时刻（否则“两边都拒”也能过） |
+
+`contents_list_parity_test.go` 里的比较逻辑抽成 `sameRecorded(t, what, want, got)`，`sameAnswerWith` 变成
+“取两份回答 + 交给它”——新路由只需要造两份 `*httptest.ResponseRecorder`，不必再抄一遍八个头。
+
+**反证**：把 Rust 的词数 `+1` → `{"words":1}` vs `{"words":2}` 立刻红，还原后复跑全绿（铁律 #30）。
+
+**e2e**：仍 **13 红 / 5 绿**（3.5m，`--workers=1`）。红数不动是对的：编辑器那几屏卡在 `POST /contents` 的 501，
+而 `useWordCount` 把失败吞掉了（“最后一次计数继续显示”）。**这一条只有对拍能证，浏览器证不了。**
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1108,6 +1184,8 @@ stdout: {"excerpt":…,"words":…,"cjk":…,"images":[…]}   # 每行一条
 | D63 | 11-25 | HTML5 实体表**由 Go 侧生成**（`entities_generate_test.go`，`KITE_WRITE_ENTITIES=1` 才写文件），生成器**留在仓库** | 手写 2124 条必漏，而漏掉的那一条会在某个作者写 `&hellip;` 那天变成词数差 1。生成器与 `entities.rs` 一起提交，是因为“表从哪来”必须是可复现的；它默认跳过，因为一次跑测试就改写源文件不叫测试 |
 | D64 | 11-25 | 短代码**按结构配对、不猜主题**：`{{< name >}}` 下方有 `{{< /name >}}` 就成对，对内文字“读而**不引**”（算词、不进摘录） | Rust 侧没有主题的 `shown` 列表，猜“这个标签显示吗”只能靠名字白名单，而白名单属于主题（§7-45）。结构配对在默认主题上逐 case 对拍全绿；剩下的是已知缺口，不是猜出来的答案 |
 | D65 | 11-25 | 引用链接的**定义表全 body 预扫**（`[name]: addr`），label 折叠 = 空白合并 + 小写；嵌套引用（quote 里的 Scan）共享同一张表 | CommonMark 的定义可以在用到它的地方之后；一次预扫让“先引用后定义”与“先定义后引用”同解，也让 quote 里的 `[text][ref]` 不变成方括号原文（本轮对拍抓到的第一个差分） |
+| D66 | 11-25 | 请求体的解码**手写 `Visitor`，不用 `derive`**：按文档键序读，并把 Go 的三种错误句子逐字产出 | Go 的 `encoding/json` 顺序报错、`serde_json::Value` 的键是排序的；而 `Draft` 的拒绝文案会被客户端显示给作者。derive 能拿到的只有 serde 自己的句子，这一层就不可能对上 |
+| D67 | 11-25 | `published_at` **自带一套 RFC3339 读法**（`draft::instant`），不复用 `kite_site::time` | 后者答“是不是一个时刻”，前者还得答“是哪个部分错了”，因为那句话会原样发给客户端；且 Go 的 `time.Parse` 按当月天数校验（`2026-02-30` 是拒绝），`time.rs` 的 `civil()` 只到 31。两个问题不同，函数也不同 |
 
 ---
 
@@ -1253,3 +1331,12 @@ stdout: {"excerpt":…,"words":…,"cjk":…,"images":[…]}   # 每行一条
     只在语料上验过（中文、日文、emoji、nbsp、拉丁字母数字）。一个生僻字的边界错一个码点就会让两边词数差 1，
     而反证已经证明：**1 个字符的差不一定落在可观测的地方**（220 vs 219 不红），所以“全绿”不等于“逐码点相同”。
     真要证，得写一个跑全 unicode 面的对拍（逐区间发一个样例字）。
+48. **`/wordcount` 在带短代码的正文上与 Go 分叉**（S21b）：Go 数的是**渲染后的页面**（`renderBody` → `doc.WordCount`），
+    也就是短代码先被主题展开、隐藏标签整段不计；Rust 数的是正文本身（`kite_site::skim`），短代码内的文字按 D64
+    算词。对拍语料刻意不含短代码（含了必红）。这条不是 Rust 的猜测，是**渲染还没搬**的必然缺口；
+    等 `render` 进 Rust，`/wordcount` 要改成走渲染链，届时要先把这一段语料补上。
+49. **坏 JSON 的语法错误句子两边不同**（S21b，未验证假设）：Go 说 `unexpected EOF` / `invalid character 'x'…`，
+    Rust 说 serde 的 `EOF while parsing an object` / `expected value`。对拍里只钉了三种“语义”拒绝
+    （有多余文档、空 body、类型错），**没有一条钉语法错的措辞**——那条要真对齐，等于重写 Go 的 JSON 扫描器。
+    今天没有客户端依赖它：`useWordCount` 把失败吞掉，写路径的 400 只显示“保存失败”。若有人开始照抄这句话，先看这里。
+    另：`without_position` 靠切 `" at line "` 去掉 serde 的位置信息，若 serde 改这句话的写法，切点会静默失效。

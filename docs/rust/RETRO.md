@@ -1196,5 +1196,60 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **PowerShell 里 `Set-Content -NoNewline -Raw` 改源码是危险的**（铁律 #20）：本轮用它改 `EXCERPT_LIMIT` 后，
   文件丢了末尾换行且行尾归一——好在那个文件本来是 LF，而真正要改字符时还是得用 edit 工具。
 
+---
+
+## S21b：一份还没落盘的草稿（`POST /wordcount`）
+
+**做了什么**
+
+- 新建 `rust/crates/kite-cli/src/draft.rs`（~700 行含 12 单测）：`Draft` + **手写 `Visitor`** 按文档键序解码（D66）、
+  逐字产出 Go 的三种错误句子、`published_at` 自己的 RFC3339 读法（D67，三种句子 + 分数字 + 24 小时偏移）。
+- 新建 `rust/crates/kite-cli/src/wordcount.rs`：`POST /api/v1/wordcount` → `{"words":N}`，数的是 `kite_site::skim`。
+- `kite_site::time` 新增 `pub fn civil_at(...)`：`civil()` 改成“先校验再调它”（算术只一处）。
+- `json_kind` 从 `settings.rs` 搬到 `wire.rs`（两个模块同一张表只说一次）。
+- 对拍 `internal/serve/wordcount_parity_test.go`（3 测试）：15 条正文 + 项目自己那几篇 + 30+ 条拒绝 + 4 条必须接受；
+  `contents_list_parity_test.go` 抽出 `sameRecorded`。反证一次（词数 +1 → 红，还原 → 绿）。
+
+**哪里判断错了**
+
+1. **先给语料写了“应该是几词”，而不是先拿 Go 的答案当 oracle**。第一条 `# A heading` + `Two words.` 就红了：
+   我写 2，Go 数 4（**标题算词**）。S21a 的表里其实已经写了“标题 2 个词算进去”，只是写语料时没回去看。
+   探针重跑一遍把 15 条全拓下来才对。教训：**语料的期望值是 oracle，不是直觉**。
+2. **以为 `serde` 的 `derive` 能顺手用**。第一版用 `derive(Deserialize)`：既拿不到文档键序（`Value` 是 `BTreeMap`），
+   拿到的错误句子也全是 serde 的味道。手写 `Visitor` 之后还要再补一个 `without_position`——serde 会在句子后面
+   接 ` at line 1 column N`，而 Go 不说位置。
+3. **以为“复用 `time::rfc3339`”是自然的**。它其实答的是另一个问题（是不是一个时刻），而这里还要答“哪一段错了”；
+   更直接的证据是 `2026-02-30`：Go 拒（`day out of range`），`time::civil()` 只校验到 31，如果真有 `2026-02-30` 会当 3 月 2 日。
+4. **以为 e2e 红数会动**。没有：仍是 13 红 / 5 绿。编辑器那几屏卡在 `POST /contents`，而 `useWordCount` 把失败吞掉了。
+   本轮唯一能看见进展的地方就是那 37 个对拍——**这也是“红数不动不代表没进展”的第二例**。
+5. **泛型化的错误类型花了两轮**：helper 第一版返回 `serde_json::Error`，在 `Visitor` 里 `?` 不进 `A::Error`；
+   全部改成 `<E: de::Error>` 后还剩一个 `A::Error::custom` 找不到——**trait 方法要在作用域里**（`use serde::de::Error as _`）。
+
+**对计划的修正**
+
+- **S21 主干只剩后半段**：`POST /contents` 的解码器已经就位，剩下的是 `settle`（ID 胜 locator / typed slug 冲突拒 / derived slug 后缀）
+  → stamp（`created_at` 仅新建）→ front matter 编码（`yaml` 的编辑能力）→ 原子写盘 → 201/ETag/Location。
+- **`/preview` 与 `/wordcount` 不是一类**：前者要整页渲染（主题、layouts、URL），后者只要 Skim。
+  现在两个都叫“preview 的加法”已经不合适了，写路径先走。
+- **`/wordcount` 自己还有一条尾巴**（§7-48）：带短代码的正文两边会分叉，因为 Go 数的是渲染后的页面。
+
+**未验证的假设**
+
+- **坏 JSON 的语法句子**（§7-49）：`unexpected EOF` vs `EOF while parsing an object`，没对拍，也没有客户端依赖。
+- **`{:?}` 与 Go `%q` 在控制字符上不同**：`unknown field` 与 `parsing time` 两句都用了 Rust 的 Debug 格式；
+  `\u{1}` vs `\x01` 这种差异没语料（ASCII 与常见 Unicode 两边一致）。
+- **8 MiB 边界只测了单侧**：Rust 单测证 `MAX_BODY + 1` → 413，但没和 Go 的 `MaxBytesReader` **同一条线上**对拍
+  （两个 8 MiB 请求×2 实现会让对拍套餐变慢，收益是一条边界）。
+- **`?id=` 今天不读**：Go 用它取 `Locator`/`CreatedAt`/`Meta` 的“保留类型”，而这三者不影响词数；
+  写路径必须读，否则 bundle 里的图会解析错位。
+
+**地雷**
+
+- **`serde_json` 的对象是 `BTreeMap`**：任何“按文档顺序报第一个错”的地方都不能先解成 `Value`（除非开 `preserve_order`）。
+- **`Visitor` 的每个 helper 都要泛型到 `E: de::Error`**：返回 `serde_json::Error` 会在 `?` 处卡住（E0277）。
+- **`A::Error::custom(...)` 需要 `use serde::de::Error as _;`**：否则报“no associated function named custom”（看着像泛型没约束）。
+- **`axum::body::to_bytes(body, MAX)` 的 `MAX` 是上界不是下界**：超了才是 413，恰好等于不限。
+- **`sameRecorded` 抽出来后，旧测试的报错头从“路径”变成“方法 + 路径”**：读日志时别把它当成新失败。
+
 
 

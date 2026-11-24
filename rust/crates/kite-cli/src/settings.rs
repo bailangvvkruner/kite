@@ -363,17 +363,10 @@ async fn read_values(body: Body) -> Result<Map<String, Json>, (StatusCode, Strin
     }
 }
 
-/// The name Go's decoder gives a value in its refusal to read it as a map.
-fn json_kind(value: &Json) -> &'static str {
-    match value {
-        Json::Null => "null",
-        Json::Bool(_) => "bool",
-        Json::Number(_) => "number",
-        Json::String(_) => "string",
-        Json::Array(_) => "array",
-        Json::Object(_) => "object",
-    }
-}
+// What Go's decoder calls a value lives in `wire`, because a draft is refused
+// in the same words and two tables of what a value is called would be one too
+// many.
+use crate::wire::json_kind;
 
 /// Reports why a value cannot be stored at a path this API may write.
 ///
