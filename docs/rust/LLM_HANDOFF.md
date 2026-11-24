@@ -1273,6 +1273,33 @@ Rust 侧对应的是 `item::decode` 的 `body_of()`（D80），两个单测分�
 - 铁律 #53：本轮只 `rustfmt` 了碰过的六个文件（`create.rs`/`wire.rs`/`item.rs`/`codec.rs`/`paths.rs`/`time.rs`），
   全仓 `cargo fmt --check` 仍有存量 diff，单独一刀清。
 
+### 下一片（已侦察，未动工）：`PUT /contents/{id}`
+
+Go 的顺序（`internal/api/write.go:68` `handleUpdate`）：`writable` → **`requireIfMatch`**（空 → **428**
+`send the revision this edit was made against`；`*` → 400 `* would overwrite whatever is there; send a revision`；
+否则去两边引号）→ `decodeDraft` → **`view.Reader.Get(id)`**（索引里的 now 值，取不到就 `failErr`）→
+**kind 不可改**（`draft.Kind != "" && != existing.Kind` → 400 `field:"kind"` `an update cannot change the kind`）→
+`draft.contentOf(id)` 且 **`Kind`/`Locator`/`CreatedAt` 全部改用 existing 的**、`Meta = keepTypes(sent, existing.Meta)` →
+`PutContent{IfRevision}` → `Get` → 200 + `ETag`。
+
+writer 侧（`putContent` → `settle` → 读当前文件 → `checkRevision` → `stamp` → `Validate` → **`Encode(t, item, current)`**）：
+
+- **`settle` 不换地址**：stored locator 胜出（create 里已实现这条分支，今天第一次真的用上）。
+- **`If-Match` 比的是文件字节的 sha256**，不是索引里的 `revision`；不一致 → `ConflictError{ID,Expected,Actual,Theirs=current}` →
+  409 `{error:{code:"conflict",message:"this item changed since it was loaded"},conflict:{expected_revision,actual_revision,theirs}}`
+  + `ETag`；`failConflict` 先 `reread`（刷新索引）再 `Get` 取 `theirs`，并且 **`ActualRevision` 最后取 `theirs.Revision`**（索引里那个）。
+- **文件不存在**且带了 `If-Match` → 404 `<locator> does not exist`。
+- **`stamp` 在更新时不写 `created_at`**，只在文件本身声明了 `updated_at` 时才动它（`Declares`）。
+- **`Encode` 吃 `existing`**：`frontmatter.Parse` → `doc.SetAll(writeOrder,…)` → 删掉不声明的
+  `published_at`/`deleted_at`/`legacyDraft`/`legacySummary` → 逐个 taxonomy `Set|Delete` → meta 按**键序**
+  `Set`（值 `null` 时删掉已有且非 null 的键）→ `SetBody(layoutBody(...))` → `Bytes()`。
+  也就是说 **`PUT` 要的是一份会编辑的 front matter 文档**，而 Rust 的 `frontmatter::Document` 今天**只读**。
+
+所以 S22 的真正工作量在 `kite-site`：把 `frontmatter::Document` 从“读”改成“保形编辑”
+（`set`/`set_all`/`delete`/`set_body`/`declares`/`bytes`，保留注释、键序、行尾、引号风格，
+复用 S20 的 `yaml::Doc` 能力）——目前 `yaml::Doc` 只服务 `kite.yaml` 的**块链式**映射，
+离一个 front matter 文档（分隔符 + mapping + body）还差一层。TOML：`POST` 碰不到，`PUT` 会碰到（§7-12）。
+
 ---
 
 ## 6. 决策日志
