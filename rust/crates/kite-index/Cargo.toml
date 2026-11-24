@@ -1,0 +1,15 @@
+[package]
+name = "kite-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reads the derived index: the same schema.sql, rendered as a stable text dump"
+
+[[bin]]
+name = "kite-index"
+path = "src/main.rs"
+
+[dependencies]
+turso = { workspace = true }
+tokio = { workspace = true }

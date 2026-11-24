@@ -119,6 +119,7 @@ clean:
 RUST     ?= cargo
 RUST_DIR ?= rust
 RUST_BIN ?= $(RUST_DIR)/target/release/kite
+RUST_INDEX_BIN ?= $(RUST_DIR)/target/release/kite-index
 
 # The stamps are the same ones `build` passes through ldflags, so the two
 # binaries cannot differ merely by having been built at different times.
@@ -141,3 +142,5 @@ rust-check:
 parity: build rust-build
 	KITE_GO_BIN=$(CURDIR)/bin/$(BINARY) KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
 		$(GO) test -count=1 -run Parity ./internal/cli/
+	KITE_RUST_INDEX_BIN=$(CURDIR)/$(RUST_INDEX_BIN) \
+		$(GO) test -count=1 -run TestTheRustReaderSeesTheSameIndex ./internal/index/

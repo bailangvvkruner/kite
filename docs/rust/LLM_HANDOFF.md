@@ -108,7 +108,12 @@ rust/
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
       tests/version.rs       把输出形状钉死
+    kite-index/             读 read model（turso），目前只有一个 dump 工具
+      src/lib.rs             SCHEMA = include_str!(内部那条 schema.sql)
+      src/dump.rs            规范化文本 dump（格式见 RETRO S3）
+      src/main.rs            `kite-index dump <db>`
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
+internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
 docs/rust/                   本文 + RETRO.md + reference/
 docs/design/rust-port.md     计划（v2）
 ```
@@ -123,14 +128,19 @@ docs/design/rust-port.md     计划（v2）
 parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help / usage 只要求退出码 0、首行含 `Usage`。
 不要再为对齐 cobra 的空白和换行花时间，那只是在写一个假的 cobra。
 
-**N2（R2，1–2 周）：read model —— 用 `turso`，不用 `rusqlite`。**
-已实测双向兼容（RETRO S2 的四个实验），可以直接开工：
-- 新 crate `crates/kite-index`（或 `kite-core` 里的 `readmodel` 模块，二选一，开工时定）。
-- 读**同一份** `internal/index/schema.sql`（不要抄一份，用 `include_str!("../../../internal/index/schema.sql")`）。
-- 第一步只做 dump：`kite index --dump`，输出一个**规范化文本**（表名排序、行按主键排序、`NULL` 与 `''` 必须可区分、
-  整数/浮点打印规则统一），再和 Go 侧的同一种 dump 做逐字节 diff。
-- 完成定义：同一个站点目录，两边 dump 逐字节一致，且**孤儿行语义也一致**（RETRO S2 实验 4）。
-- **不要**顺手「修好」孤儿行：Go 不会删它们，Rust 也不许删。
+**N2（R2）：read model —— 用 `turso`，不用 `rusqlite`。**
+双向文件级兼容已实测成立（RETRO S2 四个实验）。三步走：
+
+- ✅ **切片 1（已完成）：只读一致。** `crates/kite-index` 用
+  `include_str!("../../../../internal/index/schema.sql")` 吃同一份 schema（不是抄一份）；
+  `kite-index dump <db>` 出规范化文本；`internal/index/dump_parity_test.go` 拿它和 Go 侧的 dump
+  逐字节比。`make parity` 同时跑它和 `kite version`。dump 格式与选择理由见 RETRO S3。
+- ⬜ **切片 2：写。** Rust 跑一遍 reconcile，要求「树没改动时完全 no-op、dump 不变」。
+  这会逼出：`files` 的 stat/sha256 跳过判断、`indexed_at_ns` 的写入时机、`savepoint` 语义。
+- ⬜ **切片 3：真正的 indexer。** 需要 front matter 解析（TOML 有 `toml_edit`，YAML 没有等价物），
+  这是 R2 里唯一可能失控的地方，开工前单独评估。
+
+不要顺手「修好」孤儿行（RETRO S2 实验 4）：Go 不删，Rust 也不许删。
 
 **N3（R4 前置，3–5 天）**：`--impl` 骨架。
 - Go 侧 `kite serve --impl=rust --rust-bin=<path>`：只把 `/api/v1/...` 转发给 Rust 进程，其余照旧。

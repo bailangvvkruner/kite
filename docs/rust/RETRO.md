@@ -179,3 +179,50 @@ proxy = ""
 | R3 | 未测：`savepoint`、并发读、大库（>100MB）性能 | 下一个 spike 直接拿 reconcile 的真实语句跑一遍 |
 | R4 | Turso 的 `-wal` 留在盘上会让「删库重建」的判定出现歧义 | golden harness 里先 checkpoint 再 dump |
 
+---
+
+## S3 · 2026-11-24 · 两份实现吐同一份 dump
+
+### 做了什么
+
+`rust/crates/kite-index` + `kite-index dump <db>`，以及 `internal/index/dump_parity_test.go`：
+Go 用 modernc 驱动读库生成文本，Rust 用 turso 读同一个库生成文本，逐字节比。
+两边都是 **~230 行 Rust + ~300 行 Go**，没有一行是产品代码。
+
+格式上的每个选择都是为了「两边能做出同一个字节」：
+
+| 选择 | 理由 |
+|---|---|
+| 表按名字排序、行按主键排序 | rowid 顺序不在契约里，两个驱动可以不一样 |
+| 值带类型前缀（`i42` / `s"x"` / `~` / `b00ff`） | 列亲和性变了会变成 diff，而不是"印出来一样" |
+| `NULL` = `~`，空串 = `s""` | 这两个在 SQLite 里是两回事，dump 不能把它们归成一个 |
+| 文本转义 `\n` `\r` `\t` `\"` `\\` `\xNN` | 正文自带换行，不转义就会一行变两行，diff 指错行 |
+| 列信息也进 dump（`notnull` / `pk` / `default`） | 只能比数据的话，两边列形状不同也能碰巧对上 |
+
+### 第一次跑就一致，所以要先证明它真能失败
+
+两边的空库和带内容（3 篇、带 tags、带引号标题、草稿）都一次通过。第一次就过的测试不可信，
+于是把 Rust 的整数前缀从 `i{n}` 改成 `int {n}` 重建，Go 测试立刻报 `dumps differ at line 25`。
+改回去。**这个往返比测试通过本身更有价值：说明坑确实踩在契约上。**
+
+### 顺手学到的三个事实
+
+1. `TEXT PRIMARY KEY` 在 SQLite 里**不是** `NOT NULL`。`pragma table_info` 对 `contents.id` 报 `notnull=0`，两边一致。
+   照直觉写成 1 就会两边都错、且永远测不出来。
+2. `dflt_value` 返回的是**源码里的字面文本**（`DEFAULT ''` → `s"''"`），不是解析后的值。
+   dump 因此泄漏了 schema 的写法，但这恰好是好事：写法变了也应该被看到。
+3. `terms` 的跨实现一致包含 `slug` 归一（`Go` → `go`，`CMS` → `cms`），这一列是 Go 算好写进去的，
+   目前只能验证「读得一样」，不能验证「Rust 会算出一样的 slug」——后者要等 Rust 会写的那天。
+
+### 坑
+
+**S3-1 · 陈旧二进制会冒充真实差异。**
+手工跑 Go 测试前必须先重建 `kite-index`：同一轮里我只改了源码没重建，dump 里出现 `int 3`，
+一度以为跨实现不兼容。`make parity` 里 `build rust-build` 是前置，所以手工命令要自己补。
+
+### 遗留
+
+- dump 只证明了**读**一致。写（reconcile）没验证，那是下一步。
+- `REAL` 的打印格式两边未必一致（Rust `{}` vs Go `strconv 'g'`），目前 schema 里没有 REAL 列，
+  真加了一列两边会立刻炸——这是**故意**的，比悄悄分叉好。
+
