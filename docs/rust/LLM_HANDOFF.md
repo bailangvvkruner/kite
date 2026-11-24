@@ -96,6 +96,9 @@ go test -count=1 -run Parity -v ./internal/cli/
     Go 用 `strings.Builder`，Rust 就用 `impl fmt::Write`；Go 的 `error` 字符串拼接，Rust 用 `thiserror` 枚举；
     Go 的 `flag` 解析，Rust 用 `clap` derive；Go 的 `for` + 计数，Rust 用迭代器。
     反之，如果 Go 那条规则本身就是契约（比如 blob 在 TEXT 列里当文本打印），那就要**照着抄**，并在注释里写清楚为什么。
+16. **[S6] 面向用户的那一层，契约是“浏览器看得见的东西”**：状态码、重定向目标、缓存头、Content-Type、正文字节。
+    为了这个，允许把 Go 的 mux 副作用（`.../index.html` → 301 到 `./`）也抄过来——因为地址栏是用户看得见的；
+    但目录列表这种没人链接、也没人看的东西，不一致就不管。
 
 ---
 
@@ -109,8 +112,11 @@ rust/
       build.rs               从 KITE_VERSION/COMMIT/DATE 盖章，转发 target 三元组
       src/lib.rs             VERSION/COMMIT/DATE/TOOLCHAIN/THEME_API/PLUGIN_ABI/BUILD_ABI
     kite-cli/                二进制名 `kite`（与 Go 同名，靠路径区分）
+      build.rs               把 web/dist 的文件表生成成 include_bytes!（编译期嵌入，与 go:embed 同理）
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
+      src/serve.rs           `kite serve --addr --port`，握手那行 `serving http://…`
+      src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -119,6 +125,7 @@ rust/
       src/main.rs            `kite-index dump <db>`（clap；开发工具，不是产品面）
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
+web/admin_parity_test.go    同样两个开关：逐路径比 admin（`make parity-web` 会先放一份假 dist 再比）
 docs/rust/                   本文 + RETRO.md + reference/
 docs/design/rust-port.md     计划（v2）
 ```
@@ -151,6 +158,12 @@ parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help
 
 不要顺手「修好」孤儿行（RETRO S2 实验 4）：Go 不删，Rust 也不许删。
 
+**N2.5（已提前完成，用户要求“纯 Rust UI 一样就行”）：admin 由 Rust 发。**
+`kite serve --addr --port` 把**同一份 `web/dist`** 嵌进 Rust 二进制（`build.rs` 生成文件表），
+路由规则与 `web/embed.go` 一致，`web/admin_parity_test.go` 拿真实 HTTP 逐路径比
+状态码 / Location / Cache-Control / Content-Type / 正文字节（RETRO S6）。
+现在卡在 API：admin 的每个按钮都打 `/api/v1/…`，那边还是 404。**“UI 一样”真正的门槛在那里。**
+
 **N3（R4 前置，3–5 天）**：`--impl` 骨架。
 - Go 侧 `kite serve --impl=rust --rust-bin=<path>`：只把 `/api/v1/...` 转发给 Rust 进程，其余照旧。
 - 这一条是"逐步替换"真正成立的地方；没有它，每个里程碑都只能整体切。
@@ -175,14 +188,18 @@ parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help
 | D10 | 11-24 | turso 版本**精确锁定**（`="0.9.0-pre.6"`），且只在一个模块里出现 | 它是 pre-release，`limbo`→`turso` 已经改过一次名；换回 rusqlite 应该是改一个文件 |
 | D11 | 11-24 | **Rust 侧用 Rust 的写法，不逐行翻译 Go**（见铁律 #15） | 逐行翻译会把 Go 的缺陷和形状一起搬过来，还会让后面每一步都多一次重写 |
 | D12 | 11-24 | 以后的 DTO **从 spec 生成**（TS/OpenAPI → Rust 类型），不从 Go 结构体手抄 | 手抄 270 个字段必有遗漏，且遗漏不会报错；生成器至少会在 spec 变动时重跑 |
+| D13 | 11-24 | admin 的验收标准 = **浏览器能观测到的字节**（状态码/重定向/缓存头/正文） | 用户的标准是“UI 一样就行”；内部重写自由，反射面必须一样 |
+| D14 | 11-24 | “这台机器没有 Node”不是拒绝构建 admin 的理由：假 dist + 两个二进制就够了 | 真 admin 需要 pnpm；不拥有它就不能等它才能对拍 |
 
 ---
 
 ## 7. 未决问题
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
-2. **parity 的适用范围**：只覆盖 CLI，还是也要覆盖 HTTP 响应（`X-Kite-Cache`、压缩协商）？后者需要起进程、要端口，成本高一个数量级。
+2. **parity 的适用范围**：CLI 与 admin 已覆盖（S6）；API 响应（`X-Kite-Cache`、压缩协商）将在 `--impl` 骨架落地后跟。
 3. **`--impl` 是 Go 侧开关还是 Rust 侧开关**？建议 Go 侧（Go 仍是默认实现，谁在跑由它决定）。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
 6. **`-wal` 的归属**：turso 关闭时不 checkpoint（RETRO S2-6）。需要定一条：谁负责 checkpoint、什么时候 dump。
+7. **真 admin 在本机无法构建**（无 node/pnpm）。S6 证明的是“同一份 dist 两边发得一样”，不是“真 admin 能跑”。
+   要验证后者，需要装 Node 或把 CI 的 `make web` 产物当 artefact 拿下来。

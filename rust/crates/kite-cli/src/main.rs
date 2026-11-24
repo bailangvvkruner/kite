@@ -1,12 +1,14 @@
 //! The Kite command line interface.
 //!
-//! Only `version` exists at this point, and that is deliberate: it is the one
-//! command whose output can be diffed against the Go binary on day one, so it
-//! is the first thing the two implementations are held to.
+//! Two commands so far. `version` is the one whose output can be diffed against
+//! the Go binary on day one, so it came first; `serve` now hands out the same
+//! admin the Go binary does, which is the first thing a user would notice.
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+mod serve;
 mod version;
+mod web;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,6 +32,9 @@ struct Cli {
 enum Cmd {
     /// Print version information
     Version,
+
+    /// Serve the admin and the read model API
+    Serve(serve::Serve),
 }
 
 fn main() -> std::process::ExitCode {
@@ -47,5 +52,26 @@ fn main() -> std::process::ExitCode {
 
     match cmd {
         Cmd::Version => version::run(cli.json),
+        Cmd::Serve(serve) => {
+            // Only this command needs a runtime, and only this command should
+            // pay for one being started.
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("kite: {err}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(serve.run()) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("kite: {err:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

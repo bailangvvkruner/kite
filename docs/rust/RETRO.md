@@ -315,3 +315,47 @@ verify_parity_test.go:91: rust says content\posts\a\index.md is current, Go re-r
 上一个提交把 `.git-commit-msg-tmp` 一起提交了（`git add -A` 在删文件之前跑了）。已 amend 掉，
 并加进 `.gitignore`。
 
+---
+
+## S6 · 2026-11-24 · Rust 把同一个 admin 发出来
+
+用户新的验收标准：**纯 Rust，UI 一样就行**。所以这一刀不是再抄一个契约，而是让 Rust 的
+`kite serve` 把**同一份 admin** 发出来，并逐路径比一个浏览器能看到的所有东西。
+
+做法与 Go 一致：不是运行时读目录，而是编译期把 `web/dist` 嵌进去（`build.rs` 生成文件表，
+`include_bytes!`）。`web/dist` 在仓库里是空的（靠 `.gitkeep`），所以没跑过 `make web` 的构建
+两边都“没有 admin”——连这一点都一致：两边都回 501，正文完全相同。
+
+### 发现的两处真实差异
+
+| 路径 | Go | Rust（修前） | 处理 |
+|---|---|---|---|
+| `/admin` | 301 → `/admin/` | **308**（`Redirect::permanent` 是 308）| 手写 301 |
+| `/admin/index.html` | 301 → `./` | 200 直出页面 | 同样 301 到 `./` |
+
+第二条值得说：Go 的 `ServeMux` 会把 `.../index.html` 规范化成目录，而且用的是**相对** `Location: ./`。
+这不是产品设计，是 mux 的副作用。但浏览器看到的是地址栏形态，所以照抄了，并在注释里写了为什么。
+第一条（308 vs 301）是真 bug 级别：缓存语义不一样。
+
+### 怎么在没有 Node 的机器上证明它
+
+两边都是编译期嵌入，所以“临时放一个假 dist 再编译”是唯一能让这个测试有意义的方法。
+`make parity-web` 会：没有真 admin 就写五个小文件 → `make build rust-build` → 跑测试 → `trap ... EXIT` 清掉。
+有真 admin 时它比的就是真 admin。本机验证走的就是这条路（网络断了，cargo 只能用离线缓存的 axum）。
+
+### 覆盖的 11 条路径
+
+首页、`index.html`、两个 assets、`favicon.svg`、`robots.txt`、两条客户端路由、两个“看着像文件但不存在”的请求。
+比的字段：状态码、`Location`、`Cache-Control`、`Content-Type`、`X-Content-Type-Options`、**正文字节**。
+全绿。
+
+### 还差的
+
+admin 的按钮全都会打 `/api/v1/...`，那些现在还是 404。**“UI 一样”真正的门槛在 API，而不在静态文件。**
+但静态文件这一层不先钉住，后面每次调 API 都要猜“是不是我改坏了页面”。
+
+### 已知差异（宽恕的两处）
+
+- 目录请求（`/admin/assets/`）Go 会列出文件，Rust 把 SPA 页面返回。没有页面链接到目录，而且列目录本身就是不该有的行为——两边都不靠它对用户负责。
+- `Range` / `If-Modified-Since`：不可 seek 的嵌入文件两边都不支持 Range，也不做条件请求，所以一致。
+

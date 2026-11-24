@@ -8,7 +8,7 @@ LDFLAGS  := -s -w \
 	-X github.com/kite-plus/kite/internal/buildinfo.Commit=$(COMMIT) \
 	-X github.com/kite-plus/kite/internal/buildinfo.Date=$(DATE)
 
-.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e docker perf rust-build rust-test rust-check parity
+.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e docker perf rust-build rust-test rust-check parity parity-web
 
 all: check build
 
@@ -144,3 +144,28 @@ parity: build rust-build
 		$(GO) test -count=1 -run Parity ./internal/cli/
 	KITE_RUST_INDEX_BIN=$(CURDIR)/$(RUST_INDEX_BIN) \
 		$(GO) test -count=1 -run 'TestTheRust' ./internal/index/
+	KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
+		$(GO) test -count=1 -run 'TestTheRust' ./web/
+
+# parity-web compares the admin as a browser sees it: status, redirect target,
+# cache headers, content type and body bytes, path by path. Both binaries embed
+# web/dist at compile time, so a build with no admin would make every path a 501.
+# The fixture is staged before the build and removed afterwards, including when
+# the test fails; a real admin, if one is present, is compared instead.
+parity-web:
+	@set -e; \
+	restore() { rm -rf web/dist; git checkout -- web/dist 2>/dev/null || true; }; \
+	if [ -f web/dist/index.html ]; then \
+		echo "comparing the admin already in web/dist"; \
+	else \
+		trap restore EXIT; \
+		mkdir -p web/dist/assets; \
+		printf '<!doctype html><title>kite</title>\n' > web/dist/index.html; \
+		printf 'console.log("admin");\n' > web/dist/assets/app-abc123.js; \
+		printf 'body{color:#111}\n' > web/dist/assets/app-abc123.css; \
+		printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n' > web/dist/favicon.svg; \
+		printf 'User-agent: *\n' > web/dist/robots.txt; \
+	fi; \
+	$(MAKE) build rust-build; \
+	KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
+		$(GO) test -count=1 -run TestTheRustServerServesTheSameAdmin ./web/

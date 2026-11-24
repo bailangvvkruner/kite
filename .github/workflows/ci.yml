@@ -109,6 +109,9 @@ jobs:
       - name: Parity with the Go binary
         run: make parity
 
+      - name: The admin, as a browser sees it
+        run: make parity-web
+
   tidy:
     name: Modules tidy    runs-on: ubuntu-24.04
     steps:
