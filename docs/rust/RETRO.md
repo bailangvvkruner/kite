@@ -1137,4 +1137,64 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
   编译能过，但那个类型从此没有文档。用 edit 工具时**先 read 精确定位再改**，别隔着几十行猜（铁律 #25）。
 
 
+## S21a：把“不画页面的那个读法”搬了（`markdown.Skim`）
+
+**做了什么**
+
+- 新建 `rust/crates/kite-site/src/skim.rs`（**1539 行 / 18 单测**）：整个块结构与内联结构的**读法**（不分派到 HTML），
+  `Skim{excerpt,words,cjk,images}`、`skim()`/`excerpt()`、`count_words`（标点不断词、CJK 一字一词）、
+  `truncate`（词边界 + 数学对保护 + 尾标点修剪 + `…`）、`Scan` 块分派（短代码/fence/heading/setext/rule/quote/html/
+  footnote/table/indented/list/paragraph）、`read_inline`（转义/实体/图/引用链/脚注跳过/code span/强调/短代码/autolink/`www.`）、
+  `references()` 全 body 定义表（D65）。
+- 新建 `rust/crates/kite-site/src/entities.rs`（**生成物，2124 条 / 62 185 字节**）+ `lookup()` + 2 单测；
+  生成器 `internal/render/markdown/entities_generate_test.go` 留在仓库里（D63），`KITE_WRITE_ENTITIES=1` 才写文件。
+- `kite-site` 新增子命令 `skim`：stdin 读 JSON 数组、stdout 每行一条（D62）。
+- 对拍 `internal/render/markdown/skim_parity_test.go`：3 个测试、**59 条语料**，逐 case 比四处 + 一次批量 + 一条 harness 自检；
+  反证一次（`EXCERPT_LIMIT` 220→150 红，还原绿——但 219 **不**红，见下）。
+
+**哪里判断错了**
+
+1. **以为“Skim 是渲染链里的小件，应该很快”**。不是：Go 那边它是 goldmark 的**遍历器**，
+   所以要搬的是整个块与内联结构的读法，只是不必搬发射器。省下的是模板、主题、URL、图片，不是解析。
+2. **第一版把 1 个字符的差当成能反证的东西**：把 `EXCERPT_LIMIT` 改成 219，对拍**绿**。当时第一反应是“测试没跑”，
+   真因是 `truncate` 在**词边界**下刀，220 与 219 落进同一个空格。教训是双向的：反证幅度要大于最细的可观测粒度，
+   而“全绿”也不证明“逐字符相同”（§7-47）。
+3. **以为“没有 id 的草稿”这种事只属于写路径**。Skim 也要处理“body 里写了什么”，而它顺手暴露了一堆“看起来是正文、其实不是”的东西：
+   `<div>hidden words</div>`（html 块）、`&#169;`、`{{</* … */>}}`、`- [ ]`、`[^1]`。每一条都是先猜、再被探针纠。
+4. **`<https://example.test/x>` 一开始被当成 HTML 块**：`is_html` 只看了“`<` 开头、字母结尾”的形。
+   收紧成“标签名 = 字母数字连字符，后跟空白/`>`/`/`”才对——autolink 与 html 块的分界就在这一格。
+5. **`www.` 补 scheme 时算错了长度**：`at += 4` 写成 `at += 3`，结果 `http://ww.example.com`。
+   这种错误对拍一红就看见，但它提醒了一件事：**内联读取里到处都是下标**，Rust 的 `&str` 切片会直接 panic（不会默默错），
+   所以先把 `at` 的位置写对，再谈语义。
+6. **反证不红时怀疑反证本身**（S20 的同一课）：这次差点又先去改测试，实际是反证选得不对。
+
+**对计划的修正**
+
+- **`/wordcount` 剩下的只有 draft 那一半**（§7-26 已改）：词数、摘录、图都已就位，且可单独对拍。
+- **写路径的 prelude 已到齐**：`kite-site::yaml`（S20）+ `kite-site::skim`（本轮）——`POST /contents` 要用的两件都不必现造。
+- **生成物留在仓库、生成器留在测试里**是对“一次性探针”那条纪律的修正：探针拿到 oracle 就删，
+  **生成器不行**——没有它，“2124 条从哪来”就变成一个口口相传的知识，而 goldmark 一升级就没人能重生成（D63）。
+
+**未验证的假设**
+
+- **主题“不显示”的短代码**（§7-45）：Go 用主题的 `shown` 列表决定要不要读进去，Rust 只按结构配对。
+- **十六进制数字实体**（§7-46）：`&#169;` 验过，`&#x…;` 没验。
+- **三张字符表是抄的区间，不是穷举**（§7-47）：1 个码点的边界错在语料里看不见。
+- **`cjk` 与 `words` 的关系只在三句中文/日文上验过**：Go 的 `words` **已含** CJK（Rust 也是加完再返回），
+  所以界面上“中英文混写 8 词”是对的；但“全中文 17/17”这种 case 只有三条。
+- **`<!--more-->` 只有在独立成块时才算**：句中的 `<!--more-->` 在两边都只是 html 注释（语料里 `an html comment between paragraphs` 就是这条）。
+
+**地雷**
+
+- **Rust 测试里别写 `let skim = skim(...)`**：局部绑定遮蔽函数，`E0618 expected function, found skim::Skim`（铁律 #32）。
+- **Go 字符串生成 Rust 源码必须走 `rustQuote`**：`strconv.Quote` 的 `\u200c` 不是合法 Rust 转义；
+  只转义控制字符又会把非 ASCII 变成 `?`（铁律 #33）。
+- **`markdown` 包里已经有 `func skim`**：对拍测试里的类型不能再叫 `skim`（`other declaration of skim`），叫 `shown`。
+- **结构体里有 `[]string` 就不能 `==`**：`got != want` 编译不过，要写 `equal()`（顺手也能报出是哪一个字段）。
+- **`entities_generate_test.go` 的字段名是“长度流”不是“偏移流”**：goldmark 的 `NameIndex`/`CharactersIndex`
+  给的是**每一条的长度**，读的时候要自己累加；按偏移写会静默地读出错位的表（本轮第一版就这样报了 `nothing matches`）。
+- **PowerShell 里 `Set-Content -NoNewline -Raw` 改源码是危险的**（铁律 #20）：本轮用它改 `EXCERPT_LIMIT` 后，
+  文件丢了末尾换行且行尾归一——好在那个文件本来是 LF，而真正要改字符时还是得用 edit 工具。
+
+
 

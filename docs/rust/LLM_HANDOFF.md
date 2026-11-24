@@ -20,10 +20,10 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.14（S11→S20），未决看 §7。
-> 一句话现状（S20 结束）：`--impl=rust` 下 API 已逐字节搬了**十条读 + 一条写**（`PUT /api/v1/settings`），
-> 对拍 34 个测试全绿，e2e **13 红 / 5 绿**（settings 那一屏整屏转绿；剩下的红是编辑器的写路径、
-> `/account`、`/publish`；见 §5.14 末尾的归因）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.15（S11→S21a），未决看 §7。
+> 一句话现状（S21a 结束）：`--impl=rust` 下 API 已逐字节搬了**十条读 + 一条写**（`PUT /api/v1/settings`），
+> 且 `markdown.Skim` 的读法已可单独对拍（59 条语料）；对拍 34 个服务测试 + 3 个 skim 测试全绿，
+> e2e **13 红 / 5 绿**（剩下的红是编辑器的写路径、`/account`、`/publish`；见 §5.14 末尾的归因）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -174,13 +174,18 @@ rust/
       src/schema.rs          字段 schema：14 种字段类型、校验规则、coding 形状（= internal/schema）
       src/types.rs           内建 post/page + 声明出来的 kind
       src/dump.rs            `kite-site-config v2` 文本（与 internal/config 的 dump 逐字节可比）
-      src/main.rs            `kite-site config <root>`（开发工具，不是产品面）
+      src/yaml.rs            保形 YAML 编辑器（kite.yaml 与 front matter 共用；S20）
+      src/skim.rs            markdown.Skim 的 Rust 读法：块/内联分派、词数、摘录、图（§5.15）
+      src/entities.rs        HTML5 实体表（生成物，2124 条）+ lookup；生成器在 Go 侧
+      src/main.rs            `kite-site config <root>` / `kite-site skim`（开发工具，不是产品面）
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
 internal/config/config_parity_test.go  对拍开关：KITE_RUST_SITE_BIN（含“两边都不收”的表）
 web/admin_parity_test.go    同样两个开关：逐路径比 admin（`make parity-web` 会先放一份假 dist 再比）
 internal/serve/impl.go      StartImpl：起 Rust 子进程、握手、stdin 管道、回收
 internal/serve/impl_parity_test.go  进程内比：flag 除了换人答 API 什么都不改 / 501 带请求原文 / 门还是 Go 的
+internal/render/markdown/entities_generate_test.go  生成 `kite-site/src/entities.rs`（KITE_WRITE_ENTITIES=1）
+internal/render/markdown/skim_parity_test.go        KITE_RUST_SITE_BIN：59 条语料逐格对拍 Skim
 internal/cli/impl_e2e_test.go       真进程比：两个 `kite serve` 各占一个端口
 docs/rust/                   本文 + RETRO.md + reference/
 docs/design/rust-port.md     计划（v2）
@@ -948,6 +953,92 @@ Save 变灰、`Reload settings` 把磁盘上的 `description` 读进来、再存
 
 ---
 
+## 5.15 S21a：`markdown.Skim` 搬到 Rust —— 一个不画页面的读法
+
+**为什么先搬这一条**
+
+`POST /contents`（编辑器保存）与 `/wordcount` 都吃 `markdown.Skim`：前者要把正文的摘录、词数、图片一起写进稿件，
+后者只问词数。而 Skim 是渲染链里**唯一不产出 HTML** 的那一半——它读正文、数词、抽图、截摘录，却不套模板、
+不看主题。于是它可以在“渲染还没搬”的时候单独搬、单独对拍（D62）。
+
+代价是它并不便宜：Go 的实现是 goldmark 的**遍历器**（`ast.Walk` + 一堆 `node.Kind()` 分派），
+也就是说要搬的是**整个块结构 + 整个内联结构的读法**，只是不必搬 HTML 发射器。
+
+### 第一件：`kite-site/src/skim.rs`（新，1539 行含 18 单测）
+
+按 Rust 写（D11）：一个 `Scan` 拿着 `lines: &[&str]` 和游标 `at`，逐个块分派；块里的内联交给 `read_inline`。
+
+```rust
+pub struct Skim { pub excerpt: String, pub words: i64, pub cjk: i64, pub images: Vec<String> }
+pub fn skim(body: &str) -> Skim
+pub fn excerpt(body: &str) -> String
+```
+
+- **块分派**（`Scan::block`）：`shortcode` / fence / heading（ATX + setext）/ rule / quote / html / footnote /
+  table / indented / list（含 `task_box`）/ paragraph（含 definition 列表与 `reference_definition` 中断）。
+- **内联读取**（`read_inline`）：转义、实体、`![…]` 收图、`[text][ref]`/`[text][]`/shortcut 引用链接、`[^1]` 引用跳过、
+  code span、强调/删除线只取文字、`_` 词内保留、`{{< >}}` 内联标签丢弃、`{{</* */>}}` 显示为字面、
+  `www.` 补 `http://`、`<…>` autolink 留地址/邮箱原样/内联 HTML 丢弃、软换行→空格。
+- **词数**（`count_words`）：标点不断词（`don't` 是 1）；CJK 一个字算一个词（且与拉丁词分开累加）；
+  字母/数字的判据是**抄 Go 的 unicode 表**（`is_letter` 剔掉 letter-number、`is_digit` 收全部十进制数字段、
+  `is_cjk` 是 Han/Hiragana/Katakana/Hangul 全段）。
+- **摘录**（`prose` + `truncate`）：只吃段落/文本块（标题、引用、列表、表格、定义、脚注都数词但**不进摘录**）；
+  超 220 字符时在**词边界**截断，尾标点修剪后加 `…`；`\(`/`\[` 数学对没闭合时不在此处下刀。
+- **`<!--more-->`**：见到就停止收集摘录（`more`），词数照旧全算。
+
+### 第二件：`entities.rs`（生成物，2124 条 / 62 185 字节）
+
+`&amp;` 这类命名实体要解成字符，否则 `a &amp; b` 与 `a & b` 的词数不同。手写小表一定会漏，
+所以**表由 Go 侧生成**（D63）：`internal/render/markdown/entities_generate_test.go` 读 goldmark 的
+`util/html5entities.gen.go`（名字流 + 字符流 + 两个长度索引），排序后写成 `TABLE: [(&str, &str); 2124]`，
+再把手写的 `lookup()`（binary_search）与两个单测接在后面。
+
+```powershell
+# 只在 goldmark 升级时跑：
+$env:KITE_WRITE_ENTITIES=1; go test ./internal/render/markdown/ -run GenerateTheEntityTable
+```
+
+`rustQuote` 只放行可打印 ASCII，其余写 `\u{…}`——`strconv.Quote` 的 `\u200c` 不是合法 Rust 转义（铁律 #33）。
+
+### 第三件：`kite-site skim`（子命令即契约，D62）
+
+```text
+stdin:  ["body one", "body two"]
+stdout: {"excerpt":…,"words":…,"cjk":…,"images":[…]}   # 每行一条
+```
+
+一个进程批量读，所以“59 条语料”不必起 59 个进程（`TestTheRustSkimsEveryBodyAtOnce`），
+同时也支持单条（`TestTheRustSkimsWhatTheGoSideSkims` 逐 case 报出是哪一条不同）。
+
+### Go 那边的几个反直觉答案（探针实测，写进语料）
+
+| 写法 | Go 的答案 |
+|---|---|
+| `# Heading` + 两段 | `words=9`（标题 2 个词算进去），**摘录不含标题** |
+| 引用 / 表格 / 定义 / 脚注 | 词数算，摘录不算 |
+| fence / indented / html 块 / 图片 | 词数不算（`Two words` + 一个代码块 = 2） |
+| `{{< note >}}…{{< /note >}}` | **对内文字算词、不算摘录**（`Intro. After.` 4 词） |
+| `{{</* figure */>}}` | 显示成字面 `{{< figure >}}`，后面的文字照读 |
+| `- [ ] todo` / `- [x] done` | `todo done`，2 词（`[ ]` 不是词） |
+| `a@b.com and www.example.com` | `a@b.com and http://www.example.com`（邮箱不动，裸域名补 scheme） |
+| `Math $x$ and \(a+b\) inline.` | `(a+b)`（`$…$` 丢，`\(…\)` 原样） |
+| `a\u00a0b and 😀 words` | `a b and 😀 words`，4 词（nbsp 是空白，emoji 不是词） |
+| `1. one\n\n   more\n\n2. two` | `one more two`，3 词（松散列表的第二段算） |
+
+### 对拍（`internal/render/markdown/skim_parity_test.go`，**59 条语料**）
+
+| 测试 | 钉住什么 |
+|---|---|
+| `TestTheRustSkimsWhatTheGoSideSkims` | 逐 case 比 `excerpt`/`words`/`cjk`/`images` 四处，差分报出是哪一格 |
+| `TestTheRustSkimsEveryBodyAtOnce` | 一次进程传全语料（批量协议本身也是契约） |
+| `TestTheRustSkimReadsWhatTheGoSideReads` | harness 自检：Go 侧也必须读出具体值（防“两边都答空”） |
+
+**反证**：把 `EXCERPT_LIMIT` 从 220 改成 **150** → `a post long enough to be cut` 立刻红（go 的摘录更长），
+还原后复跑全绿。**中间试过 219（只差 1）却绿**——不是反证失效，而是 `truncate` 在词边界下刀，
+1 个字符的差落不进任何一段文字里；所以反证的幅度必须大于“最细的可观测粒度”，这也是 §7-47 那条假设的来源。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1013,6 +1104,10 @@ Save 变灰、`Reload settings` 把磁盘上的 `description` 读进来、再存
 | D59 | 11-25 | 写盘失败用**小枚举** `PutError{Conflict{actual}, Invalid(String), Broken(String)}`，不把 `Response` 放 `Err` | clippy 的 `result_large_err` 说得对：`Response` 128 字节，装进 `Err` 是让每个调用处（包括会成功的那部分）为一条错误路径付费；三个变体刚好对应三种应答 |
 | D60 | 11-25 | **`revision_of_bytes` 独立于 `digest_of`**：前者返回带 `sha256:` 前缀的完整 revision（写路径比对 `If-Match` 用），后者返回裸 hex（`revision_of` 自己加前缀，不可读文件时退化为 `"sha256:"`） | 合并过一次，结果是 `sha256:sha256:…`：同一个摘要的两种表示（带前缀/不带）是两个不同的问题，不应共享一个函数名 |
 | D61 | 11-25 | 插件相关的两个校验（`plugins.enabled` / `plugins.settings.<id>.<key>`）**无条件拒**，文案镜像 Go 的“未装”分支（`no plugin of that id is installed: <id>`） | Rust 侧没有插件系统，任何 id 都不存在；而“有插件但装坏了”那一支今天不可能发生。等插件系统真的搬了再改这里，不要现在就假装能验 |
+| D62 | 11-25 | `markdown.Skim` 的字节契约由 **`kite-site skim` 子命令**表达：stdin 读 JSON 数组、stdout 每行一条 `{"excerpt","words","cjk","images"}` | Skim 不产出 HTML，所以它能在渲染还没搬时单独对拍（D18 的反例：这一条不需要整项目快照）。一次进程读多条，既省时间又顺便把“批量协议”变成契约；单条仍然支持，因为差分要能指名道姓 |
+| D63 | 11-25 | HTML5 实体表**由 Go 侧生成**（`entities_generate_test.go`，`KITE_WRITE_ENTITIES=1` 才写文件），生成器**留在仓库** | 手写 2124 条必漏，而漏掉的那一条会在某个作者写 `&hellip;` 那天变成词数差 1。生成器与 `entities.rs` 一起提交，是因为“表从哪来”必须是可复现的；它默认跳过，因为一次跑测试就改写源文件不叫测试 |
+| D64 | 11-25 | 短代码**按结构配对、不猜主题**：`{{< name >}}` 下方有 `{{< /name >}}` 就成对，对内文字“读而**不引**”（算词、不进摘录） | Rust 侧没有主题的 `shown` 列表，猜“这个标签显示吗”只能靠名字白名单，而白名单属于主题（§7-45）。结构配对在默认主题上逐 case 对拍全绿；剩下的是已知缺口，不是猜出来的答案 |
+| D65 | 11-25 | 引用链接的**定义表全 body 预扫**（`[name]: addr`），label 折叠 = 空白合并 + 小写；嵌套引用（quote 里的 Scan）共享同一张表 | CommonMark 的定义可以在用到它的地方之后；一次预扫让“先引用后定义”与“先定义后引用”同解，也让 quote 里的 `[text][ref]` 不变成方括号原文（本轮对拍抓到的第一个差分） |
 
 ---
 
@@ -1022,7 +1117,7 @@ Save 变灰、`Reload settings` 把磁盘上的 `description` 读进来、再存
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
    API 覆盖到「路由存在性」（S7）+ **十条读 + 一条写**逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
-   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`）。写路径的对拍比读多一层：
+   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法）。写路径的对拍比读多一层：
    比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14）。剩下的单位仍是屏幕：编辑器一屏
    （`POST/PUT/DELETE /contents`、`/contents/{id}/media`、`/wordcount`）、`/account`、`/publish`，
    然后是认证写面（`POST /auth/login`、`POST /setup`）、`/preview`、站点渲染与 CLI。
@@ -1084,6 +1179,7 @@ Save 变灰、`Reload settings` 把磁盘上的 `description` 读进来、再存
     词表在最便宜的一类里（只读索引，不要主题也不写盘），且它顺手把 S16 留下的 `CountTerms.variants`、
     被删条目不计 terms、`slug <> ''` 三个尾巴一起收了。`/wordcount` 仍在原地：它的贵不在词数，
     而在 `decodeDraft`/`draftItem`（没有 id 时造一个、有 id 时继承 Locator/CreatedAt/Meta）+ 稿件元数据的合并。
+    → **S21a 先把 `markdown.Skim` 搬了（§5.15）**：`/wordcount` 剩下的只有 draft 那一半。
 27. **主题 layout 的“有没有模板”Rust 侧不查**（S17）：Go 的 `theme.Load` 会因
     `offers layout "wide" to every type but has no layouts/wide.html` 而不让站点打开，Rust 只看 manifest。
     今天无害（D29：项目总得被 Go 先打开一次），但**Rust 独自开门那天必须补**；内嵌默认主题的模板在 Go 二进制里，
@@ -1146,3 +1242,14 @@ Save 变灰、`Reload settings` 把磁盘上的 `description` 读进来、再存
     再拿它的 schema 量 `theme.settings.*`，答完重读一遍。但 fixture 里只有内建主题，所以只验了
     “名字不存在”→ 400 那一支；真正换成一个装在 `themes/<name>/theme.yaml` 的主题、并且两个主题的字段集不同，
     这一路没跑过。第一个带自定义主题的站点出现时重看一次。
+45. **主题“不显示”的短代码，Rust 不知道**（S21a，D64）：Go 的 Skim 用 `hiddenTag(n)` 决定要不要 `WalkSkipChildren`，
+    也就是**主题的 `shown` 列表**参与词数；Rust 只按结构配对。默认主题上 59 条语料全绿，因为那里面出现的
+    `note`/`figure`/`mark`/`raw` 都是主题要显示的。一个**隐藏**短代码里写了正文时，Go 不算词、Rust 算——今天没有站这样写，
+    但主题一换就可能出。补的时候要把 `shown` 列表从 `theme.yaml` 读进来（和 `GET /content-types` 同一份描述符）。
+46. **十六进制数字实体没上语料**（S21a）：`&#169;` 在 `escapes and entities` 那条里验过；`&#x1F600;` 这种没验。
+    Rust 的 `entity()` 解数字实体，Go 的 `literal()` 走 goldmark 的 `ResolveEntityNames`（只解命名实体）后再看文本——
+    两边在十六进制上是否同解**没实测**。
+47. **三张字符表的区间是抄的，不是穷举的**（S21a）：`is_cjk`/`is_digit`/`is_letter` 按 Go 的 unicode 表写成区间，
+    只在语料上验过（中文、日文、emoji、nbsp、拉丁字母数字）。一个生僻字的边界错一个码点就会让两边词数差 1，
+    而反证已经证明：**1 个字符的差不一定落在可观测的地方**（220 vs 219 不红），所以“全绿”不等于“逐码点相同”。
+    真要证，得写一个跑全 unicode 面的对拍（逐区间发一个样例字）。

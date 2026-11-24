@@ -29,11 +29,24 @@ enum Command {
         /// The project root, the directory holding kite.yaml.
         root: PathBuf,
     },
+    /// Read the bodies given on stdin as a JSON array of strings, and print
+    /// what a list shows of each, one JSON object a line.
+    Skim,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Skim => match skim_stdin() {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("kite-site skim: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Items { root } => match kite_site::config::load(&root) {
             Ok(config) => {
                 print!("{}", kite_site::items::render(&root, &config));
@@ -55,4 +68,24 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+/// Reads the bodies from stdin, and prints what a list shows of each.
+fn skim_stdin() -> Result<String, Box<dyn std::error::Error>> {
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+    let bodies: Vec<String> = serde_json::from_str(&input)?;
+    let mut out = String::new();
+    for body in &bodies {
+        let skim = kite_site::skim::skim(body);
+        let line = serde_json::json!({
+            "excerpt": skim.excerpt,
+            "words": skim.words,
+            "cjk": skim.cjk,
+            "images": skim.images,
+        });
+        out.push_str(&serde_json::to_string(&line)?);
+        out.push('\n');
+    }
+    Ok(out)
 }
