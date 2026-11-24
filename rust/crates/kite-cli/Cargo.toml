@@ -1,0 +1,19 @@
+[package]
+name = "kite-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Kite command line interface"
+
+# The binary keeps the Go binary's name on purpose: two implementations are
+# told apart by path (rust/target/release/kite vs ./bin/kite), not by name, so
+# that a script written against one keeps working against the other.
+[[bin]]
+name = "kite"
+path = "src/main.rs"
+
+[dependencies]
+kite-core = { path = "../kite-core" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"

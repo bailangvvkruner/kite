@@ -77,9 +77,40 @@ jobs:
         with:
           version: v2.13.2
 
-  tidy:
-    name: Modules tidy
+  # Rust arrives one command at a time, so this job exists to keep the second
+  # toolchain honest rather than to prove the rewrite works. The parity step is
+  # the part that matters: every command the Rust binary grows has to answer
+  # exactly what the Go binary answers, or the migration is a second
+  # implementation wearing a migration's clothes.
+  rust:
+    name: Rust
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify formatting
+        run: cargo fmt --check --manifest-path rust/Cargo.toml
+
+      - name: Lint
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Parity with the Go binary
+        run: make parity
+
+  tidy:
+    name: Modules tidy    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

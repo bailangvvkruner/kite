@@ -1,0 +1,9 @@
+[package]
+name = "kite-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Release identity and contract versions shared by every Kite crate"
+
+[dependencies]

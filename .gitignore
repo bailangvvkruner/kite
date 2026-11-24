@@ -14,6 +14,9 @@ coverage.out
 # goreleaser output
 /dist/
 
+# rust build output
+/rust/target/
+
 # check-tidy scratch
 .go.mod.check
 .go.sum.check

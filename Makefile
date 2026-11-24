@@ -8,7 +8,7 @@ LDFLAGS  := -s -w \
 	-X github.com/kite-plus/kite/internal/buildinfo.Commit=$(COMMIT) \
 	-X github.com/kite-plus/kite/internal/buildinfo.Date=$(DATE)
 
-.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e docker perf
+.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e docker perf rust-build rust-test rust-check parity
 
 all: check build
 
@@ -108,3 +108,36 @@ docker:
 
 clean:
 	rm -rf bin coverage.out
+
+# --- Rust side --------------------------------------------------------------
+#
+# Nothing is replaced yet. These targets exist so the two implementations can
+# be built and diffed from one command, and so that `make check` keeps working
+# for a contributor with only Go installed: a second toolchain must not become a
+# requirement for fixing a typo in a template.
+
+RUST     ?= cargo
+RUST_DIR ?= rust
+RUST_BIN ?= $(RUST_DIR)/target/release/kite
+
+# The stamps are the same ones `build` passes through ldflags, so the two
+# binaries cannot differ merely by having been built at different times.
+rust-build:
+	cd $(RUST_DIR) && \
+		KITE_VERSION=$(VERSION) KITE_COMMIT=$(COMMIT) KITE_DATE=$(DATE) \
+		$(RUST) build --release
+
+rust-test:
+	cd $(RUST_DIR) && $(RUST) test
+
+rust-check:
+	cd $(RUST_DIR) && $(RUST) fmt --check
+	cd $(RUST_DIR) && $(RUST) clippy --all-targets -- -D warnings
+	cd $(RUST_DIR) && $(RUST) test
+
+# parity runs the same commands against both binaries and diffs stdout, stderr
+# and exit codes. The only difference allowed is the name of the toolchain.
+# See docs/rust/LLM_HANDOFF.md.
+parity: build rust-build
+	KITE_GO_BIN=$(CURDIR)/bin/$(BINARY) KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
+		$(GO) test -count=1 -run Parity ./internal/cli/
