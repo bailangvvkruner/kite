@@ -888,5 +888,11 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **`slug <> ''` 这一句没被反证过**：fixture 里没有空词。Go 那边它也排除了空串，所以两边至少同样错。
 - **词页/词详情（`/taxonomies/{taxonomy}/terms`）尚未搬**：`CountTerms` 的 `variants`（`TermSpellings`）
   今天一行都没写；搬那个端点时才会需要。
+- **发现一个埋在 S9 下的地雷**：Rust 的 `config::Type.fields` 是 `BTreeMap<String, Any>`，
+  而 Go 的 `content.types[].fields` 是 **`schema.Schema`（一个数组）**。也就是说：**一个声明了 fields 的站点，
+  Rust 今天读不进去**（yaml 会把数组当 map 解）。config 对拍没抓到它，因为 fixture 里从来没写过 `fields:`——
+  dump.rs 里那句「故意不渲染 `content.types[].fields`」正好把这个盲区封住了。
+  下一片（`/content-types`）必须先把 `schema::Field` 建起来（decode + JSON encode + validate），
+  并把 dump 的 HEADER 升到 v2 把 fields 渲染进去，否则会在 handler 里同时摸两个未知。
 
 

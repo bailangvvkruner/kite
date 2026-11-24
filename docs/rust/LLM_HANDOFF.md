@@ -693,3 +693,7 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
     只会**多拒**一个我们自己写的文件，今天不可能发生；但若拿一个手改过的账号文件去试，两边会一个开机一个不开。
 24. **会话只验了「签名/过期/用户」，没验 `nonce` 与 `remember`**：Go 的 claims 里还有 `n`/`r`，`/auth/session` 不用它们，
     所以 Rust 直接忽略。但搬 `/auth/login` 时必须把两个字段**铸造**出来（并且逐字节同形），否则 Go 的 `Parse` 在别的路线上就会对不上。
+25. **`content.types[].fields` 两边形状不一致（S16 发现）**：Rust 的 `config::Type.fields` 是 `BTreeMap<String, Any>`，
+    Go 的是 `schema.Schema`（一个字段数组）。**声明了 fields 的站点今天 Rust 读不进去**，而 config 对拍看不见
+    （`dump.rs` 开头就写了“故意不渲染这一格”）。搬 `/content-types` 前必须先建 `schema::Field`（decode/encode/validate）
+    并把 dump 的 HEADER 升到 v2 把 fields 渲染进去。
