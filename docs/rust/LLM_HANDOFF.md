@@ -180,11 +180,25 @@ Go 仍是前门（会话、来源校验、错误形状都在它手里），Rust 
 **注意 Go 的 mux 会先拦下 404/405**，所以 Rust 那两个分支从浏览器视角暂时是死代码；
 它们不是给今天的 Go 用的，是给 Rust 当前门那天用的。
 
-**N3.5 —— 搬第一个端点族（下一步）。**
-从只读、无认证的几族开始：`GET /api/v1/session`、`/settings`、`content` 列表。
-DTO 按 D12 从 `internal/api/openapi.go` 的 spec 生成，不手抄。
-每搬一族，就在 `api.rs` 里把那条从「501」换成真实现，且 **Go 侧要净删**（铁律 #13）；
-对拍方式不用改：`--impl=rust` 下两边都答，逐字节比。
+**N3.5 —— 为什么端点不能先搬，和接下来先搬什么（S8 调查结论）。**
+
+S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代码后发现这条路走不通：
+`internal/api/source.go` 的 `View` 是**一整个项目快照**（config、`content.Registry`、`content.Reader`、
+活动主题与它的 manifest、插件、lock、apps 客户端、publisher，以及 `Preview`/`WordCount`/`Export` 三个闭包）。
+65 条路由里**没有一条**只依赖请求本身：连看起来最纯的 `POST /wordcount` 都要 `view.WordCount`（背后是整条渲染管线），
+`GET /site` 要 config + resolver，`GET /settings` 还要主题 manifest 自己声明的 schema。
+
+结论（D18）：**read model 先，端点后。** Rust 得先能自己回答“这个项目是什么”。
+
+第一步定为一个可对拍的最小完整切片：`kite-site dump <root>`——Rust 打开一个项目，输出规范化文本：
+`kite.yaml` 的生效值（site/build/theme/menus/plugins.enabled）、内容树里每一件（id/kind/路径/slug/status/时间/taxonomies/title）、
+以及内容类型表（`content.Registry`：每类的字段与模板）。Go 侧用 `site.Open` 的真实结果对拍——
+和 `serve_test.go` 用的是同一个入口，所以对拍的不是一个平行实现。
+
+这一步会立即撞上两个已知硬点：**YAML front matter**（没有等价 crate，需要 `serde_yaml` 或手写受限解析）
+和 **TOML 往返**（`toml_edit` 保注释）。两件都得在 dump 对拍的同时钉住，否则后面每一族端点都在编。
+
+再往后才是 `GET /api/v1/site`、`/settings`、`/contents` 一族，按 N3 的开关一条条换掉。
 
 **N4**：`spec/golden/` 落地（生成器在 Go 侧，`make golden`），把 `kite build` 的产物与 `sqlite3 .dump` 一并纳入。**必须早于 R5**。
 
@@ -211,6 +225,7 @@ DTO 按 D12 从 `internal/api/openapi.go` 的 spec 生成，不手抄。
 | D15 | 11-24 | `--impl=rust` 换的是**整份 API**，不是端点级混编（没有任何“一部分走 Go 一部分走 Rust”） | 半个 API 会从两处读同一个项目，调用方看不出自己拿到的是哪一份；开关是一刀切，才可能逐字节对拍 |
 | D16 | 11-24 | 子实现的端口**由子实现自己报**（打印 `serving http://…`），不在两边约定固定端口 | 约定端口 = 两个进程同时跑就撞；操作系统给的端口是唯一没人占的 |
 | D17 | 11-24 | 子进程靠 **stdin EOF** 退出（`--exit-with-stdin`） | Windows 没有信号、`CommandContext` 只杀直接子进程；管道关闭是两个平台都成立的死亡通知 |
+| D18 | 11-24 | **read model 先于端点**：端点先搬的路走不通，因为每条路由都挂在整项目快照 `View` 上 | 连 `wordcount` 都要整条渲染链；先做 `kite-site dump` 把“项目是什么”变成可对拍的契约，再谈 `/api/v1/site` |
 
 ---
 

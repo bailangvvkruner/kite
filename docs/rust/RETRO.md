@@ -418,3 +418,32 @@ Go（`internal/api`）：`Options.Upstream`。设置时 `routes()` 把每条路�
 
 下一步是 N3.5：搬第一族只读端点，DTO 从 spec 生成（D12），每族都要求 Go 侧净删（铁律 #13）。
 
+---
+
+## S8 · 2026-11-24 · 端点搬不动，先搬项目（调查，无代码）
+
+S7 的开关到位后，下一步看似显然是“搬几个只读端点”。去读那条链才发现不行，而且原因很硬：
+
+`internal/api/source.go` 的 `View` 是**一整个项目快照**：`content.Reader`、`content.Registry`、`config.Site`、
+`config.Build`、活动主题（连同它自己声明的 settings schema）、菜单、插件、`kite.lock`、apps 客户端、publisher，
+以及 `Preview` / `WordCount` / `Export` 三个闭包。每条路由都是 `s.src()` 然后从 `View` 上取东西。
+
+所以没有“小端点”：
+
+| 端点 | 看似需要 | 实际需要 |
+|---|---|---|
+| `GET /site` | 几个字段 | config + URL resolver + 主题名 |
+| `GET /settings` | 一个表单 | 上者 + 主题 manifest 的 settings schema + `Build.PageSizes(nil)` + 菜单归一化 |
+| `POST /wordcount` | 数词 | `view.WordCount` → 整条渲染管线 |
+| `GET /contents` | 一个列表 | `content.Reader` + `Registry` + 每个 item 的 front matter |
+| `GET /setup`、`/auth/session` | 两个布尔 | 账号库 + 会话签名（安全关键，不能第一个搬） |
+
+结论写进 D18：**read model 先，端点后**。接下来这一刀叫 `kite-site dump <root>`——
+把“这个项目是什么”变成一个可逐字节对拍的文本契约，和当初 `kite-index dump` 对待索引库一模一样。
+
+为什么选 dump 而不是直接写 `GET /site`：dump 能一次性把 config 解析、内容扫描、类型表、时间归一化全露出来，
+而且它不需要 HTTP、不需要端口、不需要并发，失败了只看一行 diff 就知道差在哪里。
+它也是第一个会真正撞上 **YAML front matter**（没有等价 crate）和 **TOML 往返**（`toml_edit` 保注释）的地方。
+
+这一条没有代码，只有结论；记在这里是因为“看似该搬到搬不动”本身就是迁移进度的一部分。
+
