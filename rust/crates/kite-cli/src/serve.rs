@@ -64,11 +64,12 @@ impl Serve {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
         // The admin's files first; everything else is the API or a 404. The
-        // headers come along because one route answers about its caller rather
-        // than about the project: `GET /auth/session` reads the cookie.
-        let api = move |method, uri, headers| {
+        // request comes along because two routes answer about it rather than
+        // about the project: `GET /auth/session` reads the cookie, and a save
+        // reads the body it stores.
+        let api = move |request: axum::extract::Request| {
             let state = std::sync::Arc::clone(&state);
-            async move { crate::api::handle(state, method, uri, headers).await }
+            async move { crate::api::handle(state, request).await }
         };
         axum::serve(listener, crate::web::router().fallback(api)).await?;
         Ok(())

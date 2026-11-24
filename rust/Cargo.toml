@@ -40,6 +40,9 @@ subtle = "2"
 thiserror = "2"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+# The settings form is a JSON request body, and the value it carries is written
+# into YAML: one shape converted from the other in `kite_site::yaml`.
+serde_json = "1"
 # Config and front matter are YAML on both sides, so tests read the same files
 # the program reads rather than filling in a struct by hand.
 serde_yaml = "0.9"

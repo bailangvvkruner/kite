@@ -353,7 +353,12 @@ impl Field {
         }
     }
 
-    fn check(&self, value: &Any) -> String {
+    /// Reports why a value cannot be stored under this field, or says nothing.
+    ///
+    /// Public because a save arrives over the API and is checked before it is
+    /// written: a settings form and a hand written file reach the same rule, and
+    /// a bad value is refused before it makes the project unable to open.
+    pub fn check(&self, value: &Any) -> String {
         match self.kind.as_str() {
             field_type::SECTION => "a section holds no value".to_owned(),
             field_type::BOOLEAN => match value {

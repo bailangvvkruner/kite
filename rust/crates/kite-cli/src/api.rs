@@ -21,7 +21,7 @@
 //! router's path syntax. When a handler is ported, the entry stays and its
 //! answer stops being 501.
 
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
@@ -106,20 +106,31 @@ const ROUTES: &[(&str, &str)] = &[
 /// Unknown paths are 404 and wrong methods are 405 before a single handler
 /// runs, because a caller has to be able to tell them apart — the distinction a
 /// client needs most when writes arrive next to reads.
+/// The request itself, because one route stores what it is sent: a dispatcher
+/// that took the method, the path and the headers apart would have nowhere to
+/// put the body of a save.
 pub async fn handle(
     state: std::sync::Arc<crate::contents::State>,
-    method: Method,
-    uri: Uri,
-    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
 ) -> Response {
-    let path = uri.path();
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path().to_owned();
     let Some(path) = path.strip_prefix(PREFIX) else {
         // Outside the API this program serves the site, which it does not do
         // yet: a plain not-found, the same one a missing admin asset gets.
         return crate::web::not_found();
     };
-    let query = uri.query().unwrap_or_default();
-    answer(state, method, path, query, &headers).await
+    let path = path.to_owned();
+    let query = parts.uri.query().unwrap_or_default().to_owned();
+    answer(
+        state,
+        parts.method,
+        &path,
+        &query,
+        &parts.headers,
+        body,
+    )
+    .await
 }
 
 async fn answer(
@@ -128,6 +139,7 @@ async fn answer(
     path: &str,
     query: &str,
     headers: &axum::http::HeaderMap,
+    body: axum::body::Body,
 ) -> Response {
     match verdict(&method, path) {
         Verdict::Unknown => {
@@ -179,6 +191,13 @@ async fn answer(
         if let Some(id) = capture("/contents/{id}", path) {
             return crate::contents::get(&state, &id).await;
         }
+    }
+
+    // The first write, and the shape every write that follows keeps: the same
+    // `If-Match` requirement and the same refusal for a deployment started
+    // without `--write`.
+    if method == Method::PUT && path == "/settings" {
+        return crate::settings::update(&state, headers, body).await;
     }
 
     // Ported, or not. Until one is, the honest answer is that this

@@ -1070,3 +1070,71 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
   这个字段会先变成一个谎。
 
 
+## S20：写路径的第一条（`PUT /api/v1/settings`）—— 把“保存”当成一个字节契约
+
+**做了什么**
+
+- 新建 `rust/crates/kite-site/src/yaml.rs`（~1400 行含 16 单测）：**手写的保形 YAML 编辑器**。
+  `Value`（有序 Map、`from_json`/`from_yaml`/`from_any` 三入口都在解码边界排序）、`Doc`（行号制，
+  `set/delete/set_nested/delete_nested`，相等按 canonical 判、不脏则原字节返回）、风格继承
+  （`Look/Quote/Shape`）、发射器（引号选择/块标量/flow）、字符判定（`plain`/`is_number`/`is_timestamp`）。
+- `kite-site/src/config.rs`：`check_menu` 改成返回**不带前缀**的句子，新增 `pub fn valid_menus`（D57）。
+- `kite-site/src/schema.rs`：`Field::check` 提为 `pub`（同一个理由）。
+- `kite-cli/src/project.rs`：`pub fn revision_of_bytes`（D60）。
+- `kite-cli/src/settings.rs`：从 ~110 行扩到 ~900 行——`update`（七道门的 handler）、`read_values`、
+  `check_setting` + 12 个校验助手、`PutError`、`write_settings`、`write_atomically`（staging + rename）。
+- `kite-cli/src/api.rs`：`handle` 改收整个 `Request`（D58）、新路由 `PUT /settings`；`serve.rs` 闭包跟着改。
+- 对拍 `internal/serve/settings_write_parity_test.go`：**7 个测试、~40 个 case**，每个 case 起两份同字节的项目，
+  比 status/头/body/ETag **与落盘的 `kite.yaml` 字节**；反证五次全部先红后绿；e2e **13 红/5 绿**（settings 那一屏整屏转绿）。
+
+**哪里判断错了**
+
+1. **以为“写路由就是把 `GET /settings` 反过来”**。真正的工作量在文件：`kite.yaml` 是作者手写的，
+   有注释、有空行、有他自己的引号风格。一个“读成结构、写回结构”的实现会把整份文件重排一遍，
+   作者下一次 `git diff` 会看到三十行与他无关的改动。所以第一件要做的不是 handler，而是编辑器。
+2. **以为“不脏就早退”只是个优化，就把它挪到了 `If-Match` 检查之后**（“这样更严谨”）。对拍第一轮就红了：
+   Go 的 `putSettings:476` 把 `len(op.Values)==0` 放在**读文件之前**——一次不会写的保存没有什么可覆盖的，
+   所以带过期 revision 的空保存答案是 200 + 当前设置，**不是** 409。我当时的心理是“防护多一层不会错”，
+   而这种“多一层”恰好改变了一个可观测的结果——这是本轮唯一一次自己改错并被当场抓住。
+3. **反证第二次没红**：把 “want a list of words” 改短，测试却绿了——因为表里根本没有“`site.keywords` 不是表”
+   这个 case（只有“元素不是串”）。**反证不红时，第一个怀疑对象应该是测试而不是反证**，补上 case 才见红。
+4. **以为并行跑 e2e 的红数可以直接比**。并行跑：14 红；串行跑：13 红。多出来的那一个是 settings 那一屏，
+   真实原因是 `site.ts` 选端口时“听 0 号端口、记号、关掉”，两个 worker 撞了同一个号。以后红数只认串行。
+5. **以为 `zone_problem` 可以先偷懒**：第一版把所有非法时区都写成“not a time zone; try something like …”，
+   包括 `Local`。但 Go 对 `Local` 有一句专门的话（`the zone called Local depends on the machine; name a zone`），
+   而这句话是给作者看的“为什么不行”。既然对拍要比句子，就没有偷懒的余地：改成逐字镜像，剩下的是真正的缺口（tzdb，§7-39）。
+
+**对计划的修正**
+
+- **写路径的真正边界是“文件字节”，不是“HTTP 响应”**。所以对拍的形状也变了：两份项目（`newPair`）、
+  比落盘字节、每个 case 都要确认“拒绝时文件没动”。下一个写端点（`POST/PUT/DELETE /contents`）直接复用这套骨架，
+  并且复用 `kite-site::yaml`（front matter 也是裸 mapping）。
+- **`--write` 是一个必须先过的一门**（405 `read_only`）：它是所有写端点共用的第一行，不是 `/settings` 自己的事。
+- 剩下的 13 红全部落在三堆：编辑器写路径（8）、`/account`、`/publish`。下一片仍是写路径，但**不是 `/settings` 的另一种**：
+  `POST /contents` 要 `decodeDraft`、要 `draftItem`（造 id、继承 Locator/CreatedAt/Meta）、要 media；
+  `/wordcount` 归它（§7-26）。
+
+**未验证的假设**
+
+- **`site.timezone` 只有形状检查**（§7-39）：`Foo/Bar` 这种“形状对、时区不存在”的值 Rust 会收、Go 会拒。
+  离线 registry 里没有任何读 tzdb 的 crate（本轮实测只有 `rowan`/`toml_edit`/`yaml-rust`）。
+- **`write_atomically` 没有 `syncDir`**（§7-40）：进程不崩就看不出来，对拍也看不见。
+- **探针的 `html-block` 怪形没对齐**（§7-41）：单引号包多行 + 空行，Rust 会出块标量。今天没有设置会带那种形状。
+- **`params` 里的大整数两边不同**（§7-43）：Go 走 `float64` 会掉精度，Rust 的 `Any::Int` 保得住。
+- **切换到一个真装在 `themes/<name>/` 的主题、且两个主题字段集不同，这一路没跑过**（§7-44）：fixture 只有内建主题。
+- **`plugins.enabled` 只验了“未装”那一支**（D61）：Rust 侧没有插件系统，所以“装了但装坏了”那两句没机会出现。
+
+**地雷**
+
+- **axum 的 handler 拿不到 body**：`api::handle` 原来收 `(state, method, uri, headers)`，写路由没有地方放 body。
+  要么改成收 `axum::extract::Request` 再 `into_parts()`，要么每个写路由单开一个 handler——前者只改一处（D58）。
+- **`http` crate 的 413 叫 `PAYLOAD_TOO_LARGE`**，没有 `REQUEST_ENTITY_TOO_LARGE`/`CONTENT_TOO_LARGE`（铁律 #27）。
+- **clippy `result_large_err` 会拦住 `Result<T, Response>`**（`Response` 128 字节）→ `PutError` 三变体（D59）。
+- **clippy `question_mark` / `unnecessary_sort_by` / `same_item_push`**：三个都是“能编译但不合规矩”的写法，
+  `-D warnings` 下全变成硬错误。尤其 `1..trailing` 改成 `extend(repeat_n("", …))` 时要记得 `saturating_sub(1)`。
+- **`revision_of_bytes` 不能和 `digest_of` 合并**（D60）：合过一次，结果是 `sha256:sha256:…`。
+- **注释不是“随便删的”**：`digest_of` 上面那段 doc comment 的后半句属于下一个类型；删函数体时把注释头一起删了，
+  编译能过，但那个类型从此没有文档。用 edit 工具时**先 read 精确定位再改**，别隔着几十行猜（铁律 #25）。
+
+
+

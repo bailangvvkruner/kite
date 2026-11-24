@@ -20,9 +20,10 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.13（S11→S19），未决看 §7。
-> 一句话现状（S19 结束）：`--impl=rust` 下 API 已逐字节搬了**十条读**，e2e **14 红 / 4 绿**
-> （第一次有列表筛选屏转绿；`/settings` 那一屏仍只差它的写；见 §5.13 末尾的归因）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.14（S11→S20），未决看 §7。
+> 一句话现状（S20 结束）：`--impl=rust` 下 API 已逐字节搬了**十条读 + 一条写**（`PUT /api/v1/settings`），
+> 对拍 34 个测试全绿，e2e **13 红 / 5 绿**（settings 那一屏整屏转绿；剩下的红是编辑器的写路径、
+> `/account`、`/publish`；见 §5.14 末尾的归因）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -806,6 +807,147 @@ and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 
 
 ---
 
+## 5.14 S20：`PUT /api/v1/settings` —— 第一条写路径，和它带出来的那份编辑器
+
+**为什么这一条不是“再加一个 handler”**
+
+读端点可以随便问两次；写端点不行——它改的正是它回答所依据的那份字节。所以难点不在 HTTP，
+而在**“我按下的保存，只改动我改的那几行”**：`kite.yaml` 是作者手写的文件，有注释、有空行、有他自己的引号风格。
+一个“读成结构、写回结构”的实现会把整份文件重排一遍，作者下一次 `git diff` 会看到三十行与他无关的改动，
+而 `settings.spec.ts` 里那句 `expect(config).toContain("description: Changed on disk")` 就会变成
+“改了，但改成什么样不知道”。
+
+### 第一件：`kite-site/src/yaml.rs`（新，~1400 行含 16 单测）
+
+手写的**保形编辑器**，不引第三方 YAML 编辑 crate（D54）。形状是 Go `internal/frontmatter` 的同一套思路，
+但类型与算法按 Rust 写（D11）：
+
+- **`Value`**：`Null | Text | Flag | Count(f64) | List | Map(Vec<(String,Value)>)`。
+  `Map` 是**有序**的，因为菜单链接的字段序（name, url, params, children）会落到文件里。
+  `from_yaml`（读文件）与 `from_json`（请求体）都过 `sorted()` 按 key 排序（D55）——排序发生在**解码边界**，
+  不在发射时：一份值只有一种写法，踩到它的是“同一个变更集总是同一份字节”。
+- **`Doc`（行号制）**：`parse(&[u8]) -> Result<Doc,String>`（错误前缀 `frontmatter: …`）、`dirty()`、`bytes()`、
+  `set`/`delete`/`set_nested`/`delete_nested`。相等按**解码值**判定（`canonical` 字符串），
+  于是 `dirty()==false` 时 `bytes()` **原样返回进来的字节**（D56）——这就是“按两次保存不是一次编辑”的实现。
+- **风格**：`Look{flow,quote}` / `Quote{Free,Single,Double}` / `Shape{Scalar,List,Map,Nothing}` / `Style::adopted(shape)`。
+  一个 key 原本怎么写，新值就怎么写：原本双引号就还双引号，原本 flow 列表就还 flow 列表（D53）。
+- **发射器**：`emit_pair/emit_entry/emit_item/flow_items/scalar_text/text_scalar/single_quoted/double_quoted/block_of`。
+  引号选择由 `plain`/`quotable`/`resolves_to_something_else`/`is_number`/`is_timestamp` 判定：
+  写成 `true:` 的一段文本必须被引起来，否则它下一次读出来就是一个布尔。
+- **`Value::from_any(&config::Any)`**：菜单链接的 `params` 是从 JSON 来的“任意结构”，原样写回去，
+  所以一个 studio 从没听说过的参数不会在保存时消失。
+
+**字节基准是 Go 的探针，不是直觉**（D53）：`internal/frontmatter` 里那个临时探针
+（`yamledit_probe_test.go`，**已删**，输出留在 `D:/aaa/tmp/probe-*.txt`）把引号、块标量、注释、
+菜单矩阵打了三份。几条反直觉的：`1:20`、`a#b`、`a,b`、`-x`、`?x` 都**不用**引号；`yes`/`on`/`no`/`off` 也**不用**；
+`#` 开头、`a #b`、`[x]`、`{x}`、前后导空格要单引号；`true`/数字形/`null`/空串/日期时间要双引号。
+`float64(25)` 写成 `25`，`1e6` 写成 `1e+06`（D46 的 `go_float_text`）。
+
+### 第二件：七道门，顺序不能换（`kite-cli/src/settings.rs`）
+
+Go 的 `handleUpdateSettings` 是一条有序的门廊，Rust 逐门对齐：
+
+1. **`--write` 没开 → 405 `read_only`**（“this server is read only”）——先于一切。
+2. **`If-Match`**：没有 → 428 `invalid_request`（`field` 是 `If-Match`，句子里说“send the revision this edit was made against”）；
+   `*` → 400（“`*` would overwrite whatever is there; send a revision”）；否则去掉两边的引号当 revision 用
+   （铁律 #22 的反面：**服务端收到的引号要去掉，发出去的引号要加上**）。
+3. **请求体**：`axum::body::to_bytes(body, 8<<20)`，超限 → **413 `PAYLOAD_TOO_LARGE`**（铁律 #27：常量叫这名）；
+   `null` → 空表；非对象 → Go 那句原文 `malformed body: json: cannot unmarshal object into Go value of type map[string]interface {}`；
+   多个文档 → “the body carries more than one document”；空 body → “malformed body: EOF”。
+4. **`theme.name` 先验**：切换主题要在校验别的值**之前**确定“主题设置的容器是谁”——一个表单可以同时换主题和
+   写新主题的设置，而新主题的设置不该拿旧主题的 schema 去量。
+5. **按键名字典序遍历**（Go 是 `slices.Sorted(maps.Keys())`）：`menus.` 前缀先接走（解成 typed `Vec<MenuEntry>`
+   再写回，保住字段序），然后是 `theme.settings.` / `plugins.settings.` / 15 条 `SETTABLE`，都不匹配 → 400。
+6. **每个值过校验**（下表），第一句问题就拒，**什么都不写**。
+7. 全部通过才 `write_settings`，成功后**重新走一遍读**（`get(state)`）当回答——保存的回答就是“文件现在长这样”。
+
+**校验表**（每一条都和 Go 同一句话）：
+
+| 路径 | 拒什么 |
+|---|---|
+| `site.language` | 不是语言标签 |
+| `site.baseURL` | 空、控制字符、无 scheme/authority/host |
+| `site.title` | 只有空白 |
+| `site.timezone` | `Local`（逐字镜像 Go）、形状不是 `Area/Place`（§7-39） |
+| `site.keywords` | 非表、>50 个、不是词、>50 rune |
+| `site.noindex` | 不是布尔 |
+| `site.headHTML` / `footerHTML` | >64KiB |
+| `content.defaultCategory` | 控制字符、slug 为空（`///`） |
+| `build.pageSize` / `feedLimit` | 非整数、<1、>100 / >1000 |
+| `theme.settings.*` | 主题没声明这个设置；声明了就 `Field::check` |
+| `plugins.settings.<id>.<key>` | 无 key 的两段、没有这个插件（D61） |
+| `plugins.enabled` | 非表、重复、任何 id（D61） |
+| `menus.<name>` | 名字不合规、不是链接表、未知字段、无名字、既无 url 又无子链接、深 >3、>200 条 |
+
+**一条纪律落在两处**（D57）：保存时的校验与读文件时的校验**是同一个函数**。`config::check_menu` 从
+“只给 loader 用、错误串带 `config: menus: ` 前缀”改成返回**不带前缀的句子**，loader 自己加前缀，
+保存路径直接把这句给客户端；`schema::Field::check` 提成 `pub`。理由：存进 `kite.yaml` 的值必须保证 loader
+还能读出来，两条路径两套规则必然漂移，而漂移的那天表现为“保存成功、站点打不开”。
+
+### 第三件：写盘（`.kite/tmp` + rename）
+
+`write_atomically`：`create_dir_all(parent)` → staging（`.kite/tmp`）里 `create_new` 一个 `write-<pid>-<n>`
+（撞名重试 1000 次）→ `write_all` + `sync_all` → Unix 上 `chmod 0644` → `rename`。失败路径删临时文件。
+**没有做 `syncDir`**（Go 做了）——见 §7-40，这是本轮**有意留下的差异**，对拍看不见它。
+
+**空保存先于改写检查**：`values.is_empty()` 在打开文件**之前**就返回（Go `putSettings:476` 同位置）。
+这不是省事：一次不会写的保存没有什么可覆盖的，所以带一个过期 revision 的空保存答案是 200 + 当前设置，
+**不是** 409。本轮我一度把它挪到检查之后（“这样更严谨”），对拍立刻红了——`TestTheRustApiAnswersASaveWithNothingInIt`
+现在钉着它。
+
+### 对拍：写路径不能把两边问同一个项目（`internal/serve/settings_write_parity_test.go`）
+
+第二问是在问第一问的保存，所以每个 case 起**两份同字节的项目**（`newPair`），一边一个 handler，
+`sameSave` 比 status / `Content-Type` / `Cache-Control` / `ETag` / body / **以及两边落盘的 `kite.yaml` 字节**。
+最后一项是本轮对拍的核心：答案一样、文件不同，等于把分歧推给下一次编辑。
+
+| 测试 | 钉住什么 |
+|---|---|
+| `SavesSettingsAsTheGoSideDoes` | 三个值（文本/布尔/整数）落盘与答复；答复的 `ETag` 等于新文件摘要；未碰的值仍在 |
+| `RefusesASaveItWasNotDrawnFrom` | 无 header 428（`field: If-Match`）、空 header、`*`、过期 409 且 `ETag` = **磁盘现在**的摘要；四次拒都确认文件没动 |
+| `RefusesASettingItCannotStore` | **34 个 case**，覆盖上表每一行（含 4 层菜单、201 条链接、2.5 页、`Shanghai/`、`https://`、未知菜单字段）；每个都断言 `invalid_request` 且文件没动 |
+| `WritesMenusAsKiteYamlHoldsThem` | 两级菜单 + `params` 顺序（`new_tab` 在 `weight` 前，因为字母序）+ 子链接；`GET /settings` 里读回来是同一份；新建 `menus.footer` 与 `theme.settings.accent`；`null` 把菜单删掉 |
+| `LeavesTheFileAloneWhenASaveChangesNothing` | 带引号的 `If-Match`（浏览器就是这么传的）、同值保存 → 200、文件字节不变、`ETag` 不动 |
+| `StoresASettingItWasGiven` | 关键词列表、`description` 以 `true:` 开头（必须被引起来才能读回自己）、`Asia/Shanghai`、`feedLimit: 50` |
+| `AnswersASaveWithNothingInIt` | 空表保存 200、文件不动；**过期 revision + 空表也是 200** |
+
+**五个反证**（每个都先红后绿）
+
+| 改什么 | 红在哪 | 说明 |
+|---|---|---|
+| 链接字段序反过来（url 在 name 前） | 菜单测试的 `ETag` 一对不上 | 文件字节变了，答案的摘要跟着变 |
+| 把 “want a list of words” 改短 | 关键字非表那一 case 的 body | 同时发现**表里原本没有**“`site.keywords` 不是表”这个 case，补上才红 |
+| 跳过 `If-Match` 比较 | 过期那条：go 409 / rust 200 | 幂等保护是可测的行为，不是代码风格 |
+| 去掉“不脏就早退”并给写出的字节加一个换行 | “no-op 保存不改文件” | 早退是真的在做事的：`bytes()` 原样返回输入 |
+| 把空表早退挪到 revision 检查之后 | 空表 + 过期：go 200 / rust 409 | **本轮唯一一次“我以为更严谨、其实改错了”**，被新测试当场抓住 |
+
+### e2e 第九次归因
+
+**13 红 / 5 绿**（3.6m，`--workers=1`，日志 `D:/aaa/tmp/e2e-rust-save-serial.log`）。
+转绿的是 `settings.spec.ts:3` 整屏：409 之后那句 “The configuration changed elsewhere. Reload before editing again.”、
+Save 变灰、`Reload settings` 把磁盘上的 `description` 读进来、再存一次出 “Settings saved”、`kite.yaml` 里两条断言都成立。
+
+**并行跑的 14 红里有一个假红**：settings 那一屏在 `--workers=1` 下稳定绿，并行时挂在
+`kite serve exited: bind: Only one usage of each socket address`——`site.ts` 选端口的办法是“听 0 号端口、记号、关掉”，
+两个 worker 同时开就会撞（§7-42）。**结论：以后只看串行红数，并行只当冒烟。**
+
+剩下的 13 红分成三堆：编辑器写路径（8 条，`POST/PUT/DELETE /contents` 与 `/contents/{id}/media`）、
+`/account`（keeper）、`/publish`（Publisher/git），另加两条依赖写路径的列表/会话用例。
+
+### 本轮的地雷
+
+- **`http::StatusCode` 的 413 叫 `PAYLOAD_TOO_LARGE`**，没有 `REQUEST_ENTITY_TOO_LARGE`/`CONTENT_TOO_LARGE`（铁律 #27）。
+- **`api::handle` 的签名必须收整个 `Request`**（D58）：`(state, method, uri, headers)` 没有地方放 body；
+  `serve.rs` 的闭包跟着改，`answer` 多一个参数。
+- **`Result<T, Response>` 过不了 clippy `result_large_err`**（`Response` 128 字节）——写盘用 `PutError` 三变体（D59）。
+- **clippy 的 `question_mark`**：`if let Err(e) = x { return Err(e) }` 要写成 `x?`。
+- **clippy 的 `unnecessary_sort_by` / `same_item_push`**：`sort_by_key(|x| Reverse(...))`、`extend(repeat_n("", n))`
+  （注意 `1..trailing` 的语义是 `trailing.saturating_sub(1)`）。
+- **`revision_of_bytes` 不要和 `digest_of` 合并**（D60）：前者带 `sha256:` 前缀，后者是裸 hex；
+  合过一次的结果是 `sha256:sha256:…`。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -862,6 +1004,15 @@ and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 
 | D50 | 11-25 | 一个词的**名字**是**用得最多的写法**，其余写法按用量降序进 `variants`（同量按字节序）；整张表按 `count` 降序、同量按名字 | `Go` 与 `go` 是同一个词，它的名字不能取决于“哪个字符码小”——那会让站的词表名字变成某个作者的输入习惯。而 `variants` 的顺序决定作者在界面上看到哪个备选在前 |
 | D51 | 11-25 | 词的聚合 **`count` 数的是条目**（distinct `content_id`），不是 `terms` 表的行数 | 一篇写了 `[Go, GO]` 只算一篇；行数会把“作者试了几种写法”当成热度。D38 是同一个事实的分子，这里是分母 |
 | D52 | 11-25 | `terms` 与 `contents` **共用 `contents::asked`**；拒绝用一个小枚举 `Refusal` 表达，再到调用处变成 `Response` | 同一套参数必须同一句拒绝，否则同一个错在两条路上会给出两个答案。而把 `Response`（128 字节）装进 `Err` 是拿每个调用处的栈去补一条错误路径——`Refusal` 自己知道怎么变成回答，“拒绝长什么样”仍然只有一处 |
+| D53 | 11-25 | Rust 的 YAML 编辑器以 Go 探针的**字节输出**为验收基准（引号选择、块标量/flow 继承、行尾注释保留、相等即 no-op） | 保存后的文件是作者要 `git diff` 的东西，也是下一次读的输入；“看起来一样”不是契约，字节才是 |
+| D54 | 11-25 | **手术式** YAML 编辑器**手写**，放 `kite-site::yaml`（库），不引第三方编辑 crate；同一算法服务 `kite.yaml` 与内容 front matter | 第三方 YAML 编辑器要么不管注释（解→重组就丢），要么自带一套风格偏好；而要的只是“把这一行改掉”。放库是因为 front matter 写路径（下一片）用的是同一份能力 |
+| D55 | 11-25 | 排序发生在**解码边界**：`from_json`/`from_yaml`/`from_any` 生成 `Map` 时按 key 排序；菜单这类**结构形状**保持字段序 | 一份值只有一种写法，“同一个变更集总是同一份字节”才是可证的；而菜单链接的字段序是 Go `MenuEntry` 的结构序，不是字母序 |
+| D56 | 11-25 | 相等按**解码值**判定（canonical 字符串）；`dirty()==false` 时 `bytes()` 原样返回原始字节 | “按两次保存不是一次编辑”：值没变就不该让文件的 mtime/摘要跳一格，也不该赌自己的发射器能把原文重建得一模一样 |
+| D57 | 11-25 | **保存校验与读文件校验共用一个函数**：`config::valid_menus` 提为 `pub`（错误串**不带** `config: menus: ` 前缀，loader 自己加）、`schema::Field::check` 提为 `pub` | 存进 `kite.yaml` 的值必须保证 loader 还能读出来；两条路径两套规则必然漂移，漂移那天表现为“保存成功、站点打不开” |
+| D58 | 11-25 | **`api::handle` 收整个 `Request`**，不再收 `(method, uri, headers)` | 写路由要 body，那三个参数里没有地方放它；不为写路由单开第二个处理器，也不在 dispatcher 里特判 body |
+| D59 | 11-25 | 写盘失败用**小枚举** `PutError{Conflict{actual}, Invalid(String), Broken(String)}`，不把 `Response` 放 `Err` | clippy 的 `result_large_err` 说得对：`Response` 128 字节，装进 `Err` 是让每个调用处（包括会成功的那部分）为一条错误路径付费；三个变体刚好对应三种应答 |
+| D60 | 11-25 | **`revision_of_bytes` 独立于 `digest_of`**：前者返回带 `sha256:` 前缀的完整 revision（写路径比对 `If-Match` 用），后者返回裸 hex（`revision_of` 自己加前缀，不可读文件时退化为 `"sha256:"`） | 合并过一次，结果是 `sha256:sha256:…`：同一个摘要的两种表示（带前缀/不带）是两个不同的问题，不应共享一个函数名 |
+| D61 | 11-25 | 插件相关的两个校验（`plugins.enabled` / `plugins.settings.<id>.<key>`）**无条件拒**，文案镜像 Go 的“未装”分支（`no plugin of that id is installed: <id>`） | Rust 侧没有插件系统，任何 id 都不存在；而“有插件但装坏了”那一支今天不可能发生。等插件系统真的搬了再改这里，不要现在就假装能验 |
 
 ---
 
@@ -869,11 +1020,12 @@ and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 十条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   API 覆盖到「路由存在性」（S7）+ **十条读 + 一条写**逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
-   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`）。其余端点字节要一条一条搬，且**单位是屏幕**：
-   /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾、§5.10），
-   现在剩下一件便宜的小件（`/wordcount`）与三件大的（`/account`、`/publish`、写路径）。
+   S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`）。写路径的对拍比读多一层：
+   比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14）。剩下的单位仍是屏幕：编辑器一屏
+   （`POST/PUT/DELETE /contents`、`/contents/{id}/media`、`/wordcount`）、`/account`、`/publish`，
+   然后是认证写面（`POST /auth/login`、`POST /setup`）、`/preview`、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -885,8 +1037,9 @@ and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 
 9. **`Cargo.lock` 在离线下改写过**：加 `serde_yaml` 时 cargo 把 `rand 0.8.8→0.8.6`、`rustix 1.1.6→1.1.5`
    降级了，因为本地缓存里只有那两个版本。联网后要重新 `cargo update -p rand -p rustix` 再跑一遍全测，
    这不是语义变更，但一个提交里的 lock 差异要能解释。
-10. **三项校验 Rust 侧还没做**（`apps.key` / `defaultCategory` / `site.timezone`）：现在只表现为
-   “Go 拒的 Rust 可能收”。这些校验只要上了，就必须和 Go 同一句话；在此之前不要把它们当作已迁移。
+10. ~~三项校验 Rust 侧还没做~~ → **S20 补齐两项**：`content.defaultCategory`（`check_category`，两句文案逐字）
+   与 `site.timezone`（形状检查，`"Local"` 那句也逐字镜像）；**`apps.key` 仍未搬**，而且时区少了一层 tzdb
+   （见 §7-39）。搬的时候照老规矩：和 Go 同一句话。
 11. **YAML 里裸写的日期落在 `meta` 时没对拍**：Go 的 yaml.v3 把 `date: 2019-05-06` 解成 `time.Time`，
    Rust 的 `serde_yaml` 给的是文本 `"2019-05-06"`。今天的选择是**不假装一致**：Go 侧渲染成 `t<unix>`、
    Rust 侧是 `s"…"`，一旦有 fixture 踩到就会红。要么让 Rust 也把“能当时间读的标量”标成时间（等于复刻 yaml.v3 的
@@ -943,8 +1096,9 @@ and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 
 30. **`include_str!` 的相对路径只在 workspace 里成立**（未验证假设）：`kite-cli/src/theme.rs` 用
     `../../../../themes/default/theme.yaml` 拿到仓库那一份；把 crate 单独拷出去构建会失败。
     与 `kite-index` 吃 `internal/index/schema.sql` 是同一类依赖，写法一致，但建构契约要写进 README。
-31. **`/settings` 只搬了读**（S18）：`PUT /api/v1/settings` 仍是 501，而它是「往 `kite.yaml` 里写值」——
-    属于写路径（保注释的往返编辑 + 15 条路径的校验 + `If-Match`）。e2e 的 `settings.spec.ts` 现在就停在那一行。
+31. ~~`/settings` 只搬了读~~ → **S20 把写也搬了**（§5.14）：保形 YAML 编辑器、15 条路径的校验、`If-Match`、
+    原子写盘全部逐字节对拍过，`settings.spec.ts` 整屏转绿。这条留下的是它的两半尾巴：
+    `write_atomically` 没有 `syncDir`（§7-40），时区校验没有 tzdb（§7-39）。
 32. **`Live` 与 Go 的 watcher 不是同一件事**（D49）：Go 任何文件变了就 `Reload` 并重算路由，
     Rust 只盯 `kite.yaml` 与主题描述符的字节，其他变动靠“反正索引是实时查的”与“渲染还没搬”。
     **一旦 Rust 当索引器或开始渲染，这一条就要重拍**：那时“内容变了”也得让某个东西重算。
@@ -967,3 +1121,28 @@ and survive a reload`。归因不是猜的：把全部 trace 里的 `*.network` 
 38. **词的名字取决于**整张站**的写法分布**（D50，未验证假设）：一个站把 90% 的篇写 `go`、10% 写 `Go`，
     那一行的名字就是 `go`，而不是 `Go`。这是 Go 的行为，也对，但它意味着“发布了一篇新文章”可以改变另一篇文章的
     词页**标题**；对拍只在一个固定的 fixture 上验过，没有验过“加一篇之后名字变了”的那一瞬。
+39. **`site.timezone` 的校验没有时区库**（S20）：Go 用 `time.LoadLocation`，那是一份真的 tzdb；离线 registry 里
+    只有 `rowan`/`toml_edit`/`yaml-rust`，没有 `chrono-tz`/`tzfile`/`tzdb`/`jiff`。所以 Rust 今天只做**形状检查**
+    （`Area[/Area[/Area]]`，每段字母开头、字母数字`_`/`-`/`+`），`Foo/Bar` 这种“形状对、时区不存在”的值
+    Rust 会收、Go 会拒——对拍只试了形状错的那几种。两条出路：联网后加一个**读系统 tzdb** 的库（与 Go 同源），
+    或者把规则改成“只认一段写死的名字表”（那就要两边同时改）。**在补上之前，不要把这一条当成已迁移。**
+40. **`write_atomically` 没有 `syncDir`**（S20，未验证假设）：Go 在 `rename` 之后还 `syncDir(filepath.Dir(target))`，
+    Rust 只到 `rename`。断电时目录项可能丢，进程不崩就看不出来；对拍看不见这一层。补的时候要两套写法：
+    `std::fs::File::open(dir)` 在 Windows 上直接失败（需要 `OpenOptions::write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS)`），
+    Unix 上才是 `open(dir)` + `sync_all`。
+41. **探针里那个怪形还没对齐**（S20）：探针的 `html-block` case 是 `'<a>\n\n    <b>\n\n  '`（单引号包多行 + 空行），
+    Rust 的 `block_of` 对任何含 `\n` 的文本都出块标量。今天没有任何设置会带这种形状（`headHTML` 是文本框，能带，但没人那样写），
+    所以没对拍。另外 `TestProbeNumbers` 的输出没看全（探针文件已删，只留在 `D:/aaa/tmp/probe-*.txt`）；
+    若要重开，从那份输出开始。
+42. **并行跑 e2e 会撞端口**（S20）：`site.ts` 选端口的办法是“听一个 0 号端口、记下号、关掉”，两个 worker 同时开
+    就会拿到同一个号，`kite serve` 于是 `bind: Only one usage of each socket address`。`--workers=1` 下稳定；
+    这条与本迁移无关，但**并行跑出来的红数不可信**（S20 并行跑多出一个假红，正好是 settings 那一屏，串行是绿的）。
+43. **菜单 `params` 里的大整数两边不同**（S20，未验证假设）：`params` 过 `serde_json` 后是 `Any::Int(i64)`，
+    Rust 能保住 `9007199254740993`；Go 把它解成 `float64`，写完就是 `9007199254740992`。
+    对拍的 `params` 只有 `weight: 2`/`new_tab: true`，没摸过 2^53；真有人把时间戳写进 `params` 就会分叉。
+    （这与 D43 同一个根源：Go 的 JSON 数字只有一种类型。`Any` 有 `Int` 是 Rust 更准确的写法，所以这里
+    要先决定“跟着 Go 掉精度”还是“承认这一处 Rust 更好”，而不是默默选一边。）
+44. **换主题后的 `theme.schema` 没对拍**（S20）：`PUT /settings` 里 `theme.name` 切换会先验目标主题、
+    再拿它的 schema 量 `theme.settings.*`，答完重读一遍。但 fixture 里只有内建主题，所以只验了
+    “名字不存在”→ 400 那一支；真正换成一个装在 `themes/<name>/theme.yaml` 的主题、并且两个主题的字段集不同，
+    这一路没跑过。第一个带自定义主题的站点出现时重看一次。

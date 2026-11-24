@@ -85,6 +85,12 @@ fn digest_of(path: &Path) -> Option<String> {
         .map(|bytes| format!("{:x}", Sha256::digest(&bytes)))
 }
 
+/// The revision of some bytes a caller already holds, in the shape a file's
+/// revision has: what a save compares its `If-Match` against.
+pub fn revision_of_bytes(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
 /// A project, and the files it was read from as they stood at the time.
 ///
 /// The digest is of the bytes rather than of the file's timestamp: a save that

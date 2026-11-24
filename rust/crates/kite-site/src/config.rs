@@ -723,16 +723,7 @@ impl Config {
     }
 
     fn check_menus(&self) -> Result<(), ConfigError> {
-        for (name, entries) in &self.menus {
-            if !valid_menu_name(name) {
-                return fail(format!(
-                    "config: menus: {name:?} is not a menu name (want lowercase letters, digits and _, starting with a letter)"
-                ));
-            }
-            let mut count = 0usize;
-            check_menu(name, entries, 1, &mut count)?;
-        }
-        Ok(())
+        valid_menus(&self.menus).map_err(|problem| ConfigError(format!("config: menus: {problem}")))
     }
 }
 
@@ -745,32 +736,45 @@ fn check_menu(
     entries: &[MenuEntry],
     depth: usize,
     count: &mut usize,
-) -> Result<(), ConfigError> {
+) -> Result<(), String> {
     if depth > MAX_MENU_DEPTH {
-        return fail(format!(
-            "config: menus: {where_}: a menu goes at most {MAX_MENU_DEPTH} levels deep"
+        return Err(format!(
+            "{where_}: a menu goes at most {MAX_MENU_DEPTH} levels deep"
         ));
     }
     for (i, entry) in entries.iter().enumerate() {
         *count += 1;
         if *count > MAX_MENU_ENTRIES {
-            return fail(format!(
-                "config: menus: {where_}: a menu holds at most {MAX_MENU_ENTRIES} links"
+            return Err(format!(
+                "{where_}: a menu holds at most {MAX_MENU_ENTRIES} links"
             ));
         }
         if entry.name.trim().is_empty() {
-            return fail(format!(
-                "config: menus: {where_} > link {}: give the link a name",
-                i + 1
-            ));
+            return Err(format!("{where_} > link {}: give the link a name", i + 1));
         }
         let at = format!("{where_} > {}", entry.name);
         if entry.url.trim().is_empty() && entry.children.is_empty() {
-            return fail(format!(
-                "config: menus: {at}: give the link a url, or links under it"
-            ));
+            return Err(format!("{at}: give the link a url, or links under it"));
         }
         check_menu(&at, &entry.children, depth + 1, count)?;
+    }
+    Ok(())
+}
+
+/// Checks a site's menus, in the words the studio shows for the same rule.
+///
+/// The message carries no prefix: the loader adds one, and a save refuses a menu
+/// with the sentence alone, which is what the Go side's `ValidMenus` says. Two
+/// readers, one rule, and a menu that a build would refuse cannot be stored.
+pub fn valid_menus(menus: &std::collections::BTreeMap<String, Vec<MenuEntry>>) -> Result<(), String> {
+    for (name, entries) in menus {
+        if !valid_menu_name(name) {
+            return Err(format!(
+                "{name:?} is not a menu name (want lowercase letters, digits and _, starting with a letter)"
+            ));
+        }
+        let mut count = 0usize;
+        check_menu(name, entries, 1, &mut count)?;
     }
     Ok(())
 }
@@ -804,7 +808,7 @@ fn valid_plugin_id(id: &str) -> bool {
 }
 
 /// The shape of a menu's name: a template reaches it as a field.
-fn valid_menu_name(name: &str) -> bool {
+pub fn valid_menu_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     matches!(bytes.next(), Some(b) if b.is_ascii_lowercase())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
