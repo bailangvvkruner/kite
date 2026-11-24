@@ -137,16 +137,17 @@ rust/
       build.rs               把 web/dist 的文件表生成成 include_bytes!（编译期嵌入，与 go:embed 同理）
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
-      src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（无账号就不该开窗）
+      src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（签不出登录就不该开窗）
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
       src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
-      src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable）、投影、三种 400 形状、500 兜底
+      src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
       src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind、where/order/cursor 子句
       src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
       src/release.rs         这个站点用哪个 Kite 构建：kite.lock 的 pin、kitew 脚本、deploy.yml、版本号规则
       src/site.rs            `GET /site`：每 kind 计数、store×runtime、writable、problems
       src/setup.rs           `GET /setup`：本实现恒「不需要首跑」
+      src/auth.rs            账号与它签的会话：`.kite/secrets/account.json` 或 `KITE_ADMIN_*`、argon2id PHC 形状、HMAC 验签、`GET /auth/session`
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -245,8 +246,13 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 - ✅ **第三步第三条（S14）：`GET /api/v1/site` 与 `GET /api/v1/setup`。** 见 §5.8。两扇串着的门：
   `/site`（标题/版本/`writable`/每 kind 计数 + `kite.lock`、`kitew`、`deploy.yml` 的记账）与 `/setup`（恒「不需首跑」，
   因为本实现没有账号、`serve` 也拒绝非本机地址）。顺带修了两个真差异：路径参数先解码、错误正文也走 Go 的转义。
-  **下一片是 `/auth/session`**（不是内容）：e2e 的 18 红现在卡在它。
-  再之后的梯队： 写路径（`PUT/POST/DELETE`）→ `/settings`、`/taxonomies`、`/preview`、媒体。
+- ✅ **第三步第四条（S15）：`GET /api/v1/auth/session`。** 见 §5.9。第三扇门，也是第一条**答案关于调用方**的路由：
+  验 `kite_session` 的 HMAC、`k1.<body>.<sig>`、claims `{u,x}`、过期与账号绑定；账号来自 `.kite/secrets/account.json`
+  或 `KITE_ADMIN_*`。三个只能靠对拍才看得见的东西：`expires_at` 是**本地时区**、session key 必须把**密码哈希**也系进去、
+  `required` 不是常量。e2e 从 18 红到 **16 红/2 绿**。
+  **下一片是「列表屏要的那五条读」**：trace 里同一屏并行问了 `/content-types`、`/account`、`/publish`、`/settings`、`/taxonomies`。
+  建议顺序：`/content-types` + `/taxonomies`（config + index）→ `/account` + `/publish`（文件 + release）→ `/settings`（要主题 manifest schema，最后）。
+  再之后：写路径（`PUT/POST/DELETE`）→ `/auth/login` 与 `POST /setup`（那时才需要重新评估 D29 与 D36）→ `/preview` → 媒体。
 
 **第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
 上面三步都是“把项目读出来”，下面每一族端点要的是“把索引库查出来”。具体门槛：
@@ -470,6 +476,77 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 ---
 
+## 5.9 S15：`GET /auth/session` —— 第一扇会问「你是谁」的门
+
+S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答案关于调用方，不是关于项目**。同一个 URL 问两次
+（带 cookie / 不带）会有两个答案，所以「只比一次」的对拍会把两件事都放过。
+
+**做了什么**
+
+- `auth.rs`（新，~600 行含 8 个单测）：
+  - `Account { user, password(PHC 串), secret }`；`open(root)` 先看环境（`KITE_ADMIN_*`）、再看
+    `.kite/secrets/account.json`，都没有 = `Ok(None)`（不是错）；版本 ≠ 1、不是 PHC、secret < 32 字节 = **启动失败**（D35）。
+  - `session(token, now)`：`k1.<body>.<sig>` → 常数时间比签名（`subtle::ct_eq`，长度先判）→ base64url 解 → `Claims{u,x}`
+    → `now >= x` 过期 → `u != user` 不是这个账号的会话。**claims 里只读 `u`/`x`**：Go 还发 `n`/`r`，本路由不用，
+    serde 忽略未知字段（与 Go 的解码器同样容忍度）。
+  - `session_key = HMAC(secret, "kite auth v1/session key:<user>:<phc>")`——把**密码哈希**也系进去。
+    这不是装饰：服务端一张会话表都不存，改密码要能签出所有浏览器，只能让旧密钥自己失效。
+  - `hash_of(password)`：手写 PHC 串（`$argon2id$v=19$m=65536,t=3,p=2$<salt>$<hash>`，RawStd base64）。
+    它是凭据的形状，而且 session key 从这串派生，所以写得不一样两边的 cookie 就不通。
+  - `parse_phc`：只查形状，与 Go 的 `parsePHC` 同一张通过表（含「两段 base64 都不能为空」）。
+  - `get(state, headers)`：`wire::SessionInfo{ required, authenticated, user(omitempty), expires_at(omitempty) }`。
+- `wire.rs`：`SessionInfo` + `instant(unix)`（**本地时区**，见下）。
+- 接线：`State` 增 `account: Option<Account>`（启动时读一次，与 Go 的 `auth.New` 同位）；
+  `api::handle`/`answer` 增 `headers` 参数——**这是第一条要读 header 的路由**，
+  `serve.rs` 的 fallback 闭包因此多一个参数（`move |method, uri, headers|`）。
+- `serve.rs` 的地址门文案：从「本实现没有账号」改成「this implementation cannot yet sign anyone in」。
+  它现在**读得懂**账号，只是**签不出**。D29 照旧成立，但它的理由换了。
+- 顺手修掉 `api.rs` 那段过期的模块注释（还写着“Nothing is ported yet”）。
+
+**三件只能靠对拍才看得见的事**
+
+1. **`expires_at` 打的是调用方的本地时区**（D34）。Go 的 `handleSession` 把 `session.Expires`（`time.Unix(x,0)`，Local）
+   直接放进 `time.Time` 字段，`encoding/json` 就按本机偏移写成 `2026-11-24T22:48:54+08:00`。
+   Rust 第一版按 `Z` 写：同一个瞬间、不同的字节，**在屏幕上也是另一个钟点**。
+   改成 `chrono` + `Local`（不手算偏移：夏令时那一小时一定错；`+00:00` 再换成 `Z` 对齐 Go 的 layout）。
+   反证：把 `Local` 换回 `Utc` → 红在 `go: …+08:00 / rust: …Z`。
+2. **session key 必须把密码哈希也系进去**（D33）。反证：`derive(secret, "session key:<user>")` →
+   每个 Go 签出的 cookie 在 Rust 那侧都变成 `{"authenticated":false}`。
+   这一条**只有「拿 Go 的 token 问 Rust」能发现**：Rust 自签自验的单测会全绿——它们比的是同一份错误。
+3. **`required` 不是常量**（它是 studio 决定画不画登录屏的唯一依据）。反证：写死 `false` → 红在 `"required":false`。
+
+**对拍方法**（`internal/serve/auth_parity_test.go`，三个测试）
+
+- 比较器先改造：`sameAnswer` 拆成 `sameAnswerWith(t, fromGo, fromRust, method, path, cookie)`，
+  `sameAnswer` 变成它的薄包装；另加 `callAs`（`call` 的 cookie 版）。比较逻辑仍然只有一份。
+- `TestTheRustApiSaysWhoIsSignedInAsTheGoSideDoes`（主测试）：
+  无账号部署（并断言 Go 正文**就是** `{"required":false,"authenticated":false}\n`）→ 运行中 `auth.SetPassword`
+  （账号是运行时出现的，这正是 setup 干的事）→ **两边都重建**（两边都只在启动时读一次）→ 无 cookie → **Go 签的 token**
+  → 断言 `expires_at` 等于 token 里的那一秒 → 五种拒绝（签名末字节改掉、过期、无签名、**密码改过之后签的**、不是 token）
+  → cookie 里夹着别人（`theme=dark; kite_session=…; other=1`）→ 名字不对（`not_kite_session=…`）。
+  其中「改密码后签的 token」顺带钉住一件小事：两个服务器都只读一次，所以**改密码那一刻**在跑的那一对仍然认旧 token
+  （新密钥从那之后才生效）——这在真实部署里就是「重启之后所有人重登」。
+- `TestTheRustApiReadsAnAccountFromTheEnvironmentAsTheGoSideDoes`（hash 形态）：Go 签的 token 在 Rust 里是 `"user":"deployed"`。
+- `TestTheRustApiHashesAPasswordFromTheEnvironmentLikeTheGoSide`（明文形态）：只比**不依赖密钥**的那一半，
+  因为两边各自用随机盐、同一句话会得到两个不同的 key（D36、§7-21）。
+- 反证照例先红后绿（上面三条），并确认真的重建了（`Get-Process kite | Stop-Process` 之后再 `cargo build`）。
+
+**e2e 第四次归因**
+
+18 红 → **16 红 / 2 绿**（这是第一次有屏幕由红转绿）。`/auth/session` 的 501 从 trace 里消失了，
+剩下的 501 是**同一屏并行发出的五条读**：`/content-types`、`/account`、`/publish`、`/settings`、`/taxonomies`。
+所以下一片的单位还是屏幕，但它现在是一个**横向集合**：一屏要五条路由都答对才画得出来。
+排序按依赖：`content-types`/`taxonomies` 只需 config + index；`account`/`publish` 是文件与 release；
+`settings` 要主题 manifest 自己声明的 schema（R5），放最后。
+
+**这一片没做的事**
+
+- **签不出登录**：`POST /auth/login` / `POST /setup` / `auth set-password` 一行没搬。
+  Rust 现在能认别人的会话，不能给自己签一个——所以它仍然只能待在 Go 后面（§7-13），地址门照旧。
+- 没有任何「未登录就拦住」的门：那是 Go 的中间件（`publicPaths`），Rust 侧要靠同一个 `publicPaths` 重写一遍才算数。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -506,6 +583,10 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 | D30 | 11-24 | 路径参数**先 percent-decode 再交给 handler**，解码失败 = 这条路由不命中；错误正文也走 Go 的 JSON 转义 | 父进程反代把编码原样送下来，而 Go 的 handler 看到的是解码后的值；不解码会让带转义的 id 变成另一个 id。错误里引用的就是调用方发来的东西，不转义则两边正文在 `&`/`<` 上分叉 |
 | D31 | 11-24 | `/site` 里两格在 Rust 恒空：`problems`（reconcile 在 Go 跑）、`latest`/`latest_url`/`container`（联网查 release 在 Go 跑） | 「说没有」优于「猜一个」：这两格要么要扫整个项目、要么要联网。Once 里它们的空值语义也是「没有」，所以今天不构成虚假 |
 | D32 | 11-24 | `kite.lock` 的 `lockfileVersion > 1` → 当**没有 pin**（不报错） | Go 的 `lock.Read` 会拒，而 `/site` 把读到错当「没 pin」：这个答案关于站点，不该为一个可无的文件整个失败 |
+| D33 | 11-24 | session key = `HMAC(secret, "kite auth v1/session key:<user>:<PHC 串>")`——把**密码哈希**也系进派生 | 服务端一张会话表都不存，改密码要能签出所有浏览器，只能让旧密钥自己失效。两边必须逐字节同构，否则 Go 签的 cookie 在 Rust 那边不认（S15 反证过） |
+| D34 | 11-24 | `expires_at` 按**调用方本地时区**输出（为此引入 `chrono`）；内容时间戳仍是 UTC | Go 的 `time.Time` 就是本地，`omitzero` 只省零值；同一瞬间用 `Z` 写出来在屏幕上会显示成另一个钟点。不手算偏移：夏令时那一小时一定错 |
+| D35 | 11-24 | 账号文件**形状不对 = 启动失败**，不是「当作没有账号」 | 说「开门」的那个服务器不能是因为读不懂「门」才说的；与 D29 同一条纪律的两面 |
+| D36 | 11-24 | 明文 `KITE_ADMIN_PASSWORD` 下**两边的会话互不相认**（各自随机盐），`KITE_ADMIN_PASSWORD_HASH` 形态没这个问题 | 盐必须随机；要兼容就得共享一个固定盐，那是把安全换成方便。今天不痛（登录还没搬），搬完登录必须重评 |
 
 ---
 
@@ -513,8 +594,9 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 四条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
-   S14 `GET /site` 与 `GET /setup`）。其余端点字节要一条一条搬，且**单位是屏幕**：/site → /setup → /auth/session 是串着的门。
+   API 覆盖到「路由存在性」（S7）+ 六条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`）。其余端点字节要一条一条搬，且**单位是屏幕**：
+   /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -535,18 +617,20 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 12. **TOML front matter 在 Rust 侧是明确拒绝的**（`frontmatter.rs`：`+++` 直接报错，不静默当正文）。
    理由：读它的正确形状是「保注释的往返编辑」（`toml_edit`），而读只有一半的 TOML 会在写回时丢掉用户的注释。
    所以 TOML 与写一起做，不单独做读。
-13. **Rust 的 `serve` 没有认证与会话**（S12 提出，S14 更新）：现在有了 `--write` 与地址门（非本机地址直接拒，D29），
-   但**没有账号、没有 cookie 校验**，它假设自己待在 Go 后面。今天**不能**把它的端口直接暴露。
-   自 S14 起这不再是「次序问题」，而是**下一片就是它**：`/site` 与 `/setup` 答了之后，studio 的下一个请求就是 `/auth/session`。
+13. **Rust 的 `serve` 能验会话，但还签不出会话**（S12 提出，S14/S15 两次更新）：
+   S15 之后它认得 `.kite/secrets/account.json` 与 `KITE_ADMIN_*`，能验 cookie 的 HMAC、过期、账号绑定；
+   但 `POST /auth/login`、`POST /setup`、`kite auth set-password` 一行没搬，也还没有「未登录就拦住」的门
+   （`publicPaths` 中间件在 Go 手里）。所以 `--impl=rust` 时门是 Go 的，它的端口仍然**不能**直接暴露（D29 照旧）。
 14. ~~`GET /contents` 列表还没搬~~ → **已搬（S13）**。三问的答案：`Text` 是 **SQL LIKE** 不是 FTS5；
     term 匹配走 `TermSlug`（ASCII 折小写、空格/斜杠/制表符 → 一个 `-`）；游标**双向兼容**已由 `TestTheRustApiContinuesAGoCursor` 守着。
     下一片是 **`/site`**（浏览器套件的门），顺序与 D18 一致：它需要的计数/问题列表已经在 read model 里。
     → **S14 已搬 `/site` 与 `/setup`**；实测下一道门是 `/auth/session`（见 §5.8）。
 15. ~~`kite serve` 现在要求一个项目~~ → 保留（S12）：`Config::load` 失败就不启动。将来若要「只发 admin 不看项目」的模式，得显式加。
-16. **`make e2e-rust` 的 18 红是「屏幕」不是「端点」**（S13 提出，S14 两次验证）：每页先问 `/site`，
-    再问 `/setup`，再问 `/auth/session`；三次都是 18 红、都是同一张 500 屏幕，**只看红数是看不出来的**。
+16. **`make e2e-rust` 的红是「屏幕」不是「端点」**（S13 提出，S14/S15 三次验证）：每页先问 `/site`，
+    再问 `/setup`，再问 `/auth/session`；前两次都是 18 红、都是同一张 500 屏幕，**只看红数是看不出来的**。
     证据只能从 `test-results/*/trace.zip` 里的 `*.network` 读：过滤 `status >= 400`，那一行就是下一扇门。
     纪律：**红数不动不代表这一片没进展**；每次搬完先读那一个请求，再谈归因。
+    → S15 后是 **16 红 / 2 绿**（第一次有屏幕转绿），且下一道不再是单条：一屏并行问五条读。
 17. **Rust 的 `/contents` 对 malformed `meta_json` 不报错**：Go 的 `metajson.Unmarshal` 失败会让整页 500，
     Rust 只是读不到 `pinned`。索引器写的一定是合法 JSON，所以今天不构成差异，但它是一条**已知的不对称**。
 18. **`/site` 的两格在 Rust 恒空**（D31）：`problems` 与 `latest`/`latest_url`/`container`。
@@ -556,3 +640,11 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
     所以对拍只能走「已配置」的 fixture；一台真的未配置服务器在 Rust 下不会存在（D29）。
 20. **`kite.lock` 的向上兼容未对拍**：Rust 把 `lockfileVersion > 1` 当「没有 pin」（D32），
     Go 是 `lock.Read` 报错后当「没有 pin」——今天两边答案一样，但真拿一份新版 lock 文件试过的不存在（写进 RETRO 未验证假设）。
+21. **明文 `KITE_ADMIN_PASSWORD` 下两边签出的会话互不相认**（D36）：各自 argon2id + 随机盐，所以同一个密码得到两个密钥。
+    今天无害（登录未搬），但**搬完 `/auth/login` 就必须重拍**：要么只支持 `KITE_ADMIN_PASSWORD_HASH`，要么接受「切实现时全体重登」。
+22. **时区只测了一个样本**：`SessionInfo.expires_at` 现在是本机时区（D34），对拍只在本机 `+08:00` 下验过；
+    CI（UTC）上会退化成 `Z`，那一路**没实测**。`chrono::Local` 与 Go 在 Windows 上读时区的方式只在一个偏移上比过。
+23. **`parse_phc` 比 Go 略严**：Go 用 `fmt.Sscanf`，`v=19x` / `m=65536x` 之类带尾巴的数它能过，Rust 的 `parse()` 不行。
+    只会**多拒**一个我们自己写的文件，今天不可能发生；但若拿一个手改过的账号文件去试，两边会一个开机一个不开。
+24. **会话只验了「签名/过期/用户」，没验 `nonce` 与 `remember`**：Go 的 claims 里还有 `n`/`r`，`/auth/session` 不用它们，
+    所以 Rust 直接忽略。但搬 `/auth/login` 时必须把两个字段**铸造**出来（并且逐字节同形），否则 Go 的 `Parse` 在别的路线上就会对不上。

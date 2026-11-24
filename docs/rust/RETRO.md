@@ -798,3 +798,56 @@ Rust 侧同一件：`id`/`kind`/`slug`/`title`/`status`/`locale`/`locator`/`path
 - **`reachable_from_elsewhere` 对 IPv6 字面量与域名后缀的判断**只覆盖了几个样本（`::1`、`::`、`example.com`）；
   而 Go 用 `net.IP.IsLoopback` + `localhost`，两者的边界（如 `127.0.0.2`、`0:0:0:0:0:0:0:1`）没有逐个对齐。
 
+## S15：会签名的门（`/auth/session`）
+
+S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关于调用方的路由，只比一次等于没比**，
+以及三个「两边各自看起来都对」的字段里，有两个只有跨实现才能发现错。
+
+### 做了什么
+
+- `auth.rs`（新）：`Account{user, password(PHC), secret}`、`open(root)`（环境 → 文件 → 无）、
+  `session(token, now)`（`k1.<body>.<sig>`，常数时间验签 → claims `{u,x}` → 过期 → 账号绑定）、
+  `session_key`（HMAC over `"kite auth v1/session key:<user>:<PHC>"`）、`hash_of`（argon2id + 手写 PHC 串）、
+  `parse_phc`（与 Go 同一张通过表）、`cookie(headers, name)`、`GET /auth/session` 的 handler。8 个单测。
+- 接线：`State.account`（启动时读一次）、`wire::SessionInfo` + `instant()`、`api::handle/answer` 多一个 `headers` 参数
+  （第一条要读 header 的路由）、`serve.rs` 的 fallback 闭包跟着改、地址门文案改成「签不出登录」。
+- 对拍：`auth_parity_test.go` 三个测试；`sameAnswer` 拆成 `sameAnswerWith(method, path, cookie)`，另加 `callAs`。
+- 反证三次：`Local`→`Utc`、key 派生丢掉密码哈希、`required` 写死 `false`。
+- e2e：18 红 → **16 红 / 2 绿**，trace 里 `/auth/session` 的 501 消失。
+
+### 哪里判断错了
+
+1. **以为「两边都验同一个 token」就是对的比较。** 单测里我用 Rust 自己签、自己验，全绿；
+   对拍也绿——但那份绿证明的是“Rust 的内部一致性”，不是“Rust 与 Go 同构”。真正钉住它的是
+   `TestTheRustApiSaysWhoIsSignedInAsTheGoSideDoes` 里那句「拿 **Go 签的** token 问 Rust」。
+   反证（把密码哈希从派生里拿掉）会让它一条不落地全红，而自签自验的单测仍然全绿——
+   **自证不算证，必须有一个由别人发出的字节。** 这条与 S9 的「不要为测试另写一个读文件的人」是同一件事的两面。
+2. **以为 `time.Time` 的 JSON 是 `Z`。** 写的明明是 `expires_at`，我按 UTC 拼了 RFC3339。
+   实测 Go 打的是 `2025-11-25T00:00:00+08:00`：`time.Time` 保留它的位置（Local），`omitzero` 只省零值。
+   差点用「本机 +08:00」手算偏移修掉它——那在夏令时那一小时一定错。改成 `chrono` + `Local`（D34），
+   代价是多一个依赖，收益是“时钟的学问交给时钟库”。
+3. **以为 claims 里多出来的字段要跟着解。** 先写了 `{u,x,n,r}`，后来删掉 `n`/`r`：Go 的 `json.Unmarshal`
+   对未知字段是静默的，serde 默认也是。**容忍度也是一种契约**，多解两个字段只换来“看起来更完整”。
+4. **差点把「账号文件读不懂」当成“没有账号”。** 那会让一台读不懂门的服务器说“门是开的”。
+   改成启动失败（D35）。这条与 D29 一样：**不能说一个比实际更宽松的话。**
+5. **又一次以为「搬完就好」。** 这次连红数都动了（2 绿），但下一道门从一条变成五条（一屏并行问五条读）。
+   屏幕的依赖是**横向**的，不只是纵向的门。
+
+### 对计划的修正
+
+- **下一片的单位是「一屏要的那组读」，不是一个端点。** `/content-types`、`/taxonomies`（config+index）→
+  `/account`、`/publish`（文件+release）→ `/settings`（要主题 manifest schema，最后）。
+- **认证分两半**：`/auth/session`（认别人的会话，已搬）与 `/auth/login`+`/setup` POST（签自己的，未搬）。
+  在此之前 D29 的地址门必须留着；搬完登录时它才第一次有资格被撤。
+- **依赖的一次性决定要一起做**（argon2/hmac/sha2/subtle/base64/rand/chrono 一次加齐）：分两次加会让 Cargo.lock
+  出现两次难以解释的变动，而它们其实是一个“认证”决定。
+
+### 未验证的假设
+
+- **`chrono::Local` 与 Go 在 Windows 上读时区的方式只在一个偏移（`+08:00`）上比过。** CI 是 UTC，那一路会退化成 `Z`，没实测（§7-22）。
+- **`parse_phc` 与 Go 的 `fmt.Sscanf` 同样宽松**：Go 能过 `v=19x`，Rust 的 `parse()` 不行。只会多拒（§7-23）。
+- **`nonce`/`remember` 的铸造缺席今天不构成差异**：`/auth/session` 不看它们；但搬 `/auth/login` 时如果写得不同形，
+  Go 的 `Parse` 会在跳转后的下一次请求里拒掉 Rust 签的 cookie（§7-24）。
+- **明文 `KITE_ADMIN_PASSWORD` 下两边会话互不相认**（D36）：今天登录未搬所以看不出来；这是**切换实现时全体重登**的那一格。
+- **`SetPassword` 在运行中的服务器上发生**：对拍重建了两边，所以“运行中重建”这条路径本身没被覆盖（Go 自己也不支持热加载）。
+

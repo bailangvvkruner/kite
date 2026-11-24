@@ -140,6 +140,24 @@ pub struct SetupState {
     pub required: bool,
 }
 
+/// What a client is told about signing in.
+///
+/// The account name is absent until the caller has one, because a name is half
+/// of a credential and an anonymous request has no business learning it.
+/// `required` is reported regardless, since a client cannot decide whether to
+/// draw a sign-in form without it.
+#[derive(Debug, Serialize)]
+pub struct SessionInfo {
+    pub required: bool,
+    pub authenticated: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    /// When the session runs out. Absent for a request that has none, and for
+    /// one whose session has no end in sight — which this server never issues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
 /// Projects an indexed row onto the wire, as `summaryOf` does.
 pub fn summary_of(
     row: &Row,
@@ -266,6 +284,35 @@ fn timestamp_nanos(nanos: i64) -> Option<String> {
         places.pop();
     }
     Some(format!("{}.{places}Z", whole.trim_end_matches('Z')))
+}
+
+/// An instant that is always there, such as when a session runs out.
+///
+/// Unlike `timestamp`, zero is a real answer here and is not dropped: a session
+/// that ended at the epoch has ended, and saying so is not the same as saying
+/// nothing.
+///
+/// And unlike every other date on the wire, this one is in the caller's own time
+/// zone, because the Go side marshals it from a `time.Time` and that prints the
+/// offset the machine is in. A browser reading `+08:00` and reading `Z` is
+/// looking at the same instant, but the string it prints back to its author is
+/// not the same one, and the two implementations have to agree about the string.
+pub(crate) fn instant(unix: i64) -> String {
+    let Some(utc) = chrono::DateTime::from_timestamp(unix, 0) else {
+        // Beyond the range a date can be written in. Nothing can have issued a
+        // session there, so the answer is the unix second itself rather than a
+        // guess: it is still when the session runs out.
+        return unix.to_string();
+    };
+    let text = utc
+        .with_timezone(&chrono::Local)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    // Go's layout says `Z` for a zero offset and `+00:00` otherwise; RFC 3339 in
+    // chrono calls that use_z, and the two spellings have to be one.
+    match text.strip_suffix("+00:00") {
+        Some(prefix) => format!("{prefix}Z"),
+        None => text,
+    }
 }
 
 fn rfc3339(unix: i64) -> String {

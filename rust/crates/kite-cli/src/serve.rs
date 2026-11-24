@@ -35,15 +35,16 @@ pub struct Serve {
 
 impl Serve {
     pub async fn run(self) -> anyhow::Result<()> {
-        // A studio with no account is open to whoever can reach it, and this
-        // binary has no accounts yet. The Go side answers the same address by
-        // guiding the first visitor through setup; refusing here is the honest
-        // version of the same rule, because there is no flow to guide them
-        // through.
+        // A studio with no account is open to whoever can reach it. The Go side
+        // answers that address by guiding the first visitor through setup;
+        // this binary can read an account but cannot yet create one, nor sign
+        // anybody in, so a studio on a public address would have no way back in.
+        // Refusing is the honest version of the same rule, and it is re-decided
+        // in the slice that ports signing in.
         if reachable_from_elsewhere(&self.addr) {
             anyhow::bail!(
-                "serve: {addr} can be reached from other machines and this implementation has no \
-                 accounts, so the studio would be open to anyone;\n       bind 127.0.0.1 (or ::1) for now",
+                "serve: {addr} can be reached from other machines and this implementation cannot \
+                 yet sign anyone in, so the studio would be open to anyone;\n       bind 127.0.0.1 (or ::1) for now",
                 addr = self.addr
             );
         }
@@ -62,10 +63,12 @@ impl Serve {
         if !crate::web::built() {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
-        // The admin's files first; everything else is the API or a 404.
-        let api = move |method, uri| {
+        // The admin's files first; everything else is the API or a 404. The
+        // headers come along because one route answers about its caller rather
+        // than about the project: `GET /auth/session` reads the cookie.
+        let api = move |method, uri, headers| {
             let state = std::sync::Arc::clone(&state);
-            async move { crate::api::handle(state, method, uri).await }
+            async move { crate::api::handle(state, method, uri, headers).await }
         };
         axum::serve(listener, crate::web::router().fallback(api)).await?;
         Ok(())

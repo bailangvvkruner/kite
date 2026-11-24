@@ -7,6 +7,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 
 mod api;
+mod auth;
 mod contents;
 mod db;
 mod project;

@@ -1,12 +1,19 @@
 //! The API's surface: which endpoints exist, and which of them this
 //! implementation answers.
 //!
-//! Nothing is ported yet, so every route in the table answers "not ported yet".
-//! That is not a placeholder, it is the point of this file: the table is the one
-//! thing that both implementations have to agree about, and a route that exists
-//! on one side and not the other is how a client ends up with a button that
-//! sometimes works. While the Go side forwards to this one, a 404 here would be
-//! a route the Go side forgot it publishes, and a 501 is the truth.
+//! Most routes in the table still answer "not ported yet". That is not a
+//! placeholder, it is the point of this file: the table is the one thing that
+//! both implementations have to agree about, and a route that exists on one side
+//! and not the other is how a client ends up with a button that sometimes works.
+//! While the Go side forwards to this one, a 404 here would be a route the Go
+//! side forgot it publishes, and a 501 is the truth.
+//!
+//! Ported so far: `GET /setup`, `GET /site`, `GET /auth/session`, `GET
+//! /contents`, `GET /contents/{id}`. The order they were ported in is the order a
+//! browser meets them: a screen asks for the site, then whether setup is needed,
+//! then who is signed in, and only then for the contents it draws. Working in
+//! that order moves a screen per slice, which is the thing that can be checked;
+//! working in table order would move none of them.
 //!
 //! The table is the Go side's `routes()` in `internal/api/api.go`, in this
 //! router's path syntax. When a handler is ported, the entry stays and its
@@ -101,6 +108,7 @@ pub async fn handle(
     state: std::sync::Arc<crate::contents::State>,
     method: Method,
     uri: Uri,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let path = uri.path();
     let Some(path) = path.strip_prefix(PREFIX) else {
@@ -109,7 +117,7 @@ pub async fn handle(
         return crate::web::not_found();
     };
     let query = uri.query().unwrap_or_default();
-    answer(state, method, path, query).await
+    answer(state, method, path, query, &headers).await
 }
 
 async fn answer(
@@ -117,6 +125,7 @@ async fn answer(
     method: Method,
     path: &str,
     query: &str,
+    headers: &axum::http::HeaderMap,
 ) -> Response {
     match verdict(&method, path) {
         Verdict::Unknown => {
@@ -144,6 +153,11 @@ async fn answer(
         }
         if path == "/site" {
             return crate::site::get(&state).await;
+        }
+        if path == "/auth/session" {
+            // The only route here that reads a header rather than a file: what
+            // it answers about is the caller, and the caller is the cookie.
+            return crate::auth::get(&state, headers).await;
         }
         if path == "/contents" {
             return crate::contents::list(&state, query).await;

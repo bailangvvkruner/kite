@@ -11,6 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 
 use crate::api::{self, PREFIX};
+use crate::auth::Account;
 use crate::db::ReadModel;
 use crate::project::Project;
 use crate::query;
@@ -27,6 +28,12 @@ pub struct State {
     /// either way, and an answer that changed shape with the implementation
     /// would hide the editor from an author whose site is writable.
     pub writable: bool,
+    /// The account that guards this project, if it has one.
+    ///
+    /// Read once, when the server starts: a password change is a new sign-in for
+    /// every browser anyway, and a server that re-read the file per request
+    /// would answer differently halfway through one session.
+    pub account: Option<Account>,
 }
 
 impl State {
@@ -34,10 +41,12 @@ impl State {
     pub async fn open(root: &std::path::Path, writable: bool) -> anyhow::Result<Arc<Self>> {
         let project = Project::open(root)?;
         let index = Arc::new(ReadModel::new(project.index_path()));
+        let account = crate::auth::open(root)?;
         Ok(Arc::new(Self {
             project,
             index,
             writable,
+            account,
         }))
     }
 }

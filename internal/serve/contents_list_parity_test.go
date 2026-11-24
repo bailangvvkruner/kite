@@ -133,9 +133,18 @@ func TestTheRustApiContinuesAGoCursor(t *testing.T) {
 // status, the headers a browser acts on, and the bytes.
 func sameAnswer(t *testing.T, fromGo, fromRust http.Handler, path string) {
 	t.Helper()
+	sameAnswerWith(t, fromGo, fromRust, http.MethodGet, path, "")
+}
 
-	want := call(t, fromGo, http.MethodGet, path, nil)
-	got := call(t, fromRust, http.MethodGet, path, nil)
+// sameAnswerWith is sameAnswer for a request that carries something of its own:
+// the method, and the cookie a signed-in browser would send. A route that
+// answers about its caller can only be compared this way, and a comparison that
+// left the cookie out would pass while signing nobody in.
+func sameAnswerWith(t *testing.T, fromGo, fromRust http.Handler, method, path, cookie string) {
+	t.Helper()
+
+	want := callAs(t, fromGo, method, path, cookie)
+	got := callAs(t, fromRust, method, path, cookie)
 
 	if want.Code != got.Code {
 		t.Fatalf("%s: status: go %d, rust %d\n  go:   %s\n  rust: %s",
