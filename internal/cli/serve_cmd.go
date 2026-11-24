@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -81,6 +82,8 @@ func serveCommand(shape commandShape) *cobra.Command {
 		pprof      bool
 		open       bool
 		quiet      bool
+		impl       string
+		rustBin    string
 	)
 
 	cmd := &cobra.Command{
@@ -138,19 +141,26 @@ func serveCommand(shape commandShape) *cobra.Command {
 			}
 			guard := auth.New(account)
 
+			upstream, stopImpl, err := implementation(ctx, impl, rustBin, s.Project.Root, log)
+			if err != nil {
+				return err
+			}
+			defer stopImpl()
+
 			srv, err := serve.New(ctx, s, serve.Options{
-				Addr:       listenAddr,
-				LiveReload: reload,
-				Watch:      watch,
-				Drafts:     drafts,
-				Admin:      admin,
-				Auth:       guard,
-				Write:      write,
-				CachePages: cache,
-				CacheQuery: cacheQuery,
-				Pprof:      pprof,
-				Releases:   releases,
-				Logger:     log,
+				Addr:        listenAddr,
+				LiveReload:  reload,
+				Watch:       watch,
+				Drafts:      drafts,
+				Admin:       admin,
+				Auth:        guard,
+				Write:       write,
+				CachePages:  cache,
+				CacheQuery:  cacheQuery,
+				Pprof:       pprof,
+				Releases:    releases,
+				APIUpstream: upstream,
+				Logger:      log,
 			})
 			if err != nil {
 				return err
@@ -172,6 +182,9 @@ func serveCommand(shape commandShape) *cobra.Command {
 			if admin {
 				printf(cmd, "  studio at %s%s/\n", url, web.Path)
 				printf(cmd, "  api at %s%s\n", url, api.Prefix)
+				if upstream != nil {
+					printf(cmd, "  api answered by the rust implementation at %s\n", upstream)
+				}
 				switch flow := srv.Setup(); {
 				case flow.Pending():
 					printf(cmd, "  not set up yet: nothing but setup will answer\n")
@@ -220,7 +233,37 @@ func serveCommand(shape commandShape) *cobra.Command {
 	cmd.Flags().BoolVar(&pprof, "pprof", false, "serve Go's profilers on 127.0.0.1:6060 — heap, goroutines, CPU — for looking at the heat of the work")
 	cmd.Flags().BoolVar(&open, "open", shape.open, "open the site in a browser")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "only log warnings and errors")
+	cmd.Flags().StringVar(&impl, "impl", "go", "who answers the API: \"go\", or \"rust\" to run the rust binary beside this one")
+	cmd.Flags().StringVar(&rustBin, "rust-bin", "", "path to the rust kite binary, for --impl=rust")
 	return cmd
+}
+
+// implementation decides who answers the API: this program, or the Rust one
+// started beside it.
+//
+// The flag exists for the migration described in docs/rust/LLM_HANDOFF.md, and
+// is not a product feature: it is how one route at a time is moved out of this
+// program while every other route keeps working.
+func implementation(ctx context.Context, impl, bin, root string, log *slog.Logger) (*url.URL, func(), error) {
+	var none = func() {}
+	switch impl {
+	case "", "go":
+		if bin != "" {
+			return nil, none, errors.New("serve: --rust-bin means nothing without --impl=rust")
+		}
+		return nil, none, nil
+	case "rust":
+		if bin == "" {
+			return nil, none, errors.New("serve: --impl=rust needs --rust-bin=<path to the rust kite binary>")
+		}
+		base, stop, err := serve.StartImpl(ctx, bin, root, log)
+		if err != nil {
+			return nil, none, err
+		}
+		return base, stop, nil
+	default:
+		return nil, none, fmt.Errorf("serve: --impl=%q is neither go nor rust", impl)
+	}
 }
 
 // startHere creates a site in dir through the browser when dir is an empty

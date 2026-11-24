@@ -99,6 +99,11 @@ go test -count=1 -run Parity -v ./internal/cli/
 16. **[S6] 面向用户的那一层，契约是“浏览器看得见的东西”**：状态码、重定向目标、缓存头、Content-Type、正文字节。
     为了这个，允许把 Go 的 mux 副作用（`.../index.html` → 301 到 `./`）也抄过来——因为地址栏是用户看得见的；
     但目录列表这种没人链接、也没人看的东西，不一致就不管。
+17. **[S7] 被转发的响应必须原样到达**：用反向代理（`httputil.ReverseProxy`），不要用第二个 HTTP 客户端。
+    客户端会解码再编码，于是头顺序、头集合、正文分块、`Content-Length` 都会变，而这些恰好是浏览器看得见的东西。
+    同理，**子实现的端口由子实现自己报**，不靠两边约定一个固定端口。
+18. **[S7] 子进程的死法要跨平台**：Windows 没有信号，`CommandContext` 只杀直接子进程，
+    所以“父进程没了”只能靠 **stdin 管道 EOF** 告诉子进程。别指望 `defer`、别指望 SIGTERM。
 
 ---
 
@@ -115,8 +120,9 @@ rust/
       build.rs               把 web/dist 的文件表生成成 include_bytes!（编译期嵌入，与 go:embed 同理）
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
-      src/serve.rs           `kite serve --addr --port`，握手那行 `serving http://…`
+      src/serve.rs           `kite serve --addr --port --exit-with-stdin`，握手那行 `serving http://…`
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
+      src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；命中即 501、未命中 404、动词不对 405
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -126,6 +132,9 @@ rust/
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
 web/admin_parity_test.go    同样两个开关：逐路径比 admin（`make parity-web` 会先放一份假 dist 再比）
+internal/serve/impl.go      StartImpl：起 Rust 子进程、握手、stdin 管道、回收
+internal/serve/impl_parity_test.go  进程内比：flag 除了换人答 API 什么都不改 / 501 带请求原文 / 门还是 Go 的
+internal/cli/impl_e2e_test.go       真进程比：两个 `kite serve` 各占一个端口
 docs/rust/                   本文 + RETRO.md + reference/
 docs/design/rust-port.md     计划（v2）
 ```
@@ -164,9 +173,18 @@ parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help
 状态码 / Location / Cache-Control / Content-Type / 正文字节（RETRO S6）。
 现在卡在 API：admin 的每个按钮都打 `/api/v1/…`，那边还是 404。**“UI 一样”真正的门槛在那里。**
 
-**N3（R4 前置，3–5 天）**：`--impl` 骨架。
-- Go 侧 `kite serve --impl=rust --rust-bin=<path>`：只把 `/api/v1/...` 转发给 Rust 进程，其余照旧。
-- 这一条是"逐步替换"真正成立的地方；没有它，每个里程碑都只能整体切。
+**N3（R4 前置）—— 已完成（S7）：`--impl` 骨架。**
+`kite serve --impl=rust --rust-bin=<path>` 把 `/api/v1/…` 整体交给一个自己启动的 Rust 子进程，其余照旧：
+Go 仍是前门（会话、来源校验、错误形状都在它手里），Rust 现在能答的是「这条路由还没搬」——
+501 + `not ported yet: <METHOD> <PATH>`，把请求原文写进正文，正是这一点证明动词和路径穿过代理没变形（RETRO S7）。
+**注意 Go 的 mux 会先拦下 404/405**，所以 Rust 那两个分支从浏览器视角暂时是死代码；
+它们不是给今天的 Go 用的，是给 Rust 当前门那天用的。
+
+**N3.5 —— 搬第一个端点族（下一步）。**
+从只读、无认证的几族开始：`GET /api/v1/session`、`/settings`、`content` 列表。
+DTO 按 D12 从 `internal/api/openapi.go` 的 spec 生成，不手抄。
+每搬一族，就在 `api.rs` 里把那条从「501」换成真实现，且 **Go 侧要净删**（铁律 #13）；
+对拍方式不用改：`--impl=rust` 下两边都答，逐字节比。
 
 **N4**：`spec/golden/` 落地（生成器在 Go 侧，`make golden`），把 `kite build` 的产物与 `sqlite3 .dump` 一并纳入。**必须早于 R5**。
 
@@ -190,16 +208,22 @@ parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help
 | D12 | 11-24 | 以后的 DTO **从 spec 生成**（TS/OpenAPI → Rust 类型），不从 Go 结构体手抄 | 手抄 270 个字段必有遗漏，且遗漏不会报错；生成器至少会在 spec 变动时重跑 |
 | D13 | 11-24 | admin 的验收标准 = **浏览器能观测到的字节**（状态码/重定向/缓存头/正文） | 用户的标准是“UI 一样就行”；内部重写自由，反射面必须一样 |
 | D14 | 11-24 | “这台机器没有 Node”不是拒绝构建 admin 的理由：假 dist + 两个二进制就够了 | 真 admin 需要 pnpm；不拥有它就不能等它才能对拍 |
+| D15 | 11-24 | `--impl=rust` 换的是**整份 API**，不是端点级混编（没有任何“一部分走 Go 一部分走 Rust”） | 半个 API 会从两处读同一个项目，调用方看不出自己拿到的是哪一份；开关是一刀切，才可能逐字节对拍 |
+| D16 | 11-24 | 子实现的端口**由子实现自己报**（打印 `serving http://…`），不在两边约定固定端口 | 约定端口 = 两个进程同时跑就撞；操作系统给的端口是唯一没人占的 |
+| D17 | 11-24 | 子进程靠 **stdin EOF** 退出（`--exit-with-stdin`） | Windows 没有信号、`CommandContext` 只杀直接子进程；管道关闭是两个平台都成立的死亡通知 |
 
 ---
 
 ## 7. 未决问题
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
-2. **parity 的适用范围**：CLI 与 admin 已覆盖（S6）；API 响应（`X-Kite-Cache`、压缩协商）将在 `--impl` 骨架落地后跟。
-3. **`--impl` 是 Go 侧开关还是 Rust 侧开关**？建议 Go 侧（Go 仍是默认实现，谁在跑由它决定）。
+2. **parity 的适用范围**：CLI、admin、index 已覆盖（S3/S5/S6）；API 现在覆盖到「路由存在性」这一层（S7），
+   端点字节要等 N3.5 一族一族搬。
+3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
 6. **`-wal` 的归属**：turso 关闭时不 checkpoint（RETRO S2-6）。需要定一条：谁负责 checkpoint、什么时候 dump。
 7. **真 admin 在本机无法构建**（无 node/pnpm）。S6 证明的是“同一份 dist 两边发得一样”，不是“真 admin 能跑”。
    要验证后者，需要装 Node 或把 CI 的 `make web` 产物当 artefact 拿下来。
+8. **本机有一个与迁移无关的已知红**：`go test ./internal/render/img` 的 `TestAPictureIsTheSameOnEveryMachine`
+   （PNG 编码器摘要与本机 Go 版本不符，`fill to png made e970…, want 2bb6…`）。它没被本轮改动碰过，别去追。

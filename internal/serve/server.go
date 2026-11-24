@@ -116,6 +116,11 @@ type Options struct {
 	// studio shows what it found. Nil checks nothing.
 	Releases *latest.Checker
 
+	// APIUpstream, when set, is the implementation that answers the API's
+	// routes instead of this program. It is how the API is moved to Rust
+	// one command line at a time; see api.Options.Upstream.
+	APIUpstream *url.URL
+
 	Logger *slog.Logger
 }
 
@@ -388,11 +393,12 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.opts.Admin {
 		api.New(api.Options{
-			Site:    s.view,
-			Logger:  s.log,
-			Auth:    s.opts.Auth,
-			Setup:   s.setup,
-			Account: s.account,
+			Site:     s.view,
+			Logger:   s.log,
+			Auth:     s.opts.Auth,
+			Setup:    s.setup,
+			Account:  s.account,
+			Upstream: s.opts.APIUpstream,
 		}).Mount(mux)
 		mux.Handle(web.Path+"/", web.Handler())
 		mux.Handle(web.Path, http.RedirectHandler(web.Path+"/", http.StatusMovedPermanently))

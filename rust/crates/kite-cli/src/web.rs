@@ -142,7 +142,7 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
-fn not_built() -> Response {
+pub(crate) fn not_built() -> Response {
     (
         StatusCode::NOT_IMPLEMENTED,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -151,7 +151,7 @@ fn not_built() -> Response {
         .into_response()
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         [

@@ -6,6 +6,7 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+mod api;
 mod serve;
 mod version;
 mod web;

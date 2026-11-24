@@ -359,3 +359,62 @@ admin 的按钮全都会打 `/api/v1/...`，那些现在还是 404。**“UI 一
 - 目录请求（`/admin/assets/`）Go 会列出文件，Rust 把 SPA 页面返回。没有页面链接到目录，而且列目录本身就是不该有的行为——两边都不靠它对用户负责。
 - `Range` / `If-Modified-Since`：不可 seek 的嵌入文件两边都不支持 Range，也不做条件请求，所以一致。
 
+---
+
+## S7 · 2026-11-24 · 把 API 交出去（`--impl=rust`）
+
+S6 之后唯一的门槛是 API：admin 的每个按钮都打 `/api/v1/…`，那边全是 404。
+这一刀不写任何业务逻辑，只建两件事：**Rust 知道 API 有哪些路由**，**Go 能把整份 API 交给它**。
+
+### 两边的形状
+
+Rust（`crates/kite-cli/src/api.rs`）：从 Go 的 `routes()` 机械提取的 65 条（含 `GET /openapi.json`），
+`{name...}` 译成 axum 的 `{*name}`。命中即 501 `not ported yet: <METHOD> <PATH>`；
+未命中 404；动词不对 405。错误形状、`Content-Type`、`Cache-Control: no-store` 与 Go 的 `fail()` 一致。
+路由表是**手写的表**而不是把 handler 一个个注册进 `Router`：`handle(method, uri)` 里自己比对，
+因为只有这样才能把「没这条路由」和「不是这个动词」分成两个答案。
+
+Go（`internal/api`）：`Options.Upstream`。设置时 `routes()` 把每条路由的 handler 换成同一个转发函数——
+不是“一部分走 Go 一部分走 Rust”，而是一刀切（D15）。
+转发用 `httputil.ReverseProxy` 而不是第二份 HTTP 客户端：客户端会解码再编码，
+于是头顺序、头集合、分块、`Content-Length` 都会变，而这些正是浏览器看得见的东西（铁律 #17）。
+
+### 子进程
+
+`internal/serve/impl.go` 的 `StartImpl`：
+
+1. 起 `kite serve --addr 127.0.0.1 --port 0 --exit-with-stdin`，cwd = 项目根（以后读文件的 handler 要它）。
+2. 从 stdout 里读 `serving http://…` 拿端口（D16：端口由子进程报，不约定固定端口——同机两个进程撞端口是必现的，
+   而操作系统给的端口是唯一没人占的）。
+3. 把 `http://…/api/v1` 交给 `Options.Upstream`；反代 `Rewrite` 里 `SetURL` 拼前缀，`ErrorHandler` 回 502。
+
+孤儿进程：`exec.CommandContext` 只杀**直接**子进程，父进程被 `TerminateProcess` / `kill -9` 时连 `defer` 都不会跑。
+所以 Go 建一根管道当子进程的 stdin，Rust 的 `--exit-with-stdin` 读到 EOF 就退出（D17）。
+父进程怎么死的都不重要：操作系统会关那根管道。
+
+### 踩到的三个坑
+
+| 坑 | 现象 | 修 |
+|---|---|---|
+| `os.Pipe()` 返回 `(read, write)` | 我把写端当 stdin 传给子进程，子进程立刻 EOF 退出，Go 报 “stopped before it was listening: %!w(<nil>)” | 名字改成 `reads`/`writes`，父进程留写端、子进程拿读端 |
+| 临时目录先于服务器被删 | Windows 上目录被进程占着删不掉：`TempDir RemoveAll cleanup: ...being used by another process` | 测试自管目录 + 重试五秒；生产的修法是上面那根管道 |
+| 陈旧二进制（第二次） | 改完反代忘了重建 `bin/kite.exe`，E2E 报 `404 page not found` | `make parity` 的 `build` 前置就是为这个；手敲命令时先 build |
+
+### 三次反证，其中一次推翻了这个测试的立意
+
+1. 把 Rust 的 405 文案改一个字 → 测试**仍然绿**。原因：Go 的 mux 对「路径存在、动词不对」自己回 405，
+   根本不会转发。也就是说原来那个“两边一样”的测试比的是 **Go 对 Go**，一点用也没有。
+2. 于是重写立意，改成三件真事：
+   - **flag 除了“谁答 API”以外什么都不改**：404 / 405 / 非 API 路径 / admin 重定向，字节逐一相同；
+   - **被接管的路由必须是 Rust 的字节**：501 正文里带着 `METHOD PATH` 原文，路径拼错就立刻红；
+   - **门还是 Go 的**：有账号时未登录请求是 401，且正文里没有 `not ported`（证明它没走到 Rust）。
+3. 把 upstream 的 `/api/v1` 后缀去掉 → 三条 501 全变 404，红。恢复即绿。
+
+### 这一刀换来了什么、没换来什么
+
+换来：任何一条路由都能从 Go 换成 Rust，而其余 64 条照常工作；两个真进程（E2E）与进程内两条路都对拍了。
+没换来：**一个字节的真实 API 响应**。Rust 现在对所有路由说“还没搬”。
+另外，从浏览器视角 Rust 的 404/405 是死代码（Go 先拦），保留它是给 Rust 当前门那天用的。
+
+下一步是 N3.5：搬第一族只读端点，DTO 从 spec 生成（D12），每族都要求 Go 侧净删（铁律 #13）。
+

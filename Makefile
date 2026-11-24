@@ -146,6 +146,12 @@ parity: build rust-build
 		$(GO) test -count=1 -run 'TestTheRust' ./internal/index/
 	KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
 		$(GO) test -count=1 -run 'TestTheRust' ./web/
+	# The handover: one route at a time, the Go server may hand the API to the
+	# Rust binary and a caller must not be able to tell where a route lives.
+	KITE_GO_BIN=$(CURDIR)/bin/$(BINARY) KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
+		$(GO) test -count=1 -run 'TestTheRust|TestParity' ./internal/cli/
+	KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
+		$(GO) test -count=1 -run 'TestTheRust' ./internal/serve/
 
 # parity-web compares the admin as a browser sees it: status, redirect target,
 # cache headers, content type and body bytes, path by path. Both binaries embed

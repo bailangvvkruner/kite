@@ -9,6 +9,8 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 
 	"github.com/kite-plus/kite/internal/auth"
 	"github.com/kite-plus/kite/internal/setup"
@@ -37,6 +39,17 @@ type Options struct {
 	// studio. Nil leaves them as they are, and the endpoints that would
 	// change them answer that this server cannot.
 	Account *auth.Keeper
+
+	// Upstream answers this API's routes instead of this program.
+	//
+	// It exists for one reason: the API is being rewritten in Rust one route
+	// at a time, and a rewrite that lands all at once is a rewrite nobody can
+	// review. While it is set, this program keeps everything a caller cannot
+	// see it owns -- who is asking, the cross-origin check, the error shape --
+	// and hands the answer to the implementation that has it.
+	//
+	// Nil on every normal start.
+	Upstream *url.URL
 }
 
 // Server answers API requests.
@@ -46,6 +59,10 @@ type Server struct {
 	auth   *auth.Guard
 	setup  *setup.Flow
 	keeper *auth.Keeper
+
+	// forward is where a request goes when another implementation owns the
+	// handler. Nil is the normal case, and is read-only after New.
+	forward http.HandlerFunc
 }
 
 // Routes lists the endpoints this server registers, for tests that check the
@@ -72,7 +89,14 @@ func New(opts Options) *Server {
 		// exactly the one that would do as it was told.
 		guard = auth.New(nil)
 	}
-	return &Server{src: opts.Site, log: log, auth: guard, setup: opts.Setup, keeper: opts.Account}
+	return &Server{
+		src:     opts.Site,
+		log:     log,
+		auth:    guard,
+		setup:   opts.Setup,
+		keeper:  opts.Account,
+		forward: newForward(opts.Upstream, log),
+	}
 }
 
 // Handler returns the API's own routes, addressed without [Prefix].
@@ -162,7 +186,7 @@ type route struct {
 // from, so that an endpoint cannot exist without being described or be
 // described without existing.
 func (s *Server) routes() []route {
-	return []route{
+	routes := []route{
 		{http.MethodGet, OpenAPIPath, s.handleOpenAPI},
 		{http.MethodGet, "/setup", s.handleSetupState},
 		{http.MethodPost, "/setup", s.handleSetup},
@@ -230,4 +254,39 @@ func (s *Server) routes() []route {
 		{http.MethodDelete, "/previews/{token}", s.handleClosePreview},
 		{http.MethodGet, "/previews/{token}/{path...}", s.handlePreviewPage},
 	}
+
+	// Every route, or none: the flag is a switch between two implementations
+	// of the same API, not a mixer. A half-forwarded API would answer some
+	// requests from a project this one has loaded and the rest from one the
+	// other has, and a caller cannot tell which it got.
+	if s.forward != nil {
+		for i := range routes {
+			routes[i].Handler = s.forward
+		}
+	}
+	return routes
+}
+
+// newForward sends a request on to the implementation that owns the handler.
+//
+// A reverse proxy rather than a second client, so that an answer reaches the
+// caller as it was written -- status, headers, body -- instead of being decoded
+// and re-encoded by Go and differing in the places nobody looks.
+func newForward(upstream *url.URL, log *slog.Logger) http.HandlerFunc {
+	if upstream == nil {
+		return nil
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			// The upstream is addressed at the prefix, because the routes on
+			// this side are matched without it.
+			r.SetURL(upstream)
+			r.Out.Host = upstream.Host
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Error("upstream did not answer", "url", r.URL.String(), "err", err)
+			fail(w, http.StatusBadGateway, CodeInternal, "the implementation of this endpoint is not answering")
+		},
+	}
+	return proxy.ServeHTTP
 }

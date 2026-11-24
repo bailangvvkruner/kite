@@ -1382,6 +1382,7 @@ dependencies = [
  "axum",
  "clap",
  "kite-core",
+ "serde",
  "serde_json",
  "tokio",
 ]

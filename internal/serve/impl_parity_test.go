@@ -1,0 +1,144 @@
+package serve_test
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/kite-plus/kite/internal/auth"
+	"github.com/kite-plus/kite/internal/serve"
+)
+
+// The API is being rewritten in Rust one route at a time, and --impl=rust makes
+// this server hand it over to a Rust binary it starts itself. Two things are
+// worth proving about that arrangement, and neither of them is "the answers are
+// the same": the answers are deliberately not the same yet, because the Rust
+// side has nothing behind its routes.
+
+// Everything the Go side refuses on its own -- an unknown path, a verb a route
+// does not take -- is refused exactly as before, in the same bytes. The flag
+// has to change who answers the API and nothing else, or a bug in the handover
+// shows up as a 404 somewhere unrelated.
+func TestTheRustApiChangesNothingButWhoAnswers(t *testing.T) {
+	rust := rustImpl(t)
+
+	root := newProject(t, 1)
+	fromGo := newServer(t, root, serve.Options{Admin: true}).Handler()
+	fromRust := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
+
+	for _, ask := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/nope"},
+		{http.MethodGet, "/api/v1/contents/a/b/c"},
+		{http.MethodPost, "/api/v1/"},
+		// A route that exists under other verbs only: the mux answers 405
+		// here, before either implementation is involved.
+		{http.MethodPost, "/api/v1/site"},
+		{http.MethodGet, "/api/v1/auth/login"},
+		{http.MethodDelete, "/api/v1/contents"},
+		// A catch-all pattern, asked for the path above it.
+		{http.MethodGet, "/api/v1/previews/token"},
+		// Not the API at all.
+		{http.MethodGet, "/nope"},
+		{http.MethodGet, "/admin/index.html"},
+	} {
+		t.Run(ask.method+" "+ask.path, func(t *testing.T) {
+			want := call(t, fromGo, ask.method, ask.path, nil)
+			got := call(t, fromRust, ask.method, ask.path, nil)
+
+			if want.Code != got.Code {
+				t.Fatalf("status: without the flag %d, with it %d", want.Code, got.Code)
+			}
+			for _, header := range []string{"Content-Type", "Cache-Control", "Location"} {
+				if a, b := want.Header().Get(header), got.Header().Get(header); a != b {
+					t.Fatalf("%s: without the flag %q, with it %q", header, a, b)
+				}
+			}
+			if a, b := want.Body.String(), got.Body.String(); a != b {
+				t.Fatalf("body differs\n  without: %s\n  with:    %s", a, b)
+			}
+		})
+	}
+}
+
+// A route the Rust side has a name for but no handler behind says so, in as
+// many words -- and says which request it was, which is what proves the request
+// arrived whole: the prefix, the verb and the path all had to survive the hop.
+//
+// It is a 501 rather than a 404 so that the studio can tell "this server is
+// unfinished" from "your URL is wrong", and so that a half-finished migration
+// is never mistaken for a working one.
+func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
+	rust := rustImpl(t)
+	root := newProject(t, 1)
+	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
+
+	for _, ask := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/site"},
+		{http.MethodPut, "/api/v1/contents/post-00"},
+		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
+		{http.MethodPost, "/api/v1/themes"},
+	} {
+		t.Run(ask.method+" "+ask.path, func(t *testing.T) {
+			got := call(t, handler, ask.method, ask.path, nil)
+
+			if got.Code != http.StatusNotImplemented {
+				t.Fatalf("status: want %d, got %d", http.StatusNotImplemented, got.Code)
+			}
+			want := `{"error":{"code":"internal","message":"not ported yet: ` +
+				ask.method + " " + ask.path + `"}}` + "\n"
+			if body := got.Body.String(); body != want {
+				t.Fatalf("body\n  want: %s\n  got:  %s", want, body)
+			}
+		})
+	}
+}
+
+// The Go side keeps what a caller cannot see it owns: it decides who is asking
+// before anything is forwarded, so a route that has moved is not a way around
+// the door.
+func TestTheRustApiIsStillBehindTheGoDoor(t *testing.T) {
+	rust := rustImpl(t)
+	root := newProject(t, 1)
+
+	account, err := auth.SetPassword(root, "admin", "correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := newServer(t, root, serve.Options{
+		Admin: true, Auth: auth.New(account), APIUpstream: rust,
+	}).Handler()
+
+	got := call(t, handler, http.MethodGet, "/api/v1/site", nil)
+	if got.Code != http.StatusUnauthorized {
+		t.Fatalf("an unauthenticated caller got %d, want %d", got.Code, http.StatusUnauthorized)
+	}
+	if body := got.Body.String(); strings.Contains(body, "not ported") {
+		t.Fatalf("the request reached the rust implementation: %s", body)
+	}
+}
+
+// rustImpl starts the Rust implementation, or skips. It is a child process and
+// not a handler because the point is that the two are separate programs: a
+// shared handler would prove nothing about the way they talk.
+func rustImpl(t *testing.T) *url.URL {
+	t.Helper()
+	bin := os.Getenv("KITE_RUST_BIN")
+	if bin == "" {
+		t.Skip("set KITE_RUST_BIN=rust/target/debug/kite to compare implementations")
+	}
+	base, stop, err := serve.StartImpl(context.Background(), bin, t.TempDir(), quietLog())
+	if err != nil {
+		t.Fatalf("start the rust implementation: %v", err)
+	}
+	t.Cleanup(stop)
+	return base
+}
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
