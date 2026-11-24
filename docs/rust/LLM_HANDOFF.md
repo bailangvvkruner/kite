@@ -129,8 +129,13 @@ rust/
       src/dump.rs            规范化文本 dump（格式见 RETRO S3）+ 单元测试
       src/verify.rs          该不该重读的判断（RACY_WINDOW_NS 与 Go 的 racyWindow 必须一样）
       src/main.rs            `kite-index dump <db>`（clap；开发工具，不是产品面）
+    kite-site/              读一个项目（kite.yaml 起步）
+      src/config.rs          kite.yaml → 结构体：默认值 → 文件 → 环境 → normalize → validate
+      src/dump.rs            `kite-site-config v1` 文本（与 internal/config 的 dump 逐字节可比）
+      src/main.rs            `kite-site config <root>`（开发工具，不是产品面）
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
+internal/config/config_parity_test.go  对拍开关：KITE_RUST_SITE_BIN（含“两边都不收”的表）
 web/admin_parity_test.go    同样两个开关：逐路径比 admin（`make parity-web` 会先放一份假 dist 再比）
 internal/serve/impl.go      StartImpl：起 Rust 子进程、握手、stdin 管道、回收
 internal/serve/impl_parity_test.go  进程内比：flag 除了换人答 API 什么都不改 / 501 带请求原文 / 门还是 Go 的
@@ -180,7 +185,7 @@ Go 仍是前门（会话、来源校验、错误形状都在它手里），Rust 
 **注意 Go 的 mux 会先拦下 404/405**，所以 Rust 那两个分支从浏览器视角暂时是死代码；
 它们不是给今天的 Go 用的，是给 Rust 当前门那天用的。
 
-**N3.5 —— 为什么端点不能先搬，和接下来先搬什么（S8 调查结论）。**
+**N3.5 —— 端点搬不动，所以先搬项目。已完成第一步（S9）：`kite-site config`。**
 
 S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代码后发现这条路走不通：
 `internal/api/source.go` 的 `View` 是**一整个项目快照**（config、`content.Registry`、`content.Reader`、
@@ -188,17 +193,20 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 65 条路由里**没有一条**只依赖请求本身：连看起来最纯的 `POST /wordcount` 都要 `view.WordCount`（背后是整条渲染管线），
 `GET /site` 要 config + resolver，`GET /settings` 还要主题 manifest 自己声明的 schema。
 
-结论（D18）：**read model 先，端点后。** Rust 得先能自己回答“这个项目是什么”。
+结论（D18）：**read model 先，端点后。** 顺序按“能对拍的最小完整切片”切：
 
-第一步定为一个可对拍的最小完整切片：`kite-site dump <root>`——Rust 打开一个项目，输出规范化文本：
-`kite.yaml` 的生效值（site/build/theme/menus/plugins.enabled）、内容树里每一件（id/kind/路径/slug/status/时间/taxonomies/title）、
-以及内容类型表（`content.Registry`：每类的字段与模板）。Go 侧用 `site.Open` 的真实结果对拍——
-和 `serve_test.go` 用的是同一个入口，所以对拍的不是一个平行实现。
-
-这一步会立即撞上两个已知硬点：**YAML front matter**（没有等价 crate，需要 `serde_yaml` 或手写受限解析）
-和 **TOML 往返**（`toml_edit` 保注释）。两件都得在 dump 对拍的同时钉住，否则后面每一族端点都在编。
-
-再往后才是 `GET /api/v1/site`、`/settings`、`/contents` 一族，按 N3 的开关一条条换掉。
+- ✅ **第一步（S9）：`kite-site config <root>`。** `kite.yaml` 的**生效值**：默认值（含没写的那些）→
+  文件 → `KITE_*` 环境覆盖 → normalize → validate，输出 `kite-site-config v1` 的排序文本。
+  `internal/config/config_parity_test.go` 用 `config.Load` 的真实结果逐字节对拍，另有一张
+  “Go 不收的 Rust 也不许收”的表（17 个案例）。**故意不比**：`content.types[].fields`（那是 schema，
+  得先约定 schema 的编码）和三项校验（`apps.key` 要 minisign、`defaultCategory` 要 slugger、
+  `site.timezone` 要 tzdata）——见 `config.rs` 的 `KNOWN_GAPS`，它们只会**多拒绝**一个配置，
+  不会让一个被接受的配置 dump 出别的字节。
+  为什么浮点只打 `f*`：浮点的文字是 `strconv.FormatFloat` 的，Rust 侧要么重写 strconv，要么不比数字。
+- ⬜ **第二步：内容树 + front matter。** 每件的 id/kind/路径/slug/status/时间/taxonomies/title。
+  这一步才会撞上 **YAML front matter**（没有等价 crate）和 **TOML 往返**（`toml_edit` 保注释），
+  也是 `content.Registry`（内置 post/page + 站点声明的类型）第一次真正登场。
+- ⬜ **第三步**：`GET /api/v1/site`、`/settings`、`/contents` 一族，按 N3 的开关一条条换掉。
 
 **N4**：`spec/golden/` 落地（生成器在 Go 侧，`make golden`），把 `kite build` 的产物与 `sqlite3 .dump` 一并纳入。**必须早于 R5**。
 
@@ -226,13 +234,14 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 | D16 | 11-24 | 子实现的端口**由子实现自己报**（打印 `serving http://…`），不在两边约定固定端口 | 约定端口 = 两个进程同时跑就撞；操作系统给的端口是唯一没人占的 |
 | D17 | 11-24 | 子进程靠 **stdin EOF** 退出（`--exit-with-stdin`） | Windows 没有信号、`CommandContext` 只杀直接子进程；管道关闭是两个平台都成立的死亡通知 |
 | D18 | 11-24 | **read model 先于端点**：端点先搬的路走不通，因为每条路由都挂在整项目快照 `View` 上 | 连 `wordcount` 都要整条渲染链；先做 `kite-site dump` 把“项目是什么”变成可对拍的契约，再谈 `/api/v1/site` |
+| D19 | 11-24 | 对拍的顺序是**值 → 行为**：先比“解析/归一化之后是什么”，再比“拿它做了什么”（S9 是 config 的值，S7 之前是索引的行） | 值的差异能落在一行 diff 上；行为差异要跑一整个站点才知道。同一个理由也适用于浮点（只打 `f*`）和 schema（不进 v1） |
 
 ---
 
 ## 7. 未决问题
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
-2. **parity 的适用范围**：CLI、admin、index 已覆盖（S3/S5/S6）；API 现在覆盖到「路由存在性」这一层（S7），
+2. **parity 的适用范围**：CLI、admin、index、config 已覆盖（S3/S5/S6/S9）；API 现在覆盖到「路由存在性」这一层（S7），
    端点字节要等 N3.5 一族一族搬。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -242,3 +251,8 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
    要验证后者，需要装 Node 或把 CI 的 `make web` 产物当 artefact 拿下来。
 8. **本机有一个与迁移无关的已知红**：`go test ./internal/render/img` 的 `TestAPictureIsTheSameOnEveryMachine`
    （PNG 编码器摘要与本机 Go 版本不符，`fill to png made e970…, want 2bb6…`）。它没被本轮改动碰过，别去追。
+9. **`Cargo.lock` 在离线下改写过**：加 `serde_yaml` 时 cargo 把 `rand 0.8.8→0.8.6`、`rustix 1.1.6→1.1.5`
+   降级了，因为本地缓存里只有那两个版本。联网后要重新 `cargo update -p rand -p rustix` 再跑一遍全测，
+   这不是语义变更，但一个提交里的 lock 差异要能解释。
+10. **三项校验 Rust 侧还没做**（`apps.key` / `defaultCategory` / `site.timezone`）：现在只表现为
+   “Go 拒的 Rust 可能收”。这些校验只要上了，就必须和 Go 同一句话；在此之前不要把它们当作已迁移。

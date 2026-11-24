@@ -120,6 +120,7 @@ RUST     ?= cargo
 RUST_DIR ?= rust
 RUST_BIN ?= $(RUST_DIR)/target/release/kite
 RUST_INDEX_BIN ?= $(RUST_DIR)/target/release/kite-index
+RUST_SITE_BIN ?= $(RUST_DIR)/target/release/kite-site
 
 # The stamps are the same ones `build` passes through ldflags, so the two
 # binaries cannot differ merely by having been built at different times.
@@ -144,6 +145,8 @@ parity: build rust-build
 		$(GO) test -count=1 -run Parity ./internal/cli/
 	KITE_RUST_INDEX_BIN=$(CURDIR)/$(RUST_INDEX_BIN) \
 		$(GO) test -count=1 -run 'TestTheRust' ./internal/index/
+	KITE_RUST_SITE_BIN=$(CURDIR)/$(RUST_SITE_BIN) \
+		$(GO) test -count=1 -run 'TestTheRust' ./internal/config/
 	KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
 		$(GO) test -count=1 -run 'TestTheRust' ./web/
 	# The handover: one route at a time, the Go server may hand the API to the

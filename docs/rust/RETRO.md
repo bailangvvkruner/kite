@@ -447,3 +447,52 @@ S7 的开关到位后，下一步看似显然是“搬几个只读端点”。�
 
 这一条没有代码，只有结论；记在这里是因为“看似该搬到搬不动”本身就是迁移进度的一部分。
 
+---
+
+## S9 · 2026-11-24 · `kite-site config`：第一个“项目是什么”的值
+
+D18 说 read model 先。read model 的第一个可对拍切片选了 `kite.yaml`，因为它需要既不渲染也不建索引：
+输入一个文件，输出一组值，中间没有别的东西。
+
+实现：`crates/kite-site`（`config.rs` 解析 + `dump.rs` 渲染 + `main.rs` 一条 `config <root>`）。
+Rust 侧用 serde，不模拟 yaml.v3；但**顺序**必须一样：默认值 → 文件 → `KITE_*` 环境 → normalize → validate。
+`Default` 在这里不是全零，而是 `config.Default()` 的转写——这一点是整个切片的要点。
+
+Go 侧不做产品工具，只做测试：`internal/config/config_parity_test.go` 把 `config.Load` 的结果渲染成同一份文本。
+六组配置：只有标记文件、只写少数键、写满每个键（含嵌套 params、列表、Unicode、引号、多行 HTML）、
+声明自己的内容类型、两种简写（关键字一行 / 插件一个列表）、环境覆盖。
+另有一张 17 例的表只看一件事：**Go 不收的，Rust 也必须不收**（错误文字不比，那是文案）。
+
+### 第一次跑就红的那一行
+
+```
+  go:   "content.dir s\"content\""
+  rust: "content.dir s\"\""
+```
+
+`config.Default()` 里写着 `Content{Store: "file", Dir: "content"}`，我按全零写了 Rust 的 `Content::default()`。
+文件里**根本没有 `content` 这个键**，所以这个差异只会在默认值上出现。
+这正是“看起来一样”的对拍抓不到、而“逐字节比生效值”必抓的一类错误：
+如果只比项目写过的键，它永远不会红，而站点会在一个空的内容目录上建起来。
+
+### 三个决定不进 v1 的东西
+
+| 不进 | 为什么 | 代价 |
+|---|---|---|
+| `content.types[].fields` | 那是 schema 不是标量；比它就等于先约定 schema 的编码 | 声明类型的字段没有对拍，其它字段都对齐了 |
+| 浮点的文字 | 浮点打出来是 `strconv.FormatFloat` 的形状，Rust 不重写 strconv | 两边都打 `f*`：数字在不在可比，数字是多少不可比 |
+| 三项校验（`apps.key`/`defaultCategory`/`site.timezone`） | 要 minisign、slugger、tzdata | 只可能“Go 拒的 Rust 收”，不会让一个被接受的配置 dump 出别的字节 |
+
+三件都写进了代码里的 `KNOWN_GAPS` 和 HANDOFF §7，不让它们变成“已迁移”的错觉。
+
+### 换来了什么、没换什么
+
+换来：`kite.yaml` 的默认值/归一化/校验第一次有了双实现，且默认值已被证明能对错。
+这是 `/api/v1/settings` 和 `/api/v1/site` 的前半份答案，也是 `kite build` 的前半份输入。
+
+没换：**Go 一行没删**。这一层是准备，不是迁移；铁律 #13 的账要在搬端点时还。
+同样没换：内容树、front matter、类型注册表——那些是下一个切片，也是 TOML/YAML 两个硬点真正落地的地方。
+
+另：`site.Open` 里只有 `config.Load` 这一块被复用了，`theme`、`plugin`、`publisher` 都还在原地。
+下次不要因为“config 已经通了”就以为“项目已经通了”。
+

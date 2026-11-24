@@ -1,0 +1,18 @@
+[package]
+name = "kite-site"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "kite_site"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kite-site"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_yaml = "0.9"
