@@ -8,6 +8,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 mod api;
 mod auth;
+mod content_types;
 mod contents;
 mod db;
 mod project;
@@ -17,6 +18,7 @@ mod serve;
 mod setup;
 mod site;
 mod taxonomies;
+mod theme;
 mod url;
 mod version;
 mod web;

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/kite-plus/kite/internal/config"
+	"github.com/kite-plus/kite/internal/schema"
 )
 
 // kite.yaml is the first thing the Rust implementation can resolve on its own:
@@ -162,6 +163,51 @@ func TestTheRustConfigIsTheSameConfig(t *testing.T) {
 				"      taxonomies: [stack]",
 				"      order: weight",
 				"      feed: true",
+				"      fields:",
+				"        - key: summary",
+				"          type: text",
+				"          label: Summary",
+				"          help: One line, in the listing.",
+				"          placeholder: What is it?",
+				"          required: true",
+				"        - key: stars",
+				"          type: number",
+				"          min: 1",
+				"          max: 5",
+				"          step: 0.5",
+				"          default: 3",
+				"        - key: pinned",
+				"          type: boolean",
+				"          default: false",
+				"        - key: level",
+				"          type: select",
+				"          options:",
+				"            - {value: low, label: Low}",
+				"            - value: high",
+				"              label: High",
+				"        - key: links",
+				"          type: repeat",
+				"          fields:",
+				"            - key: url",
+				"              type: url",
+				"        - key: meta",
+				"          type: group",
+				"          fields:",
+				"            - key: note",
+				"              type: string",
+				"              showIf:",
+				"                pinned: true",
+				"        - key: look",
+				"          type: section",
+				"          label: Look",
+				"          preview: post",
+				"          fields:",
+				"            - key: accent",
+				"              type: color",
+				"              default: \"#7d5c3c\"",
+				"            - key: snippet",
+				"              type: code",
+				"              language: rust",
 				"    - kind: book",
 				"      label: Books",
 				"",
@@ -177,10 +223,10 @@ func TestTheRustConfigIsTheSameConfig(t *testing.T) {
 			name: "environment-overrides",
 			yaml: "site:\n  title: From File\n  baseURL: https://file.test/\nbuild:\n  pageSize: 7\n",
 			env: map[string]string{
-				"KITE_SITE_TITLE":    "From Environment",
-				"KITE_SITE_BASEURL":  "https://env.test/blog/",
+				"KITE_SITE_TITLE":     "From Environment",
+				"KITE_SITE_BASEURL":   "https://env.test/blog/",
 				"KITE_BUILD_PAGESIZE": "33",
-				"KITE_THEME":         "env-theme",
+				"KITE_THEME":          "env-theme",
 			},
 		},
 	} {
@@ -353,8 +399,7 @@ func dumpConfig(c *config.Config) string {
 		for j, term := range declared.Taxonomies {
 			str(fmt.Sprintf("%s.taxonomies[%d]", at, j), term)
 		}
-		// fields is a schema, not a map of scalars; the Rust half leaves it out
-		// too, for the same reason.
+		dumpSchema(&lines, at+".fields", declared.Fields)
 	}
 
 	add("markdown.hardWraps", encodeConfigBool(c.Markdown.HardWraps))
@@ -398,7 +443,46 @@ func dumpConfig(c *config.Config) string {
 	dumpAnyMap(&lines, "theme.settings", c.Theme.Settings)
 
 	sort.Strings(lines)
-	return "kite-site-config v1\n" + strings.Join(lines, "\n") + "\n"
+	return "kite-site-config v2\n" + strings.Join(lines, "\n") + "\n"
+}
+
+// dumpSchema renders a field schema, nested ones included, in the shape the Rust
+// side does. A schema stays an ordered list: the studio draws its form in this
+// order, so a map of keys would lose the half of the contract a form is.
+func dumpSchema(lines *[]string, path string, s schema.Schema) {
+	add := func(path, token string) { *lines = append(*lines, path+" "+token) }
+	str := func(path, v string) { add(path, encodeConfigText(v)) }
+	for i, f := range s {
+		at := fmt.Sprintf("%s[%d]", path, i)
+		str(at+".key", f.Key)
+		str(at+".type", string(f.Type))
+		str(at+".label", f.Label)
+		str(at+".help", f.Help)
+		if f.Default == nil {
+			add(at+".default", "~")
+		} else {
+			dumpAny(lines, at+".default", f.Default)
+		}
+		add(at+".required", encodeConfigBool(f.Required))
+		str(at+".placeholder", f.Placeholder)
+		for j, o := range f.Options {
+			str(fmt.Sprintf("%s.options[%d].value", at, j), o.Value)
+			str(fmt.Sprintf("%s.options[%d].label", at, j), o.Label)
+		}
+		// A bound prints as present or absent: its digits are Go's float format,
+		// which the Rust side does not reproduce (see dumpAny).
+		for name, bound := range map[string]*float64{"min": f.Min, "max": f.Max, "step": f.Step} {
+			if bound == nil {
+				add(at+"."+name, "~")
+				continue
+			}
+			add(at+"."+name, "f*")
+		}
+		str(at+".language", f.Language)
+		str(at+".preview", f.Preview)
+		dumpAnyMap(lines, at+".showIf", f.ShowIf)
+		dumpSchema(lines, at+".fields", f.Fields)
+	}
 }
 
 func dumpMenu(lines *[]string, path string, entries []config.MenuEntry) {

@@ -183,6 +183,7 @@ mod tests {
             layout: Layout::Bundle,
             taxonomies: vec!["tags".to_owned()],
             route: "/posts/:slug".to_owned(),
+            ..Kind::default()
         }
     }
 
@@ -193,6 +194,7 @@ mod tests {
             layout: Layout::Single,
             taxonomies: Vec::new(),
             route: "/:slug".to_owned(),
+            ..Kind::default()
         }
     }
 

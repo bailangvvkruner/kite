@@ -11,6 +11,7 @@ use std::sync::Arc;
 use kite_site::config;
 use kite_site::types;
 
+use crate::theme;
 use crate::url::Resolver;
 
 /// Where the derived index lives, relative to the project root. The Go side's
@@ -28,6 +29,10 @@ pub struct Project {
     /// `/site` counts each one, so the order here is the order of that answer.
     pub kinds: Vec<types::Kind>,
     pub resolver: Resolver,
+    /// The theme the site names, as its `theme.yaml` describes it. Read once,
+    /// with the config: the studio asks it for the layouts a kind may choose,
+    /// and the identity of a server does not change under a request.
+    pub theme: theme::Manifest,
 }
 
 impl Project {
@@ -38,11 +43,14 @@ impl Project {
             .map_err(|err| err.context(format!("read the project in {}", root.display())))?;
         let kinds = types::kinds(&config);
         let resolver = Resolver::new(&config, &kinds);
+        let theme =
+            theme::open(root, &config.theme.name).map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(Arc::new(Self {
             root: root.to_path_buf(),
             config,
             kinds,
             resolver,
+            theme,
         }))
     }
 

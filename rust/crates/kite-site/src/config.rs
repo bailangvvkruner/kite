@@ -18,7 +18,9 @@ use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::Serialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 
 /// The file that marks a project root.
 pub const NAME: &str = "kite.yaml";
@@ -103,6 +105,55 @@ impl<'de> Deserialize<'de> for Any {
             }
         }
         d.deserialize_any(V)
+    }
+}
+
+impl Serialize for Any {
+    /// Writes the value as JSON, the way `encoding/json` writes a
+    /// `map[string]any`.
+    ///
+    /// The one place this is not just `serde_json`'s own mind: a whole number
+    /// stays a whole number. Go marshals `float64(1)` as `1`, while a JSON
+    /// writer that is handed a float writes `1.0`, and a theme's `min: 1` would
+    /// arrive at the studio as a different value than the one the Go side sends.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Any::Null => serializer.serialize_none(),
+            Any::Bool(value) => serializer.serialize_bool(*value),
+            Any::Int(value) => serializer.serialize_i64(*value),
+            Any::Float(value) => crate::config::go_f64(*value, serializer),
+            Any::Str(value) => serializer.serialize_str(value),
+            Any::Seq(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Any::Map(values) => {
+                let mut map = serializer.serialize_map(Some(values.len()))?;
+                for (key, value) in values {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+/// Writes a `float64` the way `encoding/json` writes it: a whole number has no
+/// fractional part, so `1` does not arrive as `1.0`.
+///
+/// The reason it matters: two implementations writing the same value in two
+/// spellings is exactly what a client that diffs two answers cannot see past.
+/// The one case this does not reproduce is Go's exponent spelling (`1e+21`) for
+/// magnitudes no form field should ever hold.
+pub(crate) fn go_f64<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    /// The largest magnitude where an `f64` names every integer exactly.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    match (value.fract() == 0.0 && value.abs() < EXACT).then_some(value as i64) {
+        Some(whole) => serializer.serialize_i64(whole),
+        None => serializer.serialize_f64(value),
     }
 }
 
@@ -200,7 +251,10 @@ pub struct Type {
     pub route: String,
     pub layout: String,
     pub taxonomies: Vec<String>,
-    pub fields: BTreeMap<String, Any>,
+    /// The fields the studio's form is generated from, in declaration order.
+    /// A schema, not a map: two fields may share a key prefix and the order is
+    /// what the form is drawn in.
+    pub fields: crate::schema::Schema,
     pub order: String,
     pub feed: bool,
 }

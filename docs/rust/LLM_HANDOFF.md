@@ -20,7 +20,8 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 / §5.6 / §5.7，未决看 §7。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.11（S11→S17），未决看 §7。
+> 一句话现状（S17 结束）：`--impl=rust` 下 API 已逐字节搬了八条读，e2e **15 红 / 3 绿**（仍是写路径与认证拖着）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -121,6 +122,13 @@ go test -count=1 -run Parity -v ./internal/cli/
     同理，**子实现的端口由子实现自己报**，不靠两边约定一个固定端口。
 18. **[S7] 子进程的死法要跨平台**：Windows 没有信号，`CommandContext` 只杀直接子进程，
     所以“父进程没了”只能靠 **stdin 管道 EOF** 告诉子进程。别指望 `defer`、别指望 SIGTERM。
+19. **[S17] JSON 里的浮点是文字，不是值**：Go 的 `encoding/json` 把 `float64(1)` 写成 `1`，
+    Rust 的 serde 写成 `1.0`。两边读得懂不等于契约对上了——**任何会出去的数字都要走 `config::go_f64`**
+    （整值且在 2^53 内就用整数形态）。例外：比它的“存在性”已足够时（dump 的 `min/max/step`），就别去比数字。
+20. **[S17] 写进仓库的文本不要用 PowerShell 生产**：`Set-Content -Encoding utf8` 会带 BOM
+    （`EF BB BF`），`-NoNewline` 也拦不住。serde_yaml 会因为 BOM 报一个看起来无关的错误
+    （“more than one document”）；git commit message 会把 BOM 写进标题（`git log` 前多一个不可见字符）。
+    **一律用 write 编辑工具落盘**。
 
 ---
 
@@ -149,6 +157,8 @@ rust/
       src/setup.rs           `GET /setup`：本实现恒「不需要首跑」
       src/auth.rs            账号与它签的会话：`.kite/secrets/account.json` 或 `KITE_ADMIN_*`、argon2id PHC 形状、HMAC 验签、`GET /auth/session`
       src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
+      src/content_types.rs   `GET /content-types`：注册表 + 主题 layouts + 站点自己的“未分类”词
+      src/theme.rs           读一个主题的描述符（`theme.yaml`）：内嵌默认主题共用仓库那一份，别的不回落
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -157,7 +167,9 @@ rust/
       src/main.rs            `kite-index dump <db>`（clap；开发工具，不是产品面）
     kite-site/              读一个项目（kite.yaml 起步）
       src/config.rs          kite.yaml → 结构体：默认值 → 文件 → 环境 → normalize → validate
-      src/dump.rs            `kite-site-config v1` 文本（与 internal/config 的 dump 逐字节可比）
+      src/schema.rs          字段 schema：14 种字段类型、校验规则、coding 形状（= internal/schema）
+      src/types.rs           内建 post/page + 声明出来的 kind
+      src/dump.rs            `kite-site-config v2` 文本（与 internal/config 的 dump 逐字节可比）
       src/main.rs            `kite-site config <root>`（开发工具，不是产品面）
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
@@ -238,7 +250,8 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   Go 的 yaml.v3 已把它变成 `time.Time`，Rust 只看到文本——dock 上分别打 `t<unix>` 与 `s"…"`，
   目前没有 fixture 踩它，是**已知未覆盖的一格**。TOML front matter 是 **Rust 侧明确拒绝**（`frontmatter.rs` 直接报错），
   不是忘了做；理由与下一步见 RETRO S10。
-- ⬜ **第二步下半：写 + TOML + 主题声明的内容类型落盘。** 读已经通了，写（`content.Writer`）还没开工；
+- 🟡 **第二步下半（S17 完成一半）：`content.types[].fields` 能读了。** `kite-site/src/schema.rs` 整套
+  （decode / encode / validate）+ dump 升 v2 把它渲染进去——S9 故意跳过的那格已销账。**写**（`content.Writer`）仍未开工；
   TOML front matter（`+++`）在 Go 侧是支持的，`toml_edit` 能保注释地改写——这是真正需要它的地方。
 - ✅ **第三步第一条（S12）：`GET /api/v1/contents/{id}`。** 见 §5.6。索引库用 turso 异步读，
   答案与 Go 逐字节相同（`internal/serve/contents_parity_test.go`）。
@@ -254,9 +267,15 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 - ✅ **第三步第五条（S16）：`GET /api/v1/taxonomies`。** 见 §5.10。名字从 registry 来（声明了但没人用的也列、`terms:0`），
   数字从索引来（**distinct slug**，不是行数），URL 走与条目同一个 `finish`（base path / locale / urlStyle，`TermSlug` 折叠）。
   五条读里最小的一条，也是唯一不需要主题、不需要 schema 的一条。
-  **下一片是 `/content-types`**：它要 `content.types[].fields` 的编码（S9 故意跳过的那格）和主题 layouts（R5），
-  是这五条里最重的一条；之后才是 `/account`、`/publish`、`/settings`。
-  再之后：写路径（`PUT/POST/DELETE`）→ `/auth/login` 与 `POST /setup`（那时才需要重新评估 D29 与 D36）→ `/preview` → 媒体。
+- ✅ **第三步第六条（S17）：`GET /api/v1/content-types`。** 见 §5.11。五条里最重的一条：
+  补上了 `content.types[].fields` 的编码（`kite-site/src/schema.rs`，dump 升 v2）与主题 layouts（`kite-cli/src/theme.rs`）。
+  e2e **16 红 / 2 绿 → 15 红 / 3 绿**，转绿的是 `editor.spec.ts:153`（编辑器读类型才能画表单，但不写盘）。
+  **下一片是 `/settings`**：主题 manifest 自己声明的 schema，`theme.rs` 已经铺了一半路；之后 `/account`（keeper）→ `/publish`（Publisher/git）。
+  再之后：写路径（`PUT/POST/DELETE /contents`）→ `/auth/login` 与 `POST /setup`（那时才需要重新评估 D29 与 D36）→ `/preview` → 媒体。
+
+**剩下 501 的全量清单**（S17 的 trace 里数出来的，比手写目录可靠）：`/settings`、`/account`、`/publish`、
+`/taxonomies/{t}/terms`（词的详情）、`/wordcount`、`/contents` 的 POST/DELETE、`/contents/{id}` 的 PUT、
+`/contents/{id}/media`。前五条是“读也还没搬”，后三条是“写路径”。
 
 **第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
 上面三步都是“把项目读出来”，下面每一族端点要的是“把索引库查出来”。具体门槛：
@@ -589,6 +608,65 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 
 ---
 
+## 5.11 S17：`GET /api/v1/content-types` —— 五条读里最重的一条
+
+前四条读全是“把已经存在的东西搬出去”：config 里有什么、存储里有什么、锁里有什么。
+这一条不一样：它答的是**一个站能写什么**，而那个答案多半不在 `kite.yaml` 里，在两个别处——
+字段 schema（一侧是 `internal/schema` 的 14 种类型与一套校验，另一侧是一个表单要用的每个提示）
+和主题的 layouts（一个主题说“我给这类内容又多一种摆法”，而那个摆法得真有模板）。
+
+**做了什么**
+
+- **`kite-site/src/schema.rs`（新，~700 行含 8 个单测）**：`Field`（`type` 是 YAML 的键名，Rust 字段叫 `kind`，
+  `serde(rename)` 把两侧接住）、`Choice`、`Schema = Vec<Field>`；14 种类型常量 + `KNOWN`/`NESTING`/`PREVIEW_PAGES`；
+  `validate()` 镜像 Go 的规则（key 必填唯一——section 与它所在那一层共键、group/repeat 另起一层；section 只能顶层、
+  必须带嵌套、`preview` 只能是四个页之一、不得有 `default`/`required`；`select`/`multiselect` 必须带 `options`；
+  嵌套必有 `fields`、非嵌套不得有），以及 `Field::check`（boolean / number min·max / select / color / url / date / group / repeat）。
+- **`kite-site/src/config.rs`**：给 `Any` 写了一个 `Serialize`（按 `encoding/json` 的写法；**整值浮点写成整数**），
+  并把 `Type.fields` 从 `BTreeMap<String, Any>` 改成 `schema::Schema`——§7-25 的地雷拆了。
+- **`kite-site/src/types.rs`**：`Kind` 长出 label/dir/route/layout/taxonomies/sortable/fields/feed；
+  内建 post（`description`/`cover`/`pinned: false`、feed true、三项可排）与 page（`description`/`menu_weight`、
+  两项可排、feed false）；声明出来的 kind 取默认值（label 默认 = kind、layout 默认 bundle）。
+- **dump 升 v2（两边同改）**：`content.types[i].fields[j]` 逐字段一个索引块（key/type/label/help/default/required/
+  placeholder/options[]/min·max·step/language/preview/showIf/fields 递归）。**min/max/step 只打“有没有”**（`f*` 或 `~`）：
+  数字本身是 Go `strconv.FormatFloat` 的文字，Rust 不复习它；存在性已足够钉住“这个字段有没有边界”。
+- **`kite-cli/src/theme.rs`（新）**：读主题描述符——`name`/`version`/`apiVersion`/`title`/`description`/`layouts[]`；
+  空名字或 `default` 走内嵌那份（`include_str!("../../../../themes/default/theme.yaml")`，**与 Go 的 `go:embed` 共用仓库唯一一份**）；
+  别的名字读 `themes/<name>/theme.yaml`，**缺失就是错误，不回落默认**（同 Go `loadTheme`）。
+- **`kite-cli/src/content_types.rs`（新）**：注册表 + 主题 layouts + 站点自己的“未分类”词（`new_terms` 只给带 `categories` 的 kind）。
+  layout 的 label 空则用 name（一个只写了 `name: wide` 的主题在菜单里就是 `wide`）。
+- **对拍**（`internal/serve/content_types_parity_test.go`，五个测试）：内建 post/page 全字节、声明 kind 的富 schema 原样过、
+  主题 paper 的 layouts（只给 page 的 `links` 不出现于 post、无 label 的 `wide` 用名字）、`zh-CN` 下 `new_terms`=[未分类]。
+  另加 config 对拍的 dump v2 fields 集（`declared-types` fixture 含 section/group/repeat/options/showIf）。
+
+**三个反证**（每个都先红后绿）
+
+| 改什么 | 红在哪 | 说明 |
+|---|---|---|
+| `required` 的 omitempty 反了 | 内建 post 多出三个 `"required":false` | 空值省略是契约：客户端不写 `required` 就是不需要 |
+| `Layout::for_type` 恒真 | post 多出 `links` layout | 空 `types` 才是“所有类”；写了一个 kind 就只属于它 |
+| `new_category` 写死 `"en"` | `zh-CN` 站答 `Uncategorized` | “未分类”是站点自己的词，不是常量 |
+
+**两个只有跑起来才看得见的坑**
+
+1. **`min: 1` 变成了 `1.0`**。`f64` 的 serde 默认写法带小数点，而 Go 的 `encoding/json` 把 `float64(1)` 写成 `1`。
+   修法不是“把 1.0 截成 1”这种特例，而是给整个模块一个写法：`config::go_f64`（整值且在 2^53 内就用整数形态），
+   `Any::Float` 与 `Field.min/max/step` 共用它。这是 S16 那张“对拍不能只对字节”的反面：两侧都读得剾，但字节不同就不算一样。
+2. **主题声明了一个没有模板的 layout，Go 直接不让站点打开**（`theme offers layout "wide" to every type but has no layouts/wide.html`）。
+   这条检查在 Rust 侧**没做**（见 §7-27）：它属于“主题能不能用”，而不是“这个端点答什么”。
+   今天无害：`--impl=rust` 时项目仍然先被 Go 打开，拒绝依旧发生；但 Rust 独自开门那天必须补上。
+
+**e2e 第六次归因**
+
+**16 红 / 2 绿 → 15 红 / 3 绿**（43.9s）。这是第一次能从红数上看出单个屏幕的进展，
+而且转绿的那条正好是“只读”的：`editor.spec.ts:153 › ctrl or cmd and b make text bold and leave the sidebar alone`
+（编辑器先读 `/content-types` 才能画字段表单，但不写盘）。trace 里 `/content-types` 的 501 **消失**，
+剩下的 501 全部数出来是：`/settings`、`/account`、`/publish`、`/taxonomies/{t}/terms`、`/wordcount`、
+`/contents`（POST/DELETE）、`/contents/{id}`（PUT）、`/contents/{id}/media`。
+**两条读比想的便宜**：`/wordcount` 与 `/taxonomies/{t}/terms` 都不需要主题也不写盘，只是以前没进清单。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -631,6 +709,12 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 | D36 | 11-24 | 明文 `KITE_ADMIN_PASSWORD` 下**两边的会话互不相认**（各自随机盐），`KITE_ADMIN_PASSWORD_HASH` 形态没这个问题 | 盐必须随机；要兼容就得共享一个固定盐，那是把安全换成方便。今天不痛（登录还没搬），搬完登录必须重评 |
 | D37 | 11-25 | 不分页的列表也走同一个 `wire::List<T>`，用 `List::whole(items)` 造：`has_more` **恒出现**，`next_cursor` 省略 | Go 的 `List[T]` 就是泛型，`HasMore` 没有 `omitempty`。客户端不该为两种列表写两个读法；`/taxonomies`、`/content-types` 是声明出来的集合，本来也没有下一页 |
 | D38 | 11-25 | `/taxonomies` 的 `terms` 是 **distinct slug 的个数**，不是行数 | 词的地址（slug）不是词的写法：`Go` 和 `go` 是一个词，词表里只画一行。反证过：去掉 `DISTINCT` 后 fixture 上 `tags` 从 2 变 6 |
+| D39 | 11-25 | 字段 schema 的 dump 升到 **v2**，且 `min`/`max`/`step` 只打**存在性**（`f*`/`~`），不打数字 | 那个数字的文字是 Go `strconv.FormatFloat` 的；Rust 要么复习它就是比数字本身更重要，要么不比。存在性已足够钉住“这个字段有没有边界”，而 `default`（可能真是数字）走 `dumpAny` 全量 |
+| D40 | 11-25 | 表单写进 `kite.yaml` 的字段 schema **先校验再收**（与 Go 同规则、比读取时更严） | 读取时静默忽略一个错字段，会在前端表现为“表单丢了一行”——那是最难查的一类问题。写的时候拒，错误就在手边 |
+| D41 | 11-25 | Rust 只搬主题的**描述符**（`theme.yaml`），词包（packs/翻译）不搬 | 翻译只影响 label 文字；未翻译的 label 按主题原文答。搬词包需要主题 FS 的整套布局语义（R5），而 `/content-types` 不需要那里面的任何东西 |
+| D42 | 11-25 | 内嵌默认主题用 `include_str!("../../../../themes/default/theme.yaml")`，**与 Go 的 `go:embed` 共用仓库那一份** | 两份 `theme.yaml` 就是两个契约；共一份时“无主题的站两边必同答”，而且改主题的人不会忘改第二处 |
+| D43 | 11-25 | `Any` 的 `Serialize` 把整值浮点写成整数（`go_f64`，整值且在 2^53 内） | Go 的 `encoding/json` 把 `float64(1)` 写成 `1`，主题里的 `min: 1` 不能在 studio 里变成 `1.0`；刚刚 S17 对拍就红在这里 |
+| D44 | 11-25 | 主题缺失/坏 manifest = **打开项目失败**，不回落默认 | 同 Go 的 `loadTheme`：一个站写了一个不存在的主题名，静默地换成默认主题就是“看着能开、实际不是你的站” |
 
 ---
 
@@ -638,10 +722,10 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 七条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
-   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`）。其余端点字节要一条一条搬，且**单位是屏幕**：
+   API 覆盖到「路由存在性」（S7）+ 八条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`）。其余端点字节要一条一条搬，且**单位是屏幕**：
    /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾、§5.10），
-   剩下 `/content-types`（最重：schema + 主题 layouts）、`/account`、`/publish`、`/settings`。
+   剩下 `/settings`、`/account`、`/publish` 三条大件（加上 S17 数出来的 `/wordcount`、`/taxonomies/{t}/terms` 两条小件）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -693,7 +777,20 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
     只会**多拒**一个我们自己写的文件，今天不可能发生；但若拿一个手改过的账号文件去试，两边会一个开机一个不开。
 24. **会话只验了「签名/过期/用户」，没验 `nonce` 与 `remember`**：Go 的 claims 里还有 `n`/`r`，`/auth/session` 不用它们，
     所以 Rust 直接忽略。但搬 `/auth/login` 时必须把两个字段**铸造**出来（并且逐字节同形），否则 Go 的 `Parse` 在别的路线上就会对不上。
-25. **`content.types[].fields` 两边形状不一致（S16 发现）**：Rust 的 `config::Type.fields` 是 `BTreeMap<String, Any>`，
-    Go 的是 `schema.Schema`（一个字段数组）。**声明了 fields 的站点今天 Rust 读不进去**，而 config 对拍看不见
-    （`dump.rs` 开头就写了“故意不渲染这一格”）。搬 `/content-types` 前必须先建 `schema::Field`（decode/encode/validate）
-    并把 dump 的 HEADER 升到 v2 把 fields 渲染进去。
+25. ~~`content.types[].fields` 两边形状不一致~~ → **已销（S17）**：`schema::Schema` 建好，dump 升 v2 并把它渲染进去，
+    两侧对拍绿。顺手解决了它下面那颗雷：空的 `default`、`required: false`、`showIf` 的形状现在都有对拍盯着。
+26. **`/wordcount` 与 `/taxonomies/{t}/terms` 以前不在清单里**（S17 从 trace 里数出来）：
+    它们都在编辑器那一屏上并行发出。两者都不需要主题也不写盘，是搬完 `/settings` 后最便宜的两块；
+    词的详情端点还带着 S16 留下的 `CountTerms.variants` 未搬（词页要的“几个写法”）。
+27. **主题 layout 的“有没有模板”Rust 侧不查**（S17）：Go 的 `theme.Load` 会因
+    `offers layout "wide" to every type but has no layouts/wide.html` 而不让站点打开，Rust 只看 manifest。
+    今天无害（D29：项目总得被 Go 先打开一次），但**Rust 独自开门那天必须补**；内嵌默认主题的模板在 Go 二进制里，
+    真要查得先把整个 `themes/default/` 嵌进 Rust（`include_bytes!` 没有 glob，得 build.rs 生成文件表，同 `web.rs`）。
+28. **主题词包（packs/翻译）没搬**（D41）：主题里声明的 label 翻译在 Rust 侧答原文。
+    今天没有站点用词包，但这意味着“主题切换后同一个字段的中文名”在两边会不一样。搬 `/settings` 时要重看一眼。
+29. **Go `dumpSchema` 的 min/max/step 走 map 迭代**（未验证假设）：`internal/config/config_parity_test.go` 里
+    `range map[string]*float64` 的顺序是随机的，若一个字段同时声明了多个边界，dump 行序会抖。
+    Rust 侧是 `push` 后按行排序，所以**单次全绿不能排除 flake**；若复跑偶红，先看这里。
+30. **`include_str!` 的相对路径只在 workspace 里成立**（未验证假设）：`kite-cli/src/theme.rs` 用
+    `../../../../themes/default/theme.yaml` 拿到仓库那一份；把 crate 单独拷出去构建会失败。
+    与 `kite-index` 吃 `internal/index/schema.sql` 是同一类依赖，写法一致，但建构契约要写进 README。

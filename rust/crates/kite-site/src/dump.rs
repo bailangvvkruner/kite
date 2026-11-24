@@ -4,17 +4,24 @@
 //! sorted so that a disagreement lands on a line number. The Go half is
 //! `internal/config/config_parity_test.go`.
 //!
-//! What is deliberately *not* rendered: `content.types[].fields`. A declared
-//! type's fields are a schema, not a map of scalars, and comparing them means
-//! agreeing on a schema encoding first. Everything else in the file is here,
-//! including the values nobody wrote — the defaults are half the contract.
+//! A declared type's `fields` are rendered too, at `v2`. A schema is not a map
+//! of scalars — it has an order, which a map cannot hold and a form must keep —
+//! so it gets a shape of its own: one indexed block per field, nested schemas
+//! beneath their parent. Comparing it is what keeps the studio's form the same
+//! on both sides.
+//!
+//! Floats — `min`, `max`, `step`, and any float default — print as `f*` or `~`,
+//! presence rather than digits, for the reason given at [`Writer::any_value`].
+//! Everything else in the file is here, including the values nobody wrote: the
+//! defaults are half the contract.
 
 use std::collections::BTreeMap;
 
 use crate::config::{Any, Config, Keywords, MenuEntry};
+use crate::schema::Schema;
 
 /// Bumped when the shape of the text changes.
-pub const HEADER: &str = "kite-site-config v1";
+pub const HEADER: &str = "kite-site-config v2";
 
 /// Renders the whole configuration.
 pub fn render(config: &Config) -> String {
@@ -57,6 +64,7 @@ pub fn render(config: &Config) -> String {
         for (j, term) in declared.taxonomies.iter().enumerate() {
             out.scalar(&format!("{at}.taxonomies[{j}]"), term);
         }
+        out.schema(&format!("{at}.fields"), &declared.fields);
     }
 
     out.scalar("markdown.hardWraps", &config.markdown.hard_wraps);
@@ -147,6 +155,37 @@ impl Writer<'_> {
     fn any_map(&mut self, path: &str, map: &BTreeMap<String, Any>) {
         for (key, value) in map {
             self.any_value(&format!("{path}.{key}"), value);
+        }
+    }
+
+    /// One indexed block per field, in the order the form is drawn in.
+    fn schema(&mut self, path: &str, schema: &Schema) {
+        for (i, field) in schema.iter().enumerate() {
+            let at = format!("{path}[{i}]");
+            self.scalar(&format!("{at}.key"), &field.key);
+            self.scalar(&format!("{at}.type"), &field.kind);
+            self.scalar(&format!("{at}.label"), &field.label);
+            self.scalar(&format!("{at}.help"), &field.help);
+            match &field.default {
+                Some(value) => self.any_value(&format!("{at}.default"), value),
+                None => self.null(&format!("{at}.default")),
+            }
+            self.scalar(&format!("{at}.required"), &field.required);
+            self.scalar(&format!("{at}.placeholder"), &field.placeholder);
+            for (j, choice) in field.options.iter().enumerate() {
+                self.scalar(&format!("{at}.options[{j}].value"), &choice.value);
+                self.scalar(&format!("{at}.options[{j}].label"), &choice.label);
+            }
+            for (name, bound) in [("min", field.min), ("max", field.max), ("step", field.step)] {
+                match bound {
+                    Some(_) => self.push(&format!("{at}.{name}"), "f*".to_owned()),
+                    None => self.null(&format!("{at}.{name}")),
+                }
+            }
+            self.scalar(&format!("{at}.language"), &field.language);
+            self.scalar(&format!("{at}.preview"), &field.preview);
+            self.any_map(&format!("{at}.showIf"), &field.show_if);
+            self.schema(&format!("{at}.fields"), &field.fields);
         }
     }
 

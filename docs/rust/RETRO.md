@@ -895,4 +895,64 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
   下一片（`/content-types`）必须先把 `schema::Field` 建起来（decode + JSON encode + validate），
   并把 dump 的 HEADER 升到 v2 把 fields 渲染进去，否则会在 handler 里同时摸两个未知。
 
+---
+
+## S17：五条读里最重的一条（`/content-types`）
+
+**做了什么**
+
+- `kite-site/src/schema.rs`（新）：14 种字段类型、`Field`/`Schema`/`Choice`、`validate()`（镜像 Go 的七种拒法）、
+  `check()`（boolean/number/select/multiselect/color/url/date/group/repeat）。8 个单测把“声明序”“null default 不算 default”
+  “section 与所在层共键、group 另起一层”“link/date/color 的判读表”钉住。
+- `config::Type.fields` 真的换成 `schema::Schema`；`Any` 补了 `Serialize`（按 `encoding/json` 的写法）。
+- dump **v2**（两侧同改）：`content.types[i].fields[j]` 一个索引块，嵌套递归。
+- `kite-cli/src/theme.rs`（新）：主题描述符；默认主题 `include_str!` 仓库那一份，别的名字读 `themes/<name>/theme.yaml`。
+- `kite-cli/src/content_types.rs`（新）：注册表 + 主题 layouts + `new_terms`。
+- 对拍五个测试首次即绿（2.1s）；反证三次（omitempty 反、`for_type` 恒真、`new_category` 写死 `en`）全部先红后绿。
+- e2e **16 红/2 绿 → 15 红/3 绿**，转绿的是编辑器里“加粗”那条；trace 里 `/content-types` 的 501 消失。
+
+**哪里判断错了**
+
+1. **自己写的两个单测期望是错的，代码是对的**。`javascript: alert(1)`（带空格）在 Go 里走 `url.Parse` 分支，
+   答案是 `not a link`，不是 `want a link starting with …`；`is_hex_color("")` 也不是真（空串由 `check` 的
+   空值分支接住）。两个都先怀疑代码、再看 Go 原文、最后改测试——**先把 Go 的判定顺序读一遍再写表**，
+   否则表只证明“我照自己想象实现对了”。
+2. **`f64` 的默认序列化把 `min: 1` 写成 `1.0`**，第一次对拍就红。第一反应是“Go 那边好看点”，但契约不是好看：
+   客户端拿着两份答案做 diff。修法选的是共用写法（`config::go_f64`），而不是在三个字段上各贴一张膏药。
+3. **`min/max/step` 在 dump 里只打存在性**（D39）——S9 就为“浮点文字是 strconv 的”把整格跳过了，
+   这次本想让 Rust 复刻 `strconv.FormatFloat`，写了两小时后放弃：那是一整个 fmt 包，而且 Go 会为 `1e+21`
+   和 Rust 的 `1e21` 打起来。存在性足够钉住“有没有边界”，比较的粒度应该跟“契约关心什么”对齐，不是跟“字段有多全”对齐。
+4. **gofmt 抓出一行我上一片留下的错位**（`internal/config/config_parity_test.go` 的 env map）。
+   当时是靠肉眼看对齐的。**以后加长键名的地方，写完就过一遍 gofmt。**
+
+**对计划的修正**
+
+- 主题**词包（翻译）不搬**（D41）：这一条不改，`/content-types` 就永远发不出去。理由是“label 未翻译”不改变形状，
+  而词包要整套主题 FS（R5）。写进 §7-28，搬 `/settings` 时重看。
+- “主题 layout 有没有模板”这条 Go 检查**Rust 没做**（§7-27）。它不是疏忽：要查就得把整个 `themes/default/`
+  嵌进 Rust（`include_bytes!` 没有 glob，得 build.rs 生成文件表）。今天无害，因为项目总是 Go 先打开；
+  **Rust 独自开门那天，这是 P0。**
+- 下一片从 `/account` 改成 **`/settings`**：`theme.rs` 已经进仓库，`/settings` 要的正是“主题 manifest 声明的 schema”，
+  而 `/account` 要的 `keeper`（头像/名字）一件都还没铺。顺序跟着“哪块路已经铺好”走，不是跟着清单的书写顺序。
+
+**未验证的假设**
+
+- **Go `dumpSchema` 的 min/max/step 走 map 迭代**：`range map[string]*float64` 顺序随机。
+  本轮 fixture 每个字段只有一个边界，所以没暴露；**两次全绿不能排除 flake**（§7-29）。
+- **`include_str!` 的相对路径只在 workspace 里成立**（§7-30）。crate 单独拷出去构建会失败。
+- **`Kind::default()` 是 bundle**：只为了测试与 fixture 能少写几行。若将来有人拿它当“没声明的 kind”用，
+  会得到一个 dir 为空、label 为空的 kind，那也是错的（没有任何代码路径这么做，但目前没有类型阻止）。
+- **`url::Resolver::for_term` 仍缺**：`/taxonomies/{t}/terms` 与词页都要它，词页地址与 taxonomy 地址
+  今天只验过“同前缀”，没验过“词自己的段”（`TermSlug` 折叠后的那一段）在两边一致。
+
+**地雷**
+
+- **PowerShell 的 `Set-Content -Encoding utf8` 会写 BOM**，`serde_yaml` 报的是
+  “deserializing from YAML containing more than one document is not supported”——那句话跟 BOM 一点关系都看不出来。
+  `-NoNewline` 也救不了，它只在没有换行时省掉换行。**造 YAML fixture 一律用 write 工具**（S17 这一片在这上面丢了一次 20 分钟）。
+  同一个坑当天咬了第二次：用同样的写法写 commit message，结果 **BOM 进了提交标题**（`git log` 前面多了个不可见字符），
+  只能 `--amend` 重写。现在已经写成铁律 #20。
+- **Windows 上 `kite.exe` 还在跑时 `cargo build` 报 os error 5**：改完源码先 `Get-Process kite,kite-site,kite-index | Stop-Process -Force`，
+  否则你会以为改动没生效而再改一次。
+
 

@@ -105,6 +105,53 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A field schema as it travels: `kite_site::schema::Field` with the wire's
+/// own omission rules, which are the Go side's `omitempty` tags.
+pub type Schema = Vec<kite_site::schema::Field>;
+
+/// One kind of content as the studio reads it: what it is called, where its
+/// items live, and the form it draws for them.
+///
+/// The studio knows nothing about posts and pages of its own: it asks this once
+/// and draws whatever it is told, which is what makes a kind a site declares
+/// appear in the studio with no code on the client side.
+#[derive(Debug, Serialize)]
+pub struct ContentType {
+    pub kind: String,
+    pub label: String,
+    pub dir: String,
+    pub route: String,
+    /// How the items are stored, `bundle` or `single`. Not the template they
+    /// are drawn with; those are `layouts`.
+    pub layout: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub taxonomies: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sortable: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Schema,
+    /// The terms a new item of this kind starts with, by taxonomy: the site's
+    /// default category, mostly, so a post is filed before it is written.
+    #[serde(rename = "new_terms", skip_serializing_if = "Option::is_none")]
+    pub new_terms: Option<BTreeMap<String, Vec<String>>>,
+    /// The templates the site's theme offers this kind.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<LayoutOption>,
+}
+
+/// One template an item may choose by name.
+#[derive(Debug, Serialize)]
+pub struct LayoutOption {
+    pub name: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The kinds it is offered to; empty means every one, which is why it is
+    /// almost always absent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+}
+
 /// The site itself: what an author opened, and what a client needs to draw a
 /// shell around it before any item exists.
 ///
