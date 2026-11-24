@@ -73,8 +73,8 @@ pub struct Item {
 /// repeats and skips rows, and paging cannot be redesigned once clients depend
 /// on it.
 #[derive(Debug, Serialize)]
-pub struct List {
-    pub items: Vec<Summary>,
+pub struct List<T> {
+    pub items: Vec<T>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub next_cursor: String,
     pub has_more: bool,
@@ -82,6 +82,23 @@ pub struct List {
     /// over the whole filtered set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<i64>,
+}
+
+impl<T> List<T> {
+    /// A list that does not page: every item there is, in one answer.
+    ///
+    /// The taxonomies and content types are declared by the site rather than
+    /// grown by its author, so there is no set to page through -- but the shape
+    /// is the same one, because a client should not need two readers for two
+    /// lists.
+    pub fn whole(items: Vec<T>) -> Self {
+        Self {
+            items,
+            next_cursor: String::new(),
+            has_more: false,
+            total: None,
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -156,6 +173,17 @@ pub struct SessionInfo {
     /// one whose session has no end in sight — which this server never issues.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+}
+
+/// One taxonomy and how many terms it holds.
+///
+/// The count is of distinct terms, not of the items carrying them: a term list
+/// draws each term once however many items write it.
+#[derive(Debug, Serialize)]
+pub struct Taxonomy {
+    pub name: String,
+    pub terms: i64,
+    pub url: String,
 }
 
 /// Projects an indexed row onto the wire, as `summaryOf` does.

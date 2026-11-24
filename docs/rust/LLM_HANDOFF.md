@@ -142,12 +142,13 @@ rust/
       src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
       src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
-      src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind、where/order/cursor 子句
+      src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind / count_terms、where/order/cursor 子句
       src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
       src/release.rs         这个站点用哪个 Kite 构建：kite.lock 的 pin、kitew 脚本、deploy.yml、版本号规则
       src/site.rs            `GET /site`：每 kind 计数、store×runtime、writable、problems
       src/setup.rs           `GET /setup`：本实现恒「不需要首跑」
       src/auth.rs            账号与它签的会话：`.kite/secrets/account.json` 或 `KITE_ADMIN_*`、argon2id PHC 形状、HMAC 验签、`GET /auth/session`
+      src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -250,8 +251,11 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
   验 `kite_session` 的 HMAC、`k1.<body>.<sig>`、claims `{u,x}`、过期与账号绑定；账号来自 `.kite/secrets/account.json`
   或 `KITE_ADMIN_*`。三个只能靠对拍才看得见的东西：`expires_at` 是**本地时区**、session key 必须把**密码哈希**也系进去、
   `required` 不是常量。e2e 从 18 红到 **16 红/2 绿**。
-  **下一片是「列表屏要的那五条读」**：trace 里同一屏并行问了 `/content-types`、`/account`、`/publish`、`/settings`、`/taxonomies`。
-  建议顺序：`/content-types` + `/taxonomies`（config + index）→ `/account` + `/publish`（文件 + release）→ `/settings`（要主题 manifest schema，最后）。
+- ✅ **第三步第五条（S16）：`GET /api/v1/taxonomies`。** 见 §5.10。名字从 registry 来（声明了但没人用的也列、`terms:0`），
+  数字从索引来（**distinct slug**，不是行数），URL 走与条目同一个 `finish`（base path / locale / urlStyle，`TermSlug` 折叠）。
+  五条读里最小的一条，也是唯一不需要主题、不需要 schema 的一条。
+  **下一片是 `/content-types`**：它要 `content.types[].fields` 的编码（S9 故意跳过的那格）和主题 layouts（R5），
+  是这五条里最重的一条；之后才是 `/account`、`/publish`、`/settings`。
   再之后：写路径（`PUT/POST/DELETE`）→ `/auth/login` 与 `POST /setup`（那时才需要重新评估 D29 与 D36）→ `/preview` → 媒体。
 
 **第四步（开工前已调查，S10 末尾）：把“内容读模型”搬成能查的。**
@@ -547,6 +551,44 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 
 ---
 
+## 5.10 S16：`GET /api/v1/taxonomies` —— 注册表与索引各答一半
+
+列表屏并行发出的五条读里最小的一条，也是唯二不需要主题的一条。它看着只需要一个数字，
+实际把这个项目的两半都碰到了：**名字是声明**（`kite.yaml` 里的 `taxonomies`），**数字是行**。
+
+**做了什么**
+
+- `db.rs::count_terms(taxonomy, query)`：`SELECT count(*) FROM (SELECT DISTINCT slug FROM terms WHERE taxonomy=? AND slug<>'' AND content_id IN (SELECT id FROM contents<where>))`。
+  它复用 `where_clause`，所以“哪些内容算在内”永远与列表一致（含 `deleted_at IS NULL`）。
+- `types::taxonomy_names(kinds)`：所有 kind 的 taxonomies 去重后**升序**（Go 用 `slices.Sorted(maps.Keys(set))`）。
+- `url.rs::for_taxonomy(name, locale)`：`/:taxonomy`（**硬编码**，Go 也硬编码）→ `TermSlug` → 同一个 `finish`，
+  于是 base path、locale 前缀、`urlStyle` 全部跟着条目 URL 的规则走。`db::term_slug` 升为 `pub(crate)`。
+- `wire::Taxonomy{name, terms, url}`；`wire::List<T>` 改成泛型 + `List::whole(items)`（不分页的列表）。
+- `taxonomies.rs`（新）+ `api.rs` 一条分支。
+
+**两件只有对拍能钉的事**
+
+1. **`terms` 是 distinct slug 的个数，不是行数**（D38）。fixture 里 `tags` 有 6 行、2 个词：
+   反证（去掉 `DISTINCT`）红在 `"tags":6`。同一个理由让 `Go`/`go` 算一个词：slug 是词的地址，不是写法。
+2. **taxonomy 的地址与词的地址同规矩**。反证（`for_taxonomy` 不走 `finish`）：
+   红在 `go: /blog/tags/` / `rust: /tags`。`urlStyle: extension` 那一格同时验了 `.html`。
+
+**对拍方法**（`internal/serve/taxonomies_parity_test.go`）
+
+- `TestTheRustApiListsTaxonomiesAsTheGoSideDoes`：`newProject(t, 4)`，比字节 + 断言 Go 正文里确实有
+  `categories:1`、`tags:2`、`has_more:false`（两边都答空数组也能比得相等）。
+- `TestTheRustApiListsADeclaredTaxonomyWithNoTermsAsTheGoSideDoes`：往 `kite.yaml` 追加一个声明了
+  `taxonomies: [stack, tags]` 的 kind，`stack` 一条内容也没有 → 两边都说 `terms:0`，且 `stack` 按名字排在中间。
+- `TestTheRustApiAddressesTaxonomiesAsTheGoSideDoes`：base URL 带路径 / `urlStyle: extension` 两种站。
+
+**e2e 第五次归因**
+
+仍是 **16 红 / 2 绿**——与 D19 一致，这一片不可能单独让一屏转绿。
+但 trace 里的 501 少了一条：剩下的只有 `/content-types`、`/account`、`/publish`、`/settings`。
+**五条读的分量并不相等**：这一条 ~80 行，下一条（`/content-types`）要 schema 编码 + 主题 layouts。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -587,6 +629,8 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 | D34 | 11-24 | `expires_at` 按**调用方本地时区**输出（为此引入 `chrono`）；内容时间戳仍是 UTC | Go 的 `time.Time` 就是本地，`omitzero` 只省零值；同一瞬间用 `Z` 写出来在屏幕上会显示成另一个钟点。不手算偏移：夏令时那一小时一定错 |
 | D35 | 11-24 | 账号文件**形状不对 = 启动失败**，不是「当作没有账号」 | 说「开门」的那个服务器不能是因为读不懂「门」才说的；与 D29 同一条纪律的两面 |
 | D36 | 11-24 | 明文 `KITE_ADMIN_PASSWORD` 下**两边的会话互不相认**（各自随机盐），`KITE_ADMIN_PASSWORD_HASH` 形态没这个问题 | 盐必须随机；要兼容就得共享一个固定盐，那是把安全换成方便。今天不痛（登录还没搬），搬完登录必须重评 |
+| D37 | 11-25 | 不分页的列表也走同一个 `wire::List<T>`，用 `List::whole(items)` 造：`has_more` **恒出现**，`next_cursor` 省略 | Go 的 `List[T]` 就是泛型，`HasMore` 没有 `omitempty`。客户端不该为两种列表写两个读法；`/taxonomies`、`/content-types` 是声明出来的集合，本来也没有下一页 |
+| D38 | 11-25 | `/taxonomies` 的 `terms` 是 **distinct slug 的个数**，不是行数 | 词的地址（slug）不是词的写法：`Go` 和 `go` 是一个词，词表里只画一行。反证过：去掉 `DISTINCT` 后 fixture 上 `tags` 从 2 变 6 |
 
 ---
 
@@ -594,9 +638,10 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 六条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
-   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`）。其余端点字节要一条一条搬，且**单位是屏幕**：
-   /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾）。
+   API 覆盖到「路由存在性」（S7）+ 七条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`）。其余端点字节要一条一条搬，且**单位是屏幕**：
+   /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾、§5.10），
+   剩下 `/content-types`（最重：schema + 主题 layouts）、`/account`、`/publish`、`/settings`。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。

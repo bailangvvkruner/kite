@@ -9,7 +9,8 @@
 //! side forgot it publishes, and a 501 is the truth.
 //!
 //! Ported so far: `GET /setup`, `GET /site`, `GET /auth/session`, `GET
-//! /contents`, `GET /contents/{id}`. The order they were ported in is the order a
+//! /contents`, `GET /contents/{id}`, `GET /taxonomies`. The order they were
+//! ported in is the order a
 //! browser meets them: a screen asks for the site, then whether setup is needed,
 //! then who is signed in, and only then for the contents it draws. Working in
 //! that order moves a screen per slice, which is the thing that can be checked;
@@ -158,6 +159,9 @@ async fn answer(
             // The only route here that reads a header rather than a file: what
             // it answers about is the caller, and the caller is the cookie.
             return crate::auth::get(&state, headers).await;
+        }
+        if path == "/taxonomies" {
+            return crate::taxonomies::get(&state).await;
         }
         if path == "/contents" {
             return crate::contents::list(&state, query).await;

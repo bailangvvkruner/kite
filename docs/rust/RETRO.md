@@ -851,3 +851,42 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **明文 `KITE_ADMIN_PASSWORD` 下两边会话互不相认**（D36）：今天登录未搬所以看不出来；这是**切换实现时全体重登**的那一格。
 - **`SetPassword` 在运行中的服务器上发生**：对拍重建了两边，所以“运行中重建”这条路径本身没被覆盖（Go 自己也不支持热加载）。
 
+---
+
+## S16：注册表与索引各答一半（`/taxonomies`）
+
+### 做了什么
+
+- `db.rs::count_terms(taxonomy, query)`：一条 `count(*)` 套 `DISTINCT slug` 的子查询，复用 `where_clause`，
+  所以“哪些内容算在内”永远与列表一致。
+- `types::taxonomy_names(kinds)`：排序去重；`url.rs::for_taxonomy` + `db::term_slug` 升为 `pub(crate)`。
+- `wire::Taxonomy`；`wire::List` 改成泛型 + `List::whole`。
+- `taxonomies.rs` 新模块，`api.rs` 一条分支。
+- 三个对拍测试（基本集 / 声明了但没人用 / 地址两种站），**首次即红**：这是唯一一片两边零差的。
+- 反证两次：去 `DISTINCT` → `tags:6`；`for_taxonomy` 不走 `finish` → `/tags`（应为 `/blog/tags/`）。
+- e2e 仍 16 红/2 绿，但 trace 里的 501 从 5 条降到 4 条。
+
+### 哪里判断错 / 差点错
+
+1. **差点把 `terms` 写成“有多少行”。** fixture 里 `tags` 6 行 2 词，一眼是一样，跑起来差三倍。
+   “词”的网址是一个，写法可以很多；**计数计的是网址**。
+2. **差点为不分页的列表另造一个 DTO。** Go 的 `List[T]` 就是泛型，`HasMore` 没有 `omitempty`——
+   照抄它的**形状**（`List::whole`）比照抄它的**字段**便宜，客户端也不用为两种列表写两个读法（D37）。
+3. **以为五条读的分量差不多。** 这一条 ~80 行；下一条 `/content-types` 要 schema 编码 + 主题 layouts。
+   排序单位是**依赖**，不是请求数。
+
+### 对计划的修正
+
+- 五条读里 `/taxonomies` 先落地是**对的**：它不需要主题、不需要 schema，是唯一能“一遍就红”的一条。
+- `/content-types` 单独一片，先做 `content.types[].fields` 的编码（S9 故意跳过的那格）与主题 layouts（R5），
+  再写 handler；否则会在 handler 里同时摸两个未知。
+
+### 未验证的假设
+
+- **被删条目不计入 `terms`**：`where_clause` 默认带 `deleted_at IS NULL`，但 fixture 里没有带独特词的回收站条目，
+  所以这一格只是**共用代码**上的论证，不是实测（与 S13 的 `count` 同一片盲区）。
+- **`slug <> ''` 这一句没被反证过**：fixture 里没有空词。Go 那边它也排除了空串，所以两边至少同样错。
+- **词页/词详情（`/taxonomies/{taxonomy}/terms`）尚未搬**：`CountTerms` 的 `variants`（`TermSpellings`）
+  今天一行都没写；搬那个端点时才会需要。
+
+

@@ -60,6 +60,19 @@ impl Resolver {
         self.finish(locale, &path)
     }
 
+    /// Where a taxonomy's own listing appears, for a reader of `locale`.
+    ///
+    /// The pattern is not a setting: the Go side hard-codes `/:taxonomy` beside
+    /// its `/:taxonomy/:term`, so a site that could configure one could not the
+    /// other.
+    pub fn for_taxonomy(&self, taxonomy: &str, locale: &str) -> String {
+        let path = expand(
+            TAXONOMY_ROUTE,
+            &[("taxonomy", &crate::db::term_slug(taxonomy))],
+        );
+        self.finish(locale, &path)
+    }
+
     fn finish(&self, locale: &str, path: &str) -> String {
         let mut path = path.to_owned();
         if self.locale_prefix && !locale.is_empty() && locale != self.default_locale {
@@ -81,6 +94,13 @@ impl Resolver {
         }
     }
 }
+
+/// How a taxonomy's listing is addressed, before the site's own prefix.
+///
+/// `term_route` (`/:taxonomy/:term`) is the other half of the same pair; it is
+/// not spelled out here yet because nothing in this implementation links a
+/// single term's page. It belongs beside this one on the day something does.
+const TAXONOMY_ROUTE: &str = "/:taxonomy";
 
 /// The path part of a base URL, without its trailing slash.
 ///

@@ -75,6 +75,22 @@ pub fn kinds(config: &Config) -> Vec<Kind> {
     out
 }
 
+/// Every taxonomy any kind uses, in one sorted list, once each.
+///
+/// Sorted because the answer is a list of names and the site's term pages are
+/// built from it: an order that followed registration would make two identical
+/// sites produce two different builds, and a term page's place in a menu would
+/// depend on which kind happened to be declared first.
+pub fn taxonomy_names(kinds: &[Kind]) -> Vec<String> {
+    let mut out: Vec<String> = kinds
+        .iter()
+        .flat_map(|kind| kind.taxonomies.iter().cloned())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

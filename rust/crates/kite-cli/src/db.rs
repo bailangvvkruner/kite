@@ -290,6 +290,35 @@ impl ReadModel {
         };
         self.count(&query).await
     }
+
+    /// How many distinct terms one taxonomy holds, over the items a query
+    /// selects.
+    ///
+    /// `/taxonomies` asks this per taxonomy to say how many terms it has, which
+    /// is the number of distinct slugs rather than the number of rows: `Go` and
+    /// `go` are one term written two ways, and a term list would draw it once.
+    /// An empty slug is not a term, which is why it is excluded here as it is in
+    /// the Go side's aggregation.
+    pub async fn count_terms(&self, taxonomy: &str, query: &Query) -> anyhow::Result<i64> {
+        let Some(conn) = self.connect().await? else {
+            return Ok(0);
+        };
+        let (where_sql, mut args) = where_clause(query, false);
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT DISTINCT slug FROM terms \
+             WHERE taxonomy = ? AND slug <> '' AND content_id IN \
+             (SELECT id FROM contents{where_sql}))"
+        );
+        args.insert(0, Value::Text(taxonomy.to_owned()));
+        let mut rows = conn
+            .query(sql, args)
+            .await
+            .map_err(|err| anyhow::anyhow!("count terms: {err}"))?;
+        let Some(row) = rows.next().await.map_err(db_error)? else {
+            return Ok(0);
+        };
+        integer(row.get_value(0).map_err(db_error)?)
+    }
 }
 
 /// The WHERE clause a query selects, and the values it binds.
@@ -490,7 +519,10 @@ fn cursor_arg(field: &str, value: &str) -> Value {
 /// A term's page address, which is not the same thing as a slug: it folds ASCII
 /// case and turns spaces and slashes into dashes, and it leaves every other
 /// character alone.
-fn term_slug(term: &str) -> String {
+///
+/// Public within the crate because a taxonomy's page is addressed the same way
+/// as its terms': `url::Resolver` needs it to say where `/tags/` lives.
+pub(crate) fn term_slug(term: &str) -> String {
     let mut out = String::new();
     let mut last_dash = true;
     for character in term.trim().chars() {

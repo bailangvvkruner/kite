@@ -16,6 +16,7 @@ mod release;
 mod serve;
 mod setup;
 mod site;
+mod taxonomies;
 mod url;
 mod version;
 mod web;
