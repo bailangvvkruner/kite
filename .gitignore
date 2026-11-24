@@ -20,3 +20,5 @@ coverage.out
 # check-tidy scratch
 .go.mod.check
 .go.sum.check
+# stash for git commit -F so a message never rides along with the change
+.git-commit-msg-tmp

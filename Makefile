@@ -143,4 +143,4 @@ parity: build rust-build
 	KITE_GO_BIN=$(CURDIR)/bin/$(BINARY) KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
 		$(GO) test -count=1 -run Parity ./internal/cli/
 	KITE_RUST_INDEX_BIN=$(CURDIR)/$(RUST_INDEX_BIN) \
-		$(GO) test -count=1 -run TestTheRustReaderSeesTheSameIndex ./internal/index/
+		$(GO) test -count=1 -run 'TestTheRust' ./internal/index/

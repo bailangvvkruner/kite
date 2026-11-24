@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub mod dump;
+pub mod verify;
 
 /// The read model's schema, shared with the Go implementation by inclusion.
 pub const SCHEMA: &str = include_str!("../../../../internal/index/schema.sql");
@@ -25,7 +26,6 @@ pub enum Error {
 
     #[error("path is not valid UTF-8: {}", .0.display())]
     NonUtf8Path(PathBuf),
-
     #[error("{table}.{column}: default {default} is not text, and the dump has no token for it")]
     UnprintableDefault {
         table: String,

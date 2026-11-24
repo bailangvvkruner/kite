@@ -115,6 +115,7 @@ rust/
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
       src/dump.rs            规范化文本 dump（格式见 RETRO S3）+ 单元测试
+      src/verify.rs          该不该重读的判断（RACY_WINDOW_NS 与 Go 的 racyWindow 必须一样）
       src/main.rs            `kite-index dump <db>`（clap；开发工具，不是产品面）
 internal/cli/parity_test.go  对拍开关：KITE_GO_BIN + KITE_RUST_BIN
 internal/index/dump_parity_test.go  对拍开关：KITE_RUST_INDEX_BIN
@@ -139,8 +140,12 @@ parity 的比对范围 =「stdout 结构化输出 + stderr + 退出码」；help
   `include_str!("../../../../internal/index/schema.sql")` 吃同一份 schema（不是抄一份）；
   `kite-index dump <db>` 出规范化文本；`internal/index/dump_parity_test.go` 拿它和 Go 侧的 dump
   逐字节比。`make parity` 同时跑它和 `kite version`。dump 格式与选择理由见 RETRO S3。
-- ⬜ **切片 2：写。** Rust 跑一遍 reconcile，要求「树没改动时完全 no-op、dump 不变」。
-  这会逼出：`files` 的 stat/sha256 跳过判断、`indexed_at_ns` 的写入时机、`savepoint` 语义。
+- 🟡 **切片 2（部分完成）：该不该重读。** `kite-index verify <root>` 只看 `files` 行 + stat，
+  说每行是 `current` / `size` / `mtime` / `racy` / `missing`；
+  `internal/index/verify_parity_test.go` 拿它和 Go 真实重读的集合比（看到 `indexed_at_ns` 动了的行）。
+  五步全部一致，且把 `RACY_WINDOW_NS` 改坏会红（RETRO S5）。
+  **剩下的是写：**`upsert`/`deleteByPath`/`savepoint`/`indexed_at_ns` 落库。
+  已知事实：`content_sha256` 存了但**不参与跳过判断**（S5）。
 - ⬜ **切片 3：真正的 indexer。** 需要 front matter 解析（TOML 有 `toml_edit`，YAML 没有等价物），
   这是 R2 里唯一可能失控的地方，开工前单独评估。
 

@@ -21,6 +21,12 @@ enum Command {
         /// Path to the database, usually .kite/cache/index.db.
         db: PathBuf,
     },
+
+    /// Say which remembered files the read model no longer describes.
+    Verify {
+        /// Site root, the directory that holds `content/`.
+        root: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -40,6 +46,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let index = kite_index::Index::open(&db).await?;
             let mut out = String::new();
             kite_index::dump::render(&index, &mut out).await?;
+            print!("{out}");
+        }
+        Command::Verify { root } => {
+            let index = kite_index::Index::open(root.join(".kite/cache/index.db")).await?;
+            let mut out = String::new();
+            kite_index::verify::render(&index, &root, &mut out).await?;
             print!("{out}");
         }
     }
