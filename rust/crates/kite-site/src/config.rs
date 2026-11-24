@@ -157,6 +157,32 @@ pub(crate) fn go_f64<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, 
     }
 }
 
+/// Writes a `float64` the way `fmt.Sprint` writes it, for the one place a
+/// number travels as text: a field that asks for text and is handed a number.
+///
+/// Go prints a float with `%v`, which is the shortest digits in decimal form
+/// while the magnitude sits between 1e-4 and 1e6, and in exponent form outside
+/// that range: `1e+06` rather than `1000000`. A template handed the same
+/// configuration has always seen the former, and a settings form that read the
+/// latter would look like a different value.
+pub(crate) fn go_float_text(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let magnitude = value.abs();
+    if (1e-4..1e6).contains(&magnitude) {
+        return format!("{value}");
+    }
+    // `{:e}` prints the shortest digits that round-trip, in the shape
+    // `1.23456789e8`, which only the exponent has to be rewritten to Go's
+    // two-digit form with a sign.
+    let text = format!("{value:e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.abs())
+}
+
 /// A list of keywords, written as a list or as one line separated by commas.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Keywords(pub Vec<String>);

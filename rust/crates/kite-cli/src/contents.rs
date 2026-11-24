@@ -13,13 +13,15 @@ use axum::response::Response;
 use crate::api::{self, PREFIX};
 use crate::auth::Account;
 use crate::db::ReadModel;
-use crate::project::Project;
+use crate::project::{Live, Project};
 use crate::query;
 use crate::wire;
 
 /// What a request needs to be answered: the project, and its index.
 pub struct State {
-    pub project: Arc<Project>,
+    /// The project as the disk holds it now, which is what a save in the studio
+    /// changes while this server keeps running.
+    pub live: Live,
     pub index: Arc<ReadModel>,
     /// Whether this server was started to store what the studio sends.
     ///
@@ -39,15 +41,20 @@ pub struct State {
 impl State {
     /// Opens the project this server was started in.
     pub async fn open(root: &std::path::Path, writable: bool) -> anyhow::Result<Arc<Self>> {
-        let project = Project::open(root)?;
-        let index = Arc::new(ReadModel::new(project.index_path()));
+        let project = Live::open(root)?;
+        let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
         let account = crate::auth::open(root)?;
         Ok(Arc::new(Self {
-            project,
+            live: project,
             index,
             writable,
             account,
         }))
+    }
+
+    /// The project, as the files it is read from stand now.
+    pub async fn project(&self) -> Arc<Project> {
+        self.live.project().await
     }
 }
 
@@ -87,12 +94,13 @@ pub async fn list(state: &State, raw_query: &str) -> Response {
         Err(err) => return internal(err),
     };
 
+    let project = state.project().await;
     let items = page
         .rows
         .iter()
         .map(|row| {
             let terms = page.terms.get(&row.id).cloned().unwrap_or_default();
-            wire::summary_of(row, &terms, &state.project.resolver)
+            wire::summary_of(row, &terms, &project.resolver)
         })
         .collect::<Vec<_>>();
 
@@ -137,7 +145,8 @@ pub async fn get(state: &State, id: &str) -> Response {
         Err(err) => return internal(err),
     };
 
-    let item = wire::item_of(&row, &terms, &state.project.resolver);
+    let project = state.project().await;
+    let item = wire::item_of(&row, &terms, &project.resolver);
     match api::succeed(&item) {
         // The revision travels as an entity tag so an editor can send it
         // straight back in If-Match, rather than digging it out of a body.

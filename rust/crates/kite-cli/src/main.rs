@@ -15,6 +15,7 @@ mod project;
 mod query;
 mod release;
 mod serve;
+mod settings;
 mod setup;
 mod site;
 mod taxonomies;

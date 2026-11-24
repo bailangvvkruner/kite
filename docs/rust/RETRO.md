@@ -955,4 +955,66 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **Windows 上 `kite.exe` 还在跑时 `cargo build` 报 os error 5**：改完源码先 `Get-Process kite,kite-site,kite-index | Stop-Process -Force`，
   否则你会以为改动没生效而再改一次。
 
+---
+
+## S18：第一条“答案属于主题”的读（`/settings`）
+
+**做了什么**
+
+- `kite-site/src/schema.rs` 长出读取侧：`pub trait Values for [Field]`（`field`/`lookup`/`defaults`/`resolve`）、
+  `Field::resolve`/`read`/`entry`、`scalar`、`parse_bool`；7 个新单测把“section 摊平”“repeat 恒出空表”“引号化的 false”“读不成回默认”
+  “未声明键透传”“一行一条的重复项”“数字当文本时按 `%v`”钉住。
+- `config::go_float_text`（镜像 `fmt.Sprint`）；`theme::Manifest` 扩出 `settings`/`menus`/`pagination` + `manifest_path`。
+- `kite-cli/src/settings.rs`（新）：可写路径、表单、取值、菜单、`build.pagination` 叠加、ETag。
+- `kite-cli/src/project.rs`：`Live`——项目跟着 `kite.yaml` 与主题描述符的字节走（三个单测）。
+- 对拍四个测试首次即绿（约 1.6s）；反证三次全部先红后绿；e2e **15 红/3 绿（红数未动）**，但 `settings.spec.ts` 的失败点从
+  “服务端从未读到新的 kite.yaml” 推到了“`PUT /api/v1/settings` 还是 501”。
+
+**哪里判断错了**
+
+1. **以为对拍的第三个测试（菜单）一开头就会红——结果它不是红在菜单，而是红在 fixture**。
+   我写了一个“没有 url 但也没 children 的链接”，而**两边都会拒**（`give the link a url, or links under it`）：
+   `rustImpl` 起不来，Go 那边同样会拒，只是第一个调用就死了没跑到。教训：**一个“两边都该拒”的 fixture
+   不能用来测“两边都该答”的东西**；以后拿配置当输入时，先在脑子里过一遍 `validate()`。
+2. **`color` 字段的“读不成”不是颜色合法性**。第一版单测拿 `accent: ultramarine` 期待“回落默认”，结果它原样回来——
+   回看 Go 的 `Field.read`：`TypeColor` 根本没有分支，它走 `scalar`，任何文本都能过。颜色只在**写**的时候校验（`Check`）。
+   这就是“同一个字段在读取与写入两条路上宽严不同”的实例；单测把两边都钉了，而不是把它当作缺陷。
+3. **`Schema` 是类型别名，方法无处可挂（E0116）**。第一反应是把 `Schema` 改成 newtype，但那会把 270 个字段的
+   序列化形状、`serde` 行为与 dump 全部缡进去。trait 是对这一格的 Rust 写法；代价是所有调用处都要 `use …Values`，
+   而 E0599 的报错完全不会提“你可能少了一个 trait”。
+4. **`Values::resolve` 第一版逆序的是 `self`**，于是 `theme.values` 把存的原文原样发出去（`"show_summary":"false"`），
+   对拍一红就看得见。但真正值得注意的是：**dump 依旧是绿的**——因为 dump 只描述声明，不发值。
+   这又一次证明“每一层要有自己的对拍”，不能拿上一层的绿当这一层的证。
+5. **以为 `/settings` 搬完就能让 e2e 红数掉一格**：没有。它只让那一屏的**读**走到头，卡在它自己的写上。
+   红数不动时，唯一能证明进度的是 trace 里那行 501 变成了 200（或者失败点从 “he never read” 变成 “PUT 501”）。
+
+**对计划的修正**
+
+- `/settings` 分两半：**读（S18，已完成）与写（`PUT /settings`）**。写需要“保注释地改 `kite.yaml`”（`toml_edit` 的同题），
+  所以它与写路径一起做，而不是现在单独搬。
+- 提前把 `Live`（项目跟着文件走）做了。原计划把它归给“站点渲染”（R3），但 `/settings` 一上线就变成硬需求：
+  否则表单拿到的永远是启动那一刻的 revision，而 studio 保存时纠正的 `If-Match` 就永远对不上。
+  它不是 Go watcher 的搬版：只盯两份文件的字节，理由写进 D49。
+- 下一片仍然是 `/account`（`keeper`），然后 `/publish`；两条便宜的小件（`/wordcount`、`/taxonomies/{t}/terms`）
+  可以在任何一片的尾巴上顺手拿走。
+
+**未验证的假设**
+
+- **`go_float_text` 的指数分支没和 Go 对拍过**：`1e+06` 这种只在 Rust 单测里验；主题里当前没有任何字段会踏到它。
+- **`theme.values` 的键序靠 `BTreeMap`**：Go 是 `map[string]any` 但 `encoding/json` 按排序键输出，所以逐字节相同；
+  只在一张多键表上验过（§7-34）。
+- **ETag 的引号只在 `/settings` 验过一次**：`/contents/{id}` 的 ETag 是另一个来源（`row.revision`），没被这一片碰过。
+- **`Live` 的失败路径没有对拍**：Go 的 watcher 失败会记日志并继续，Rust 是一行 `eprintln!` 且只在该磁盘状态第一次时说（§7-33）。
+- **`Live` 每请求两次 `std::fs::read` + sha256**：在一个千条目的目录上与 Go 的 watcher 比过吞吐吗？没有。
+  但它是常数级的（两份小文件），团在 `sorted` 的本地 studio 而服务上可接受；若将来这变成热点，换 mtime + 长度当第一层过滤即可。
+
+**地雷**
+
+- **`use kite_site::schema::Values;` 忘了就是 E0599**，而且报错会指着 `schema.resolve(...)` 说“方法不存在”，
+  不会提“你可能少了一个 trait”。看到对 `Vec<Field>` 的方法调用报 E0599，先看 import。
+- **在 markdown 表格里写含 `|` 的行内代码**（`"About | /about/"`、`|x|`）：GitHub 的解析会把它当列分隔符，甚至吞掉半行。
+  本轮文档里踩了两次，用 `\|` 修。
+- **对一个“两边都会拒”的 fixture 写“两边都该答”的测试**：测试会以“子进程起不来”的形式红，看起来像实现错了，
+  实际是输入不合法。先跑一遍 `kite.yaml ↔ validate` 的直觉检查。
+
 

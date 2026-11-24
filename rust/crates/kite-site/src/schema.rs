@@ -156,6 +156,101 @@ pub struct Field {
 /// An ordered list of fields.
 pub type Schema = Vec<Field>;
 
+/// The schema's own readings: which field a path names, what its defaults are,
+/// and what a template would get for a stored configuration.
+///
+/// A trait rather than an `impl` block because a [`Schema`] is a list rather
+/// than a type of its own — the same reason the Go side can hang methods on its
+/// named slice and this side cannot.
+pub trait Values {
+    /// The field this key names on the level given.
+    fn field(&self, key: &str) -> Option<&Field>;
+
+    /// The field a path names, descending through groups only.
+    fn lookup<'a>(&'a self, path: &[&str]) -> Option<&'a Field>;
+
+    /// Every declared default, with groups applied recursively.
+    fn defaults(&self) -> BTreeMap<String, Any>;
+
+    /// The values a template reads for a stored configuration.
+    fn resolve(&self, stored: &BTreeMap<String, Any>) -> BTreeMap<String, Any>;
+}
+
+impl Values for [Field] {
+    /// The field this key names on the level given.
+    ///
+    /// A section is a heading in a form, not a value: its fields sit on the
+    /// level the section sits on, so they are found as if it were not there.
+    fn field(&self, key: &str) -> Option<&Field> {
+        values_of(self).into_iter().find(|field| field.key == key)
+    }
+
+    /// The field a path names, descending through groups only.
+    ///
+    /// A repeat's entries are not addressed one by one, so a path into a repeat
+    /// names nothing — the same rule the Go side reads a setting by.
+    fn lookup<'a>(&'a self, path: &[&str]) -> Option<&'a Field> {
+        let (first, rest) = path.split_first()?;
+        let field = self.field(first)?;
+        match rest.split_first() {
+            None => Some(field),
+            Some(_) if field.kind == field_type::GROUP => field.fields.lookup(rest),
+            Some(_) => None,
+        }
+    }
+
+    /// Every declared default, with groups applied recursively.
+    ///
+    /// A repeat without a default is the empty list: a template that loops over
+    /// it draws nothing, which is what a theme that asked for no links gets.
+    fn defaults(&self) -> BTreeMap<String, Any> {
+        let mut out = BTreeMap::new();
+        for field in values_of(self) {
+            match field.kind.as_str() {
+                field_type::GROUP => {
+                    let nested = field.fields.defaults();
+                    if !nested.is_empty() {
+                        out.insert(field.key.clone(), Any::Map(nested));
+                    }
+                }
+                field_type::REPEAT => {
+                    if let Some(value) = field.resolve(None) {
+                        out.insert(field.key.clone(), value);
+                    }
+                }
+                _ => {
+                    if let Some(default) = &field.default {
+                        out.insert(field.key.clone(), default.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The values a template reads: the stored value when it can be read as the
+    /// field's type, the field's default otherwise.
+    ///
+    /// Every group comes out as a map and every repeat as a list, so a template
+    /// can reach into one without first checking it is there. Keys the schema
+    /// does not declare are passed through untouched: a configuration written by
+    /// hand, or for another theme, is no reason for a page to fail to draw.
+    fn resolve(&self, stored: &BTreeMap<String, Any>) -> BTreeMap<String, Any> {
+        let mut out = stored.clone();
+        for field in values_of(self) {
+            match field.resolve(stored.get(&field.key)) {
+                Some(value) => {
+                    out.insert(field.key.clone(), value);
+                }
+                None => {
+                    out.remove(&field.key);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Reports whether a schema is well formed, in the words the author can act on.
 pub fn validate(schema: &[Field]) -> Result<(), String> {
     let mut seen = BTreeMap::new();
@@ -345,6 +440,136 @@ impl Field {
 
     fn offers(&self, value: &str) -> bool {
         self.options.iter().any(|choice| choice.value == value)
+    }
+
+    /// Reads a stored value as this field's type, falling back to its default.
+    ///
+    /// `None` says the field has neither, which is the one case a caller drops
+    /// the key: an optional text left empty is absent rather than `""`.
+    pub fn resolve(&self, stored: Option<&Any>) -> Option<Any> {
+        if let Some(read) = stored
+            .filter(|value| !matches!(value, Any::Null))
+            .and_then(|value| self.read(value))
+        {
+            return Some(read);
+        }
+        match self.kind.as_str() {
+            field_type::GROUP => Some(Any::Map(self.fields.resolve(&BTreeMap::new()))),
+            field_type::REPEAT => match self.default.as_ref().and_then(|d| self.read(d)) {
+                Some(read) => Some(read),
+                None => Some(Any::Seq(Vec::new())),
+            },
+            _ => self.default.clone(),
+        }
+    }
+
+    /// Takes a value as this field's type, reporting `None` when it cannot be.
+    fn read(&self, value: &Any) -> Option<Any> {
+        match self.kind.as_str() {
+            field_type::BOOLEAN => match value {
+                Any::Bool(flag) => Some(Any::Bool(*flag)),
+                Any::Str(text) => parse_bool(text).map(Any::Bool),
+                _ => None,
+            },
+            field_type::NUMBER => match value {
+                Any::Int(_) | Any::Float(_) => Some(value.clone()),
+                Any::Str(text) => text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(Any::Float),
+                _ => None,
+            },
+            field_type::SELECT => {
+                let text = scalar(value)?;
+                self.offers(&text).then_some(Any::Str(text))
+            }
+            field_type::MULTI_SELECT => {
+                let items: Vec<&Any> = match value {
+                    Any::Seq(items) => items.iter().collect(),
+                    Any::Str(_) => vec![value],
+                    _ => return None,
+                };
+                let mut out: Vec<Any> = Vec::new();
+                for item in items {
+                    let Some(text) = scalar(item) else { continue };
+                    if !self.offers(&text) || out.contains(&Any::Str(text.clone())) {
+                        continue;
+                    }
+                    out.push(Any::Str(text));
+                }
+                Some(Any::Seq(out))
+            }
+            field_type::GROUP => {
+                let Any::Map(values) = value else {
+                    return None;
+                };
+                Some(Any::Map(self.fields.resolve(values)))
+            }
+            field_type::REPEAT => match value {
+                Any::Seq(items) => Some(Any::Seq(
+                    items.iter().filter_map(|i| self.entry(i)).collect(),
+                )),
+                Any::Map(_) => self.entry(value).map(|one| Any::Seq(vec![one])),
+                Any::Str(text) => Some(Any::Seq(
+                    text.split('\n')
+                        .filter_map(|line| self.entry(&Any::Str(line.into())))
+                        .collect(),
+                )),
+                _ => None,
+            },
+            _ => scalar(value).map(Any::Str),
+        }
+    }
+
+    /// Reads one entry of a repeat.
+    ///
+    /// A line of text is an entry too, its parts separated by `|` and taken as
+    /// the fields in order, so a list a theme used to ask for as text, one
+    /// `About | /about/` per line, reads as the list it always described.
+    fn entry(&self, value: &Any) -> Option<Any> {
+        match value {
+            Any::Map(values) => Some(Any::Map(self.fields.resolve(values))),
+            Any::Str(line) => {
+                if line.trim().is_empty() {
+                    return None;
+                }
+                let fields = values_of(&self.fields);
+                let mut stored = BTreeMap::new();
+                for (i, part) in line.split('|').enumerate() {
+                    if let Some(field) = fields.get(i) {
+                        stored.insert(field.key.clone(), Any::Str(part.trim().into()));
+                    }
+                }
+                Some(Any::Map(self.fields.resolve(&stored)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Reads a value as text: a number or a boolean written without quotes is still
+/// text to a field that asks for text.
+fn scalar(value: &Any) -> Option<String> {
+    match value {
+        Any::Str(text) => Some(text.clone()),
+        Any::Bool(flag) => Some(flag.to_string()),
+        Any::Int(number) => Some(number.to_string()),
+        // Go writes a float with `%v`, which drops the fractional part of a
+        // whole number, and that is what a template has always been handed.
+        Any::Float(number) => Some(crate::config::go_float_text(*number)),
+        Any::Null | Any::Seq(_) | Any::Map(_) => None,
+    }
+}
+
+/// Reads true or false the way `strconv.ParseBool` does, which is the set of
+/// spellings a hand-written configuration is allowed to use.
+fn parse_bool(text: &str) -> Option<bool> {
+    match text.trim() {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
     }
 }
 
@@ -674,5 +899,172 @@ mod tests {
         for text in ["", "#ab", "#abcde", "abc", "#gggggg"] {
             assert!(!is_hex_color(text), "{text}");
         }
+    }
+
+    /// A theme's form, as `theme.yaml` declares one: two sections, one holding a
+    /// group and a repeat of its own, and one field outside them.
+    fn theme_form() -> Schema {
+        fields(
+            r##"- key: look
+  type: section
+  fields:
+    - key: accent
+      type: color
+      default: "#7d5c3c"
+    - key: social
+      type: group
+      fields:
+        - {key: github, type: string}
+        - {key: followers, type: number}
+- key: nav
+  type: section
+  fields:
+    - key: links
+      type: repeat
+      fields:
+        - {key: label, type: string}
+        - {key: url, type: url}
+- key: show
+  type: boolean
+  default: true
+"##,
+        )
+    }
+
+    #[test]
+    fn a_section_is_a_heading_and_its_fields_hold_values_on_its_level() {
+        let schema = theme_form();
+        assert_eq!(
+            schema.field("accent").map(|field| field.kind.as_str()),
+            Some(field_type::COLOR),
+            "a section is not a field a value is stored under"
+        );
+        assert!(schema.field("look").is_none());
+        assert_eq!(
+            schema.lookup(&["social", "github"]).map(|f| f.key.as_str()),
+            Some("github"),
+            "a path reaches into a group"
+        );
+        assert!(
+            schema.lookup(&["links", "label"]).is_none(),
+            "an entry of a repeat is not addressed one by one"
+        );
+    }
+
+    #[test]
+    fn the_defaults_of_a_form_are_flat_and_a_repeat_starts_empty() {
+        let defaults = theme_form().defaults();
+        assert_eq!(
+            defaults.get("accent"),
+            Some(&Any::Str("#7d5c3c".to_owned()))
+        );
+        assert_eq!(defaults.get("show"), Some(&Any::Bool(true)));
+        assert_eq!(defaults.get("links"), Some(&Any::Seq(Vec::new())));
+        assert!(
+            !defaults.contains_key("look"),
+            "no value is stored under it"
+        );
+    }
+
+    #[test]
+    fn a_stored_value_is_read_as_the_type_its_field_declares() {
+        let stored: BTreeMap<String, Any> = serde_yaml::from_str(
+            "accent: \"#a3473b\"\nshow: \"false\"\nsocial:\n  github: kite\n  followers: 12\n",
+        )
+        .expect("parses");
+        let values = theme_form().resolve(&stored);
+        assert_eq!(values.get("accent"), Some(&Any::Str("#a3473b".to_owned())));
+        assert_eq!(
+            values.get("show"),
+            Some(&Any::Bool(false)),
+            "a quoted false is still false"
+        );
+        assert_eq!(
+            values.get("social"),
+            Some(&Any::Map(BTreeMap::from([
+                ("github".to_owned(), Any::Str("kite".to_owned())),
+                ("followers".to_owned(), Any::Int(12)),
+            ]))),
+            "a group is always a map, with its own fields read"
+        );
+        assert_eq!(
+            values.get("links"),
+            Some(&Any::Seq(Vec::new())),
+            "a repeat nobody filled in is a list, so a template can loop over it"
+        );
+    }
+
+    #[test]
+    fn a_value_the_field_cannot_read_falls_back_to_its_default_and_a_key_it_does_not_declare_is_kept()
+     {
+        let stored: BTreeMap<String, Any> =
+            serde_yaml::from_str("show: not a yes or a no\naccent: [/a, /b]\nunheard_of: 7\n")
+                .expect("parses");
+        let values = theme_form().resolve(&stored);
+        assert_eq!(values.get("show"), Some(&Any::Bool(true)));
+        assert_eq!(
+            values.get("accent"),
+            Some(&Any::Str("#7d5c3c".to_owned())),
+            "a list is not a colour, so the default is"
+        );
+        assert_eq!(
+            values.get("unheard_of"),
+            Some(&Any::Int(7)),
+            "the schema is not a filter on the file"
+        );
+
+        // Reading is the lenient half of the pair, and checking is the strict
+        // one: a page is drawn with whatever a hand-written file holds rather
+        // than failing to draw, while a form that writes a colour is told what
+        // is wrong with it.
+        let typed = BTreeMap::from([("accent".to_owned(), Any::Str("ultramarine".to_owned()))]);
+        assert_eq!(
+            theme_form().resolve(&typed).get("accent"),
+            Some(&Any::Str("ultramarine".to_owned()))
+        );
+        assert_eq!(
+            theme_form()
+                .field("accent")
+                .map(|field| field.check(&Any::Str("ultramarine".to_owned()))),
+            Some("want a color written as #rrggbb, such as #7d5c3c".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_list_written_as_one_line_per_entry_reads_as_the_list_it_describes() {
+        let stored: BTreeMap<String, Any> = serde_yaml::from_str(
+            "links: \"About | /about/\\nCode | https://example.com/code\\n\"\n",
+        )
+        .expect("parses");
+        let values = theme_form().resolve(&stored);
+        assert_eq!(
+            values.get("links"),
+            Some(&Any::Seq(vec![
+                Any::Map(BTreeMap::from([
+                    ("label".to_owned(), Any::Str("About".to_owned())),
+                    ("url".to_owned(), Any::Str("/about/".to_owned())),
+                ])),
+                Any::Map(BTreeMap::from([
+                    ("label".to_owned(), Any::Str("Code".to_owned())),
+                    (
+                        "url".to_owned(),
+                        Any::Str("https://example.com/code".to_owned())
+                    ),
+                ])),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_number_written_where_text_is_asked_for_is_text_the_way_go_writes_it() {
+        assert_eq!(scalar(&Any::Int(12)), Some("12".to_owned()));
+        assert_eq!(scalar(&Any::Float(1.5)), Some("1.5".to_owned()));
+        assert_eq!(
+            scalar(&Any::Float(1_000_000.0)),
+            Some("1e+06".to_owned()),
+            "Go prints a million in exponent form, and a template has always seen that"
+        );
+        assert_eq!(scalar(&Any::Bool(true)), Some("true".to_owned()));
+        assert_eq!(scalar(&Any::Seq(Vec::new())), None, "a list is not text");
     }
 }

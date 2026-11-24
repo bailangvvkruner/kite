@@ -27,12 +27,12 @@ use crate::wire;
 
 /// `GET /api/v1/content-types`.
 pub async fn get(state: &State) -> Response {
-    let config = &state.project.config;
+    let project = state.project().await;
+    let config = &project.config;
     let new_category = config.content.new_category(&config.site.language);
-    let layouts = &state.project.theme.layouts;
+    let layouts = &project.theme.layouts;
 
-    let items: Vec<wire::ContentType> = state
-        .project
+    let items: Vec<wire::ContentType> = project
         .kinds
         .iter()
         .map(|kind| wire::ContentType {

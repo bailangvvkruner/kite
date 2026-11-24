@@ -14,8 +14,9 @@
 //! site's language through `packs/`, and until that is ported a label a pack
 //! would have translated is answered as the theme wrote it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use kite_site::schema::Schema;
 use serde::Deserialize;
 
 /// Where a site keeps the themes it installed.
@@ -49,6 +50,25 @@ impl Layout {
     }
 }
 
+/// A menu a theme draws, which the site fills in.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Menu {
+    pub name: String,
+    pub label: String,
+    /// What the menu is for, in the theme author's words.
+    pub description: String,
+    /// How many levels of links it draws; 1 is a row of links.
+    pub depth: i64,
+}
+
+impl Menu {
+    /// The levels the theme draws, with 0 read as the row of links it means.
+    pub fn levels(&self) -> i64 {
+        self.depth.max(1)
+    }
+}
+
 /// The parsed `theme.yaml`, reduced to what the API answers about.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -60,6 +80,24 @@ pub struct Manifest {
     pub title: String,
     pub description: String,
     pub layouts: Vec<Layout>,
+    pub menus: Vec<Menu>,
+    /// What the theme can be configured with. A theme author gets a settings
+    /// form without writing any admin code, so this is the form.
+    pub settings: Schema,
+    /// How many items a page of each listing shows when the theme would rather
+    /// not follow `build.pageSize`.
+    pub pagination: std::collections::BTreeMap<String, i64>,
+}
+
+/// The file a named theme is read from, when it is one the site installed.
+///
+/// The built-in theme is compiled in: it has no file to read, and nothing on
+/// disk can change it.
+pub fn manifest_path(root: &Path, name: &str) -> Option<PathBuf> {
+    if !valid_name(name) || name == BUILTIN {
+        return None;
+    }
+    Some(root.join(DIR).join(name).join(MANIFEST))
 }
 
 /// Reads the theme a site names: its own under `themes/`, or the built-in one.
@@ -103,6 +141,22 @@ mod tests {
         let theme = open(Path::new("."), "").expect("the built-in theme parses");
         assert_eq!(theme.name, "default");
         assert!(!theme.layouts.is_empty(), "it offers a layout to choose");
+    }
+
+    #[test]
+    fn the_built_in_theme_declares_the_settings_it_draws_with() {
+        let theme = open(Path::new("."), "").expect("the built-in theme parses");
+        let look = theme.settings[0].clone();
+        assert_eq!(look.key, "look");
+        assert_eq!(look.kind, "section");
+        assert_eq!(look.fields[0].key, "accent");
+        assert_eq!(
+            look.fields[0].default,
+            Some(kite_site::config::Any::Str("#7d5c3c".to_owned())),
+            "the accent a page is drawn with before anyone chooses one"
+        );
+        assert_eq!(theme.menus[0].name, "main");
+        assert_eq!(theme.menus[0].levels(), 1, "0 depth means a row of links");
     }
 
     #[test]

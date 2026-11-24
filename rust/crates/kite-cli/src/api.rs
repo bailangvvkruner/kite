@@ -9,7 +9,8 @@
 //! side forgot it publishes, and a 501 is the truth.
 //!
 //! Ported so far: `GET /setup`, `GET /site`, `GET /auth/session`, `GET
-//! /content-types`, `GET /contents`, `GET /contents/{id}`, `GET /taxonomies`.
+//! /content-types`, `GET /settings`, `GET /contents`, `GET /contents/{id}`,
+//! `GET /taxonomies`.
 //! The order they were ported in is the order a
 //! browser meets them: a screen asks for the site, then whether setup is needed,
 //! then who is signed in, and only then for the contents it draws. Working in
@@ -162,6 +163,9 @@ async fn answer(
         }
         if path == "/content-types" {
             return crate::content_types::get(&state).await;
+        }
+        if path == "/settings" {
+            return crate::settings::get(&state).await;
         }
         if path == "/taxonomies" {
             return crate::taxonomies::get(&state).await;

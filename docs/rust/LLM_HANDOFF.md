@@ -20,8 +20,9 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.11（S11→S17），未决看 §7。
-> 一句话现状（S17 结束）：`--impl=rust` 下 API 已逐字节搬了八条读，e2e **15 红 / 3 绿**（仍是写路径与认证拖着）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.12（S11→S18），未决看 §7。
+> 一句话现状（S18 结束）：`--impl=rust` 下 API 已逐字节搬了九条读，e2e **15 红 / 3 绿**
+> （红数没动，但 `/settings` 那一屏现在只差它的**写**；见 §5.12 末尾的归因）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -150,6 +151,7 @@ rust/
       src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
       src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
+      src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
       src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind / count_terms、where/order/cursor 子句
       src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
       src/release.rs         这个站点用哪个 Kite 构建：kite.lock 的 pin、kitew 脚本、deploy.yml、版本号规则
@@ -159,6 +161,7 @@ rust/
       src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
       src/content_types.rs   `GET /content-types`：注册表 + 主题 layouts + 站点自己的“未分类”词
       src/theme.rs           读一个主题的描述符（`theme.yaml`）：内嵌默认主题共用仓库那一份，别的不回落
+      src/settings.rs        `GET /settings`：站点自己的设置、主题声明的表单、解析后的取值、菜单、可写路径、ETag
       tests/version.rs       把输出形状钉死
     kite-index/             读 read model（turso）
       src/lib.rs             Index / Table / Column / Cell，SCHEMA = include_str!(内部那条 schema.sql)
@@ -667,6 +670,78 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 
 ---
 
+## 5.12 S18：`GET /api/v1/settings` —— 第一条“答案属于主题”的读
+
+前八条读都是站自己的事：它的配置、它的索引、它的账号。
+这一条不是。`/settings` 的四块里，三块来自 `kite.yaml`，第四块是**一个它从没听过的主题声明的表单**：
+`theme.yaml` 声明字段（类型、选项、默认值、分组），站点把值存在 `theme.settings.*` 下面，
+两边要把它画成同一张表单。一个把“设置表单”写死的实现，能通过只比站点自己那几格的测试，
+却会把每个装上去的主题都丢掉。
+
+它也是第一条带 **ETag** 的读：表单保存时用 `If-Match` 把这个值发回来，
+所以“用旧版本画出的表单去保存新版本”是编辑室必须能分辨的事。头与正文一样逐字节比。
+
+**做了什么**
+
+- **`kite-site/src/schema.rs` 长出读取侧**：`pub trait Values for [Field]`（`field`/`lookup`/`defaults`/`resolve`）、
+  `Field::resolve`（读不成就回默认）、`Field::read`（7 类值的“读成什么”：boolean 走 Go `ParseBool` 的全拼写
+  `1/t/T/true/…`、number 接整数/浮点/字符串且必须有限、select·multiselect 按 `options` 过滤并去重、
+  group 递归、repeat 接 `[]any`/map/按行拆的字符串）、`Field::entry`（`|` 拆一行）、`scalar`、`parse_bool`。
+- **`kite-site/src/config.rs`**：`go_float_text`（镜像 Go `%v`：0→`"0"`、`1e-4..1e6` 十进制、外面 `e±NN`）——
+  **与 `go_f64` 是两件事**（D46）。
+- **`kite-cli/src/theme.rs`**：`Manifest` 扩到 `settings`（就是上面那个 `Schema`）、`menus[]`（name/label/description/depth，
+  `levels()` 把 0 读成 1）、`pagination`；新增 `manifest_path`（内嵌主题没有文件可言）。
+- **`kite-cli/src/settings.rs`（新，~250 行含 4 单测）**：15 条具名可写路径 + `theme.settings.*` + `menus.*`；
+  `build.pagination` 是主题声明与站点覆盖的**叠加**（站点有意见就听站点的）；theme.values 是 `schema.resolve(stored)`；
+  menus 递归带上 children 与 params；ETag = 引号化的 `"sha256:<kite.yaml 的摘要>"`。
+- **`kite-cli/src/project.rs`：`Live`**——项目会**跟着文件走**。理由见下面“为什么要先补这一块”。
+- **对拍**（`internal/serve/settings_parity_test.go`，四个测试）：内建主题的表单/取值/菜单/可写路径全字节；
+  站点自带的主题（section 嵌套 + `"false"` 字符串 + 读不成布尔的值回默认 + 未声明的 `extra:7` 透传 +
+  `About | /about/` 读成一条记录）+ 主题 `pagination` 与站点覆盖；menus 的 params/children；
+  **改 `kite.yaml` 之后 ETag 跟着变**（且等于新字节的 sha256）。
+
+**三个反证**（每个都先红后绿）
+
+| 改什么 | 红在哪 | 说明 |
+|---|---|---|
+| `resolve` 不摊平 section | values 整格变成存的原文（`"nav":"About \| /about/"`、`"show_summary":"false"`） | section 只是表单里的小标题，字段坐在它所在那一层（D48） |
+| ETag 不加引号 | `ETag: go "\"sha256:bb45…\"", rust "sha256:bb45…"` | 顺带证明摘要本身与 Go 逐字节相同 |
+| `Live::settled` 恒真 | 改完 `kite.yaml` 后 `/settings` 还在答旧标题、旧 ETag | “读一次就永远算数”正是这一片要拆的东西 |
+
+**两个只有真写才知道的坑**
+
+1. **`Schema` 是 `Vec<Field>` 的类型别名，Rust 不许给别名做 inherent impl（E0116）**。
+   方法只能挂在 trait 上：`pub trait Values { … } impl Values for [Field] { … }`，
+   于是**每个调用处都要 `use kite_site::schema::Values;`**——忘了就是 E0599，报错信息还不提 trait。
+2. **Go 的 `Schema.values()` 会把 section 摊平**（`the fields of a section are found as if the section were not there`）。
+   第一版直接把 `self` 当列表逆序遍历，于是 values 里只剩下存的原文：section 里的字段一个也没被读过。
+   修法不是“多走近一层”，而是让 `field`/`defaults`/`resolve` 都走 `values_of(self)`。
+
+**为什么要先补 `Live`（项目跟着文件走）**
+
+`/settings` 一搬，e2e 的 `settings.spec.ts` 就往前走了一步，然后在 `Site.editConfig` 停下：
+它改完 `kite.yaml` 会**等 `/settings` 的 ETag 变**（最多 10 秒，每 50ms 一次）——
+而 Rust 是启动时读一次配置就再也不看。Go 那边有文件监视线程，每有变动就 `Reload`；
+Rust 以前靠“反正 Go 先开门”搭便车，现在到了这一格就搭不下去了。
+
+补法不是把 Go 的 watcher 搬过来（那是 R3 的活），而是把契约说清：
+**一份答案只取决于两份文件的字节**（`kite.yaml` 与它点名的 `themes/<name>/theme.yaml`）。
+于是每请求只多做两次读文件 + sha256（约几十微秒），字节一样就直接答，不一样才重读整个项目；
+同一瞬间的一批请求只解析一次（`tokio::sync::Mutex`）；读坏了就继续用上一份并**每种磁盘状态只说一次**
+（Go 的 watcher 也是“reload failed，站继续按原样服务”）。Rust 单测三个：改了跟、主题改了也跟、
+坏文件不换且在修好后恢复。
+
+**e2e 第七次归因**
+
+**15 红 / 3 绿 —— 红数一点没动**，但 `settings.spec.ts` 的 trace 从
+`the server never read the new kite.yaml` 变成了 `GET /settings → 200` 之后唯一那条 `PUT /api/v1/settings → 501`。
+也就是说：**这一屏的读做完了，它现在只差它自己的写**（`PUT /settings` 属于写路径 + `kite.yaml` 的往返编辑）。
+剩下的 501 列表里 `/settings`（GET）已经不在了：`/account`、`/publish`、`/taxonomies/{t}/terms`、
+`/wordcount`、`/contents`（POST/DELETE）、`/contents/{id}`（PUT）、`/contents/{id}/media`、`PUT /settings`。
+**纪律再确认**：红数是屏幕，不是端点；这一次进度只能从 trace 的那一行看出来。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -715,6 +790,11 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 | D42 | 11-25 | 内嵌默认主题用 `include_str!("../../../../themes/default/theme.yaml")`，**与 Go 的 `go:embed` 共用仓库那一份** | 两份 `theme.yaml` 就是两个契约；共一份时“无主题的站两边必同答”，而且改主题的人不会忘改第二处 |
 | D43 | 11-25 | `Any` 的 `Serialize` 把整值浮点写成整数（`go_f64`，整值且在 2^53 内） | Go 的 `encoding/json` 把 `float64(1)` 写成 `1`，主题里的 `min: 1` 不能在 studio 里变成 `1.0`；刚刚 S17 对拍就红在这里 |
 | D44 | 11-25 | 主题缺失/坏 manifest = **打开项目失败**，不回落默认 | 同 Go 的 `loadTheme`：一个站写了一个不存在的主题名，静默地换成默认主题就是“看着能开、实际不是你的站” |
+| D45 | 11-25 | `Schema` 是 `Vec<Field>` 的别名 → schema 的读取方法挂在 **`pub trait Values for [Field]`** 上（Rust 不许给别名做 inherent impl，E0116） | 为了“类型别名也是 schema”就把 `Schema` 改成 newtype，会把 270 个字段的序列化形状、`serde` 行为和 dump 全缡进去；trait 是 Rust 对这一格的写法（铁律 #15）。代价：调用处必须 `use kite_site::schema::Values` |
+| D46 | 11-25 | **`go_float_text` 与 `go_f64` 分开**：前者镜像 Go `%v`（0→`"0"`；`1e-4≤\|x\|<1e6` 十进制；其余 `e±NN`），只用于“数字当文本”；后者只用于 JSON 序列化 | 同一个 `float64` 在两个地方被 Go 写成两种文字：`encoding/json` 写 `1`，`fmt.Sprint` 写 `1e+06`。合成一个函数必定在一个方向上错，而错的那一边是一个主题设置值 |
+| D47 | 11-25 | `/settings` 的 **ETag = 引号化的 `"sha256:<hex>"`**，摘要来自打开项目时对 `kite.yaml` 字节的 sha256（`Project.revision`） | 表单保存要带 `If-Match`，而 Go 的 `etag()` 就是把 `ConfigRevision` 加引号；不加引号是一个强验证器变成两个弱字串 |
+| D48 | 11-25 | `Values::field`/`defaults`/`resolve` 必须**摊平 section**（走 `values_of`） | Go 的 `Schema.values()` 明确说“section 的字段就像 section 不在一样”：section 是表单里的小标题，不是值。不摊平则 section 里的字段一个都读不到，而两边 dump 依旧一样 |
+| D49 | 11-25 | 项目**跟着文件走**，但只跟**两份**：`kite.yaml` 与它点名的 `theme.yaml`；比的是**字节的 sha256**，不是 mtime | ① 不搬 Go 的 watcher（那是 R3）：要的只是“一份答案只取决于某些字节”；② 比字节是因为同一时钟滴答内的保存也是保存，mtime 会漏；③ 只跟这两份是因为其余答案来自**实时查的索引库**（内容改动 Go 索引器写完就可见），而“任何文件变了就重算路由”属于站点渲染 |
 
 ---
 
@@ -722,10 +802,11 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 
 1. ~~help 是否属于契约~~ → **已拍板，不算（D7）**。
 2. **parity 的适用范围**：CLI、admin、index、config、内容树（items）已覆盖（S3/S5/S6/S9/S10）；
-   API 覆盖到「路由存在性」（S7）+ 八条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
-   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`）。其余端点字节要一条一条搬，且**单位是屏幕**：
+   API 覆盖到「路由存在性」（S7）+ 九条真路由逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
+   S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
+   S18 `GET /settings`）。其余端点字节要一条一条搬，且**单位是屏幕**：
    /site → /setup → /auth/session 是串着的门，再往后一屏是**并行五条读**（§5.9 末尾、§5.10），
-   剩下 `/settings`、`/account`、`/publish` 三条大件（加上 S17 数出来的 `/wordcount`、`/taxonomies/{t}/terms` 两条小件）。
+   现在剩下两条便宜的小件（`/wordcount`、`/taxonomies/{t}/terms`）与三件大的（`/account`、`/publish`、写路径）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -794,3 +875,14 @@ S14 的 trace 说下一道门是它，但它和前三片有本质区别：**答�
 30. **`include_str!` 的相对路径只在 workspace 里成立**（未验证假设）：`kite-cli/src/theme.rs` 用
     `../../../../themes/default/theme.yaml` 拿到仓库那一份；把 crate 单独拷出去构建会失败。
     与 `kite-index` 吃 `internal/index/schema.sql` 是同一类依赖，写法一致，但建构契约要写进 README。
+31. **`/settings` 只搬了读**（S18）：`PUT /api/v1/settings` 仍是 501，而它是「往 `kite.yaml` 里写值」——
+    属于写路径（保注释的往返编辑 + 15 条路径的校验 + `If-Match`）。e2e 的 `settings.spec.ts` 现在就停在那一行。
+32. **`Live` 与 Go 的 watcher 不是同一件事**（D49）：Go 任何文件变了就 `Reload` 并重算路由，
+    Rust 只盯 `kite.yaml` 与主题描述符的字节，其他变动靠“反正索引是实时查的”与“渲染还没搬”。
+    **一旦 Rust 当索引器或开始渲染，这一条就要重拍**：那时“内容变了”也得让某个东西重算。
+33. **`Live` 的失败只在 stderr 说一次**（未验证假设）：Go 把 reload 失败记进它的日志（同一句 `reload failed` + `err`），
+    Rust 是一行 `eprintln!`，且**只在该磁盘状态第一次被拒时说**。没有对拍验过失败路径：
+    它不改变任何响应（老项目继续答），但“两边日志同形”从未被当成契约。
+34. **`theme.values` 的键序靠 `BTreeMap`**（S18）：Go 那边是 `map[string]any`，`encoding/json` 输出时按**排好序的键**，
+    所以对一个 `BTreeMap` 逐字节相同；但这条依赖只在 `TestTheRustApiResolvesAThemesOwnSettings` 的一张“多键”表上验过，
+    `go_float_text` 的指数分支（`1e+06`）只在 Rust 单测里验过，**没有与 Go 对拍过**。

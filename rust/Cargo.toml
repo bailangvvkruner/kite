@@ -13,7 +13,7 @@ repository = "https://github.com/kite-plus/kite"
 # already renamed itself once (limbo -> turso), and a caret requirement on a
 # 0.x version would follow every breaking change it makes next.
 turso = "=0.9.0-pre.6"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 
 # The admin and the API are one program serving one port, in Rust as in Go.
 axum = "0.8"

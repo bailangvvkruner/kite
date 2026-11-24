@@ -16,7 +16,8 @@ use crate::wire;
 
 /// `GET /api/v1/taxonomies`.
 pub async fn get(state: &State) -> Response {
-    let names = kite_site::types::taxonomy_names(&state.project.kinds);
+    let project = state.project().await;
+    let names = kite_site::types::taxonomy_names(&project.kinds);
 
     let mut items = Vec::with_capacity(names.len());
     for name in names {
@@ -27,10 +28,9 @@ pub async fn get(state: &State) -> Response {
         items.push(wire::Taxonomy {
             name: name.clone(),
             terms,
-            url: state
-                .project
+            url: project
                 .resolver
-                .for_taxonomy(&name, &state.project.config.site.language),
+                .for_taxonomy(&name, &project.config.site.language),
         });
     }
 

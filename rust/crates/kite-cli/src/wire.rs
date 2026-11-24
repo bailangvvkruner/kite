@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use kite_site::config::Any;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -231,6 +232,109 @@ pub struct Taxonomy {
     pub name: String,
     pub terms: i64,
     pub url: String,
+}
+
+/// Everything a project lets a configuration form see and set.
+///
+/// The shape is the file's own vocabulary rather than the theme's: a form asks
+/// for `site.base_url` because `kite.yaml` says `baseURL`, and `writable` is the
+/// list of paths a save may name, so a client can offer what it may do instead
+/// of discovering it by being refused.
+#[derive(Debug, Serialize)]
+pub struct Settings {
+    pub site: SiteSettings,
+    pub content: ContentSettings,
+    pub build: BuildSettings,
+    pub theme: ThemeSettings,
+    /// The site's menus by name. Which of them the theme draws, and how deep,
+    /// is `theme.menus`.
+    pub menus: BTreeMap<String, Vec<MenuEntry>>,
+    pub writable: Vec<String>,
+}
+
+/// One link of a site's menu, as `kite.yaml` holds it.
+#[derive(Debug, Serialize)]
+pub struct MenuEntry {
+    pub name: String,
+    /// A path within the site, such as `/about/`, or a full address. Empty for
+    /// an entry that only heads its children.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Any>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<MenuEntry>,
+}
+
+/// The site's own description.
+#[derive(Debug, Serialize)]
+pub struct SiteSettings {
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub base_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub language: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// An IANA zone dates are shown in, empty to show each date in the zone it
+    /// was written with.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub timezone: String,
+    /// Asks search engines to leave the site out of their results.
+    #[serde(skip_serializing_if = "is_false")]
+    pub noindex: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub head_html: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub footer_html: String,
+}
+
+/// How new items start.
+#[derive(Debug, Serialize)]
+pub struct ContentSettings {
+    /// The category a new item of a kind with categories starts in, empty for
+    /// none.
+    pub default_category: String,
+}
+
+/// How the site's listings and feed are cut.
+#[derive(Debug, Serialize)]
+pub struct BuildSettings {
+    pub page_size: i64,
+    pub feed_limit: i64,
+    /// The kinds of listing that do not page by `page_size`, and how many items
+    /// a page of each shows: what the theme declares, and over it
+    /// `build.pagination`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pagination: BTreeMap<String, i64>,
+}
+
+/// A theme's declared settings and their current values.
+#[derive(Debug, Serialize)]
+pub struct ThemeSettings {
+    pub name: String,
+    #[serde(skip_serializing_if = "Schema::is_empty")]
+    pub schema: Schema,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, Any>,
+    /// The menus the theme draws, which the site fills in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub menus: Vec<ThemeMenu>,
+}
+
+/// A menu a theme draws.
+#[derive(Debug, Serialize)]
+pub struct ThemeMenu {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// How many levels of links it draws; 1 is a row of links.
+    pub depth: i64,
 }
 
 /// Projects an indexed row onto the wire, as `summaryOf` does.

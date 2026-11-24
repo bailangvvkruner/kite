@@ -22,10 +22,11 @@ use crate::wire;
 
 /// `GET /api/v1/site`.
 pub async fn get(state: &State) -> Response {
-    let config = &state.project.config;
+    let project = state.project().await;
+    let config = &project.config;
 
     let mut counts = BTreeMap::new();
-    for kind in &state.project.kinds {
+    for kind in &project.kinds {
         match state.index.count_kind(&kind.kind).await {
             Ok(total) => counts.insert(kind.kind.clone(), total),
             Err(err) => return internal(err),
@@ -45,7 +46,7 @@ pub async fn get(state: &State) -> Response {
         runtime: "serve".to_owned(),
         theme: config.theme.name.clone(),
         version: kite_core::VERSION.to_owned(),
-        kite: KiteRelease::of(&state.project.root, kite_core::VERSION),
+        kite: KiteRelease::of(&project.root, kite_core::VERSION),
         writable: state.writable,
         // Content the index refused. This server does not run the reconcile
         // that finds them (the Go side does, and writes the index both sides
