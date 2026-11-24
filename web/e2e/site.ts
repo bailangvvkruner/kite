@@ -201,7 +201,20 @@ export class Site {
   }
 
   private async listen(bin: string, watch: boolean) {
-    const flags = ["--admin", "--write", "--drafts", "--port", "0", "--live-reload=false", `--watch=${watch}`];
+    // The studio is the same bytes whichever side answers the API, so the same
+    // suite can drive either. KITE_SERVE_IMPL names the one to run.
+    const impl = process.env.KITE_SERVE_IMPL;
+    const flags = [
+      "--admin",
+      "--write",
+      "--drafts",
+      "--port",
+      "0",
+      "--live-reload=false",
+      `--watch=${watch}`,
+      ...(impl ? [`--impl=${impl}`] : []),
+      ...(impl && process.env.KITE_RUST_BIN ? [`--rust-bin=${path.resolve(process.env.KITE_RUST_BIN)}`] : []),
+    ];
     const server = spawn(bin, ["serve", ...flags], {
       cwd: this.root,
       env: this.env,

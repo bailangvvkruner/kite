@@ -43,6 +43,8 @@
 | **Cargo 网络** | 直接用 `cargo build` 会报 `over proxy 127.0.0.1`（幽灵代理：系统 `ProxyEnable=0`、环境变量也干净，但 cargo 仍走它）。见下方「禁止代理」 |
 | 离线构建 | 本地 cache 已有 836+ 个 crate（含 clap / serde_json / axum / tokio / turso 全套）→ `cargo build --offline` 可靠且更快 |
 | bash / make | **本机都没有**。本地一律直接调 `cargo` / `go`；`make` 目标只保证在 CI（Linux）上成立 |
+| **Node / pnpm** | Node `v26.13.1` 解压在 `D:\nodejs\node-v26.13.1-win-x64`（**不在 PATH**，用时前置），pnpm 10.11.1 装在 `D:\rust\cargo`（`npm i -g pnpm@10`）。npm 镜像设为 `registry.npmmirror.com` |
+| **网络** | 不是永久断的：S11 时 npmjs / nodejs.org 都通，`pnpm install` 与 Playwright 下载都成功。cargo 仍走离线（快且免幽灵代理） |
 | C 工具链 | `D:\rust\mingw64\bin\{gcc,cc}.exe`，已在 PATH。**现在用不上了**（turso 是纯 Rust）；留着作为 rusqlite 备选方案的路 |
 
 长命令要带 `timeout`，`cargo` 的输出走 stderr，PowerShell 会当成错误（不代表失败）。
@@ -59,6 +61,19 @@ cargo --config ..\docs\rust\noproxy.toml build
 cargo build --offline
 cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
+
+# 真 admin（约 1 分钟；产物 web/dist 被 .gitignore 忽略，只留 .gitkeep）
+$env:PATH = "D:\nodejs\node-v26.13.1-win-x64;$env:PATH"
+cd D:\aaa\git\github\kite\web
+pnpm install --frozen-lockfile
+pnpm build
+# 嵌进两个二进制
+cd .. ; go build -o bin/kite.exe ./cmd/kite
+cd rust ; cargo build --offline -p kite-cli
+# 浏览器套件（仓库自带 11 个 spec，需要先 playwright install chromium）
+cd ..\web ; $env:KITE_BIN="D:/aaa/git/github/kite/bin/kite.exe" ; pnpm e2e
+# 同一套 spec 打 Rust API（今天红在 /api/v1 的 501）
+$env:KITE_SERVE_IMPL="rust" ; $env:KITE_RUST_BIN="D:/aaa/git/github/kite/rust/target/debug/kite.exe" ; pnpm e2e
 
 # Go
 cd D:\aaa\git\github\kite
@@ -235,6 +250,37 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 
 ---
 
+## 5.5 S11：真 admin 在本机跑起来了，浏览器 E2E 有了
+
+这一节记的是「后台真的能用」，不是「路由存在」。
+
+**装出来的东西（都在 D 盘）**：Node `v26.13.1` 解压到 `D:\nodejs\node-v26.13.1-win-x64`（无安装器，PATH 前插），
+`npm i -g pnpm@10` → `D:\rust\cargo` 之外的全局面；`pnpm install --frozen-lockfile` + `pnpm build` 出 `web/dist`（126 个文件）。
+镜像走 `registry.npmmirror.com`（本机直连 npmjs 慢）。Playwright 的 chromium 下到 `%LOCALAPPDATA%\ms-playwright`。
+
+**两个二进制都嵌进了真 dist**：Go `go build -o bin/kite.exe ./cmd/kite`（49 MB）与 Rust `cargo build -p kite-cli`（`build.rs` 自动重跑）。
+`web/admin_parity_test.go` 仍绿，但现在比的是真 dist 的形状，不是假 `app-abc123.js`。
+
+**手动 E2E（真浏览器，指针、键盘、粘贴都是真的）**：
+1. `kite auth set-password --stdin` → `kite serve --admin --write`（注意：`serve` 的 `--admin` 默认 **false**，只有 `kite run` 默认 true）。
+2. Chromium 打开 `/admin/` → 登录（argon2id）→ 仪表盘。
+3. 写文章 → 保存 → 磁盘上出现 `content/posts/rust-takes-the-wheel/index.md`（232 字节，front matter 带 id/slug/status/created_at/categories），
+   `kite list` 里立刻有它（status=draft），索引库里有这一行。
+4. 打开已发布的 `A real post`，在编辑器里写一句、保存 → 文件正文变了、`Revision` 变了、`WordCount` 10、`ModifiedAt` 刷新，
+   `curl /posts/a-real-post/` **200**，正文里有那句话。
+
+**仓库自带的浏览器套件**（`web/e2e`，11 个 spec）：`KITE_BIN=bin/kite.exe pnpm e2e` → **14 passed / 4 failed**。
+四个红与本机环境有关，不是迁移引入：`publish.spec.ts` 的 git hook 用例（Windows 上没有可执行的 hook）、
+`editor.spec.ts` 两个（新文章落盘、磁盘冲突）、`apps.spec.ts` 一个（插件更新跨站）。**别把它们记成迁移的债**，
+要追就先在 `main` 上追。
+
+**新加的开关**：`web/e2e/site.ts` 认 `KITE_SERVE_IMPL`（+`KITE_RUST_BIN`），`make e2e-rust` 用同一套 spec 打 Rust。
+今天它是**红在起跑线上**：套件启动时先 `GET /api/v1/contents/<自己站的 id>` 确认“这是我这台服务器”，
+而 Rust 对这条回 501，于是 `kite serve never answered`。这就是 N3.5 第三步的验收门：什么时候 `make e2e-rust` 绿，
+什么时候后台的读写才真的换了人。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -271,8 +317,8 @@ S7 之后打算搬 `GET /site` + `/settings` + `/contents` 一族出去。读代
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
 6. **`-wal` 的归属**：turso 关闭时不 checkpoint（RETRO S2-6）。需要定一条：谁负责 checkpoint、什么时候 dump。
-7. **真 admin 在本机无法构建**（无 node/pnpm）。S6 证明的是“同一份 dist 两边发得一样”，不是“真 admin 能跑”。
-   要验证后者，需要装 Node 或把 CI 的 `make web` 产物当 artefact 拿下来。
+7. ~~真 admin 在本机无法构建~~ → **已解决（S11）**：Node/pnpm 装在 D 盘，`web/dist` 能编出来，浏览器 E2E 已跑通（见 §5.5）。
+   仍未验证的是：CI 里 `make web` 的产物与本机 dist 是否逐字节一致（哈希会随工具链变），以及四个与本机环境有关的 e2e 红。
 8. **本机有一个与迁移无关的已知红**：`go test ./internal/render/img` 的 `TestAPictureIsTheSameOnEveryMachine`
    （PNG 编码器摘要与本机 Go 版本不符，`fill to png made e970…, want 2bb6…`）。它没被本轮改动碰过，别去追。
 9. **`Cargo.lock` 在离线下改写过**：加 `serde_yaml` 时 cargo 把 `rand 0.8.8→0.8.6`、`rustix 1.1.6→1.1.5`

@@ -8,7 +8,7 @@ LDFLAGS  := -s -w \
 	-X github.com/kite-plus/kite/internal/buildinfo.Commit=$(COMMIT) \
 	-X github.com/kite-plus/kite/internal/buildinfo.Date=$(DATE)
 
-.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e docker perf rust-build rust-test rust-check parity parity-web
+.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e e2e-rust docker perf rust-build rust-test rust-check parity parity-web
 
 all: check build
 
@@ -38,6 +38,17 @@ e2e: web
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/$(BINARY) ./cmd/kite
 	cd web && $(PNPM) exec playwright install chromium
 	cd web && KITE_BIN=$(CURDIR)/bin/$(BINARY) $(PNPM) e2e
+
+# e2e-rust is the same browser suite with the API answered by the rust binary.
+# The studio is the same bytes either way, so only the answering changes; the
+# suite starts by asking /api/v1 for one of the site's own posts, which is why
+# it stays red until those routes stop saying "not ported yet".
+e2e-rust: build rust-build
+	cd web && $(PNPM) exec playwright install chromium
+	cd web && KITE_BIN=$(CURDIR)/bin/$(BINARY) \
+		KITE_SERVE_IMPL=rust \
+		KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
+		$(PNPM) e2e
 
 # perf times Kite against the latency targets in docs/design/architecture.md
 # §29 on a generated site of 2000 posts. It takes a while and depends on the

@@ -577,3 +577,66 @@ Rust 侧同一件：`id`/`kind`/`slug`/`title`/`status`/`locale`/`locator`/`path
 - **扫描的“谁算条目”**只覆盖了 bundle/single/_index/dotfile。`content/posts` 下非 markdown 扩展名的
   `.md.txt`、大小为 0 的文件、大小写扩展名（`.MD`）没验；Windows 与 Linux 上的路径大小写行为也没验。
 
+---
+
+## S11：真后台、真浏览器、真的写进了文件
+
+这一刀不搬任何 Go 代码。它把“用户能不能用”这件事从“我们觉得能”变成“屏幕上看得见”。
+
+### 做了什么
+
+- **在这台机器上装出了真 admin。** Node `v26.13.1`（zip，解压到 `D:\nodejs`，不进系统）+
+  `pnpm@10.11.1` + `pnpm install --frozen-lockfile` + `pnpm build` → `web/dist` 126 个文件。
+  之前 D14 说“没有 Node 也能对拍”，那条仍然成立；但“用户看到的那个后台长什么样”必须真的编一次才知道。
+- **两个二进制都嵌进了真 dist**：Go `bin/kite.exe`（49 MB）与 Rust `rust/target/debug/kite.exe`（`build.rs` 自己重跑）。
+  在同一个项目上各起一台，逐路径比：`/admin/`、`/admin/index.html`（301 `./`）、`/admin/favicon.svg`、
+  `/admin/assets/index-U5mI_W3F.js`（immutable 一年）、`/admin/missing.js`（404+nosniff）、
+  `/admin/settings/content/types`（SPA fallback）——**正文逐字节相同**，状态码相同，缓存头相同。
+  唯一差别是 HTTP 头名大小写（Go 规范化 `Content-Type`，hyper 输出小写），值一样。
+- **手动 E2E，指针和键盘都是真的**：登录 → 仪表盘 → 写文章 → 保存 → `content/posts/rust-takes-the-wheel/index.md` 出现
+  （232 字节，front matter 里有 id/slug/status/created_at/categories）→ `kite list` 立刻有它（draft）→ 索引库有这一行；
+  再打开已发布的 `A real post`，在编辑器里加一句、保存 → 文件正文变了、`Revision` 变了、`WordCount` 10、
+  `ModifiedAt` 刷新、`curl /posts/a-real-post/` **200** 且正文里有那句话。
+- **仓库自带的浏览器套件跑起来了**（`web/e2e`，11 个 spec，Chromium）：`KITE_BIN=bin/kite.exe pnpm e2e` →
+  **14 passed / 4 failed**。四个红：`publish.spec.ts` 的 git hook（Windows 上没有可执行 hook）、
+  `editor.spec.ts` 两个（新文章落盘、磁盘冲突）、`apps.spec.ts` 一个（插件跨站更新）。
+- **新增验收门**：`web/e2e/site.ts` 认 `KITE_SERVE_IMPL`（+`KITE_RUST_BIN`），`make e2e-rust` 用同一套 spec 打 Rust。
+  今天红在起跑线上：套件启动时先 `GET /api/v1/contents/<自己站的 id>` 确认“这是我这台服务器”，Rust 回 501，
+  于是 `kite serve never answered`。**这条红就是第三步的进度条**，比“某条端点回了 200”诚实。
+
+### 哪里判断错了
+
+1. **以为 `kite serve` 默认带 admin。** 第一次 `/admin/` 回的是主题的 404（19139 字节的那张“Not found My Site”），
+   我怀疑 embed 没生效，把二进制翻出来查字符串（有 `index-U5mI_W3F.js`）——其实路由根本没挂：
+   `serve` 的 `--admin` 默认 **false**，只有 `kite run` 默认 true。教训：看到 404 先看路由表怎么挂的，别看构建是不是旧的。
+2. **把“页面能打开”当成“能用”。** 打开 `/admin/` 只证明了静态层；能不能编辑要一次真保存，
+   而真保存要 `--admin` + `--write` 两个开关、要账号、要索引跟上。四件事缺一件，屏幕上都是好的，文件却没变。
+3. **点击落到别的前台窗口。** CUA 的窗口/帧绑定对这个 Chrome 窗口一直回 `TARGET_GONE`，只能全屏截图按像素点；
+   而我的工具调用之间桌面焦点会被 Pi Desktop 抢回去，于是连点三次都点在别的窗口上（一次弹出任务管理器，
+   两次把“保存”又点了一遍）。修法是每次点击前先 `SetForegroundWindow`，而不是“上一次点到了，这一次也能点到”。
+4. **以为假 dist 的对拍覆盖了真 dist。** 假的那个只有 5 个文件、名字叫 `app-abc123.js`；真的 126 个文件、
+   按内容哈希命名、还有 `apple-touch-icon.png`。路径形状完全不同，假 dist 绿不代表真 dist 绿。
+5. **`Copy-Item` 那次的老账又出现了一遍**（S10 记过）：留下的不是新问题，但这次确实因为“二进制是旧的”
+   多查了十分钟——S10 的结论（改完源码先确认重建）应当默认套用到任何二进制上。
+
+### 对计划的修正
+
+- **第三步的验收门从“端点回 200”改成“`make e2e-rust` 绿”。** 浏览器套件本来就是端到端的，
+  我不需要为每条路由手写断言：它先卡在 `GET /contents/{id}`，那就是第一条要搬的路。
+- **先搬 `/contents` 读（列表 + 单条），不是 `/site`。** `/site` 要 `kitew`/`lock`/`latest` 三个小包袱，
+  而套件的起跑线只问 `/contents/{id}`；先把这条打通，套件才能开始告诉我下一条错什么。
+- **假 dist 的对拍（`make parity-web`）保留**：CI 上没有 Node 时 `go build ./...` 仍须能过，
+  但本地验收一律用真 dist。“有 Node 的时候用真的”不等于“把假的删掉”。
+
+### 未验证的假设
+
+- **四个 e2e 红是否在 `main` 上也红**：没在干净 `main` 上跑过这套 spec，所以“与本机环境有关”是推断，不是事实。
+  下一步要在 `main` 上跑一次，否则这四个红会一直悬在“可能是我们弄的”那一格里。
+- **CI 编出来的 dist 与本机是否一致**：Node 26 + pnpm 10 与 CI 的版本可能不同，产物哈希随工具链变。
+  这次的“两边同字节”只证明同一台机器上的两个二进制，不证明跨机器。
+- **Rust 发真 dist 与 Go 同字节**：上面那次是我手工比了 6 个路径（含一个 564 KB 的 JS 与 SPA fallback），
+  不是 `web/admin_parity_test.go` 的自动对拍——那个测试今天仍用它自己的假 dist fixture。
+  要把它升级成“有真 dist 就比真 dist”，否则以后加路径不会自动覆盖。
+- **“能写博客”仍然只到一半**：写进去的是文件，索引是 Go 写的；`--impl=rust` 时一个字也写不进去。
+  今天证明的是“后台 + Go API + 索引”这条链是通的，不是“Rust 能写”。
+
