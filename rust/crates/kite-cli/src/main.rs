@@ -22,6 +22,8 @@ mod draft;
 // directory rather than at the index.
 mod media;
 mod project;
+// Where the content has got to: the repository, and what a publish would carry.
+mod publish;
 mod query;
 mod release;
 mod serve;

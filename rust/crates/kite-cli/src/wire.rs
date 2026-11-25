@@ -670,6 +670,19 @@ fn timestamp_nanos(nanos: i64) -> Option<String> {
     Some(format!("{}.{places}Z", whole.trim_end_matches('Z')))
 }
 
+/// Now, in the shape a `time.Time` marshals to: RFC 3339 with whatever
+/// fraction the clock has, without its trailing zeros.
+///
+/// The Go side writes these straight from the clock, so the fraction is as long
+/// as the clock is fine -- which is the one thing on the wire that two runs
+/// cannot share and a comparison has to normalize.
+pub(crate) fn instant_now() -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    timestamp_nanos(i64::try_from(now.as_nanos()).ok()?)
+}
+
 /// An instant that is always there, such as when a session runs out.
 ///
 /// Unlike `timestamp`, zero is a real answer here and is not dropped: a session

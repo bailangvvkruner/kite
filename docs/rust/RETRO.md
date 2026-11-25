@@ -1553,6 +1553,59 @@ multipart 读到 2 MB 就在流里报错，而我的“读到错误就 500”把
 - **上传不覆盖**：`firstFree` 是约定（作者贴进正文的链接不能因为再传一张同名图就指向别人）。
   哪天有人为了“省事”改成覆盖，对拍里“二次上传叫 `harbour-2.png` 且两张都在”那两行是唯一会红的东西。
 
+---
+
+## S28：`GET /publish`——一个端点，六步顺序，和一个来自 stdin 的挂死
+
+**这一轮干了什么**：把 `/publish` 的读半边搬完（`publish.rs`：仓库状态 + 错误两种名字），
+6 条对拍，`editor.spec.ts` 从 6/9 到 **9/9**。部署半边按 D108 留着（§7-65）。
+
+**花了最久的东西不是算法，是“为什么会挂”**：对拍第一次跑，`GET /publish` 在 Rust 子进程里**挂死**，
+Go 侧 600 秒超时把整个包拖死。而同一个二进制在终端里 `Start-Process` 起来、`curl` 一问就答，
+两者差在哪里完全看不出来。
+
+实际做对的排查是“把 print 放在可疑区间两侧”而不是读代码：`spawn Ok(pid)` 出来了、`wait` 没回来——
+于是知道不是找不到 git、不是仓库读错，而是**子进程不退出**。真正的原因是 stdin：
+Go 侧 `cmd.Stdin` 为 nil 时子进程拿到的是空设备，Rust 不给就是**继承本进程的 stdin**，
+而 `--impl` 下的 Rust 子进程，stdin 恰好是父进程那个 `--exit-with-stdin` 管道（铁律 #77）。
+
+**这一轮判断错的地方**：
+
+1. 先入为主地以为“子进程挂住 = 又踩了代理/端口的老坑”，在 `StartImpl`、`--exit-with-stdin`、
+   `ReverseProxy` 之间找了两轮。**实际证据（单跑正常、经代理挂）指向的是“两边环境不同”，
+   而不是“哪边有 bug”**——这类差异要先去列环境（stdio、env、cwd），再去读逻辑。
+2. 把 `available()` 写成 `git --version` 的独立探针，多一次进程启动不算错，但也没带来信息：
+   `rev-parse --git-dir` 失败本来就是同一个答案（无 git 与不是仓库对 `/publish` 而言都是 `not_applicable`）。
+   最后删掉了，`ok()` 一个调用，两条路归一。
+3. 对拍里那格“多 remote 无 upstream”第一版只 `remote add mirror`，`origin` 还在——Go 的规则是
+   “含 `origin` 就取 origin”，于是两侧都答 `origin`，测试红得像实现错。**测试自己错了又是同一种红**（铁律 #21）。
+   改成 `remote remove origin` + `a`/`b` 才真在验“选不出来就空着”。
+4. 把 `checked_at` 的归一化塞进共享 `drained` 的 `instantText`：那个正则只认整秒，而 Go 的 `time.Time` 带 7 位小数，
+   替换后长度还会变。改成本地 `withoutCheckedAt` 整字段 blank + 单独断言可被 `RFC3339Nano` 解析（铁律 #78）。
+
+**未验证的假设**
+
+- **`deployed` 恒 `not_applicable` 在真实站点上是什么观感**：e2e 与对拍的 `baseURL` 都是 `example.com`
+  （`publicAddress` 的保留名单），所以两侧恰好一致。真站点换成 Rust 会显示 “your host does not report this”。
+  文案不错，但**没人真的看过那个面板**（§7-65）。
+- **git 的超时**：Go 有 30s / 5min，Rust 这一刀没有。`State` 全是不联网的读，
+  但“`git status` 在一个 10 万文件的仓库上要多久”没量过。
+- **`rev-list` 在浅克隆/单分支克隆上的行为**：`--left-right --count branch...origin/branch`
+  在浅克隆上会返回什么，没有 fixture 验（CI 里常是浅克隆）。
+- **`git` 不在 PATH 时**：`Command::new("git")` 的 spawn 错误被归一成 `not_applicable`，
+  而 Go 的 `Available()` 也是同一种答案——但“作者明明装了 git 只是不在 PATH 里”这条分支没人验。
+
+**地雷**
+
+- **`git` 的 stdin 必须是 null**：这是“服务器里跑 git”和“终端里跑 git”唯一的隐形区别，
+  而且症状是挂死，不是报错。任何新的 git 调用（`POST /publish` 的 add/commit/push 更甚）都要走同一个 `command()`。
+- **porcelain 的行首空格是数据**：`read()` 会 `trim()`，只有 `read_raw()` 不会。用错了不会报错，
+  只会让列表里第一个路径少三个字符。
+- **顺序即语义**：`dirty` 失败要提前返回（不能接着问 divergence），`divergence` 失败要把 `pushed` 设成
+  `not_applicable`（不能留 `pending`）。这两种“早退”都是答案的一部分，对拍里各有一条。
+- **两种“没有仓库”只差 `checked_at`**：非仓库有（确实看过了），`publisher: none` 没有。
+  哪天为了“统一”把 `checked_at` 补上，面板就会对一个从不发布的站点说“刚刚检查过”。
+
 
 
 

@@ -231,6 +231,11 @@ async fn answer(
         if path == "/content-types" {
             return crate::content_types::get(&state).await;
         }
+        if path == "/publish" {
+            // Where the content has got to: a question about the repository the
+            // site is served from, not about the site itself.
+            return crate::publish::delivery(&state).await;
+        }
         if path == "/settings" {
             return crate::settings::get(&state).await;
         }
