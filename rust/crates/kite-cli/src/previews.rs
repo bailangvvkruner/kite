@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -212,7 +212,7 @@ pub enum Served {
     /// One of its pages, found or not.
     Page { found: bool, html: String },
     /// A file a build would copy rather than render.
-    File(crate::render::static_files::Found),
+    File(Arc<crate::render::static_files::Found>),
 }
 
 /// What came of drawing a preview again.
@@ -415,7 +415,7 @@ pub fn page(
 ) -> Response {
     match state.previews.serve(token, path) {
         Served::Missing => no_such_preview(),
-        Served::File(file) => crate::render::static_files::served(file, method, headers),
+        Served::File(file) => crate::render::static_files::served(&file, method, headers),
         Served::Page { found, html } => {
             let status = match found {
                 true => StatusCode::OK,

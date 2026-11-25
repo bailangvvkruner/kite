@@ -19,6 +19,11 @@ kite-site = { path = "../kite-site" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
+
+# The site a server answers from is on disk, and somebody is editing it while
+# the server runs. Watching for the change is the file system's job: polling
+# for it costs more than the answer, in a way no amount of tuning fixes.
+notify = "8"
 axum = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }

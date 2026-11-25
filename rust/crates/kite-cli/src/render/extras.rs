@@ -33,24 +33,30 @@ const XML: &str = "text/xml; charset=utf-8";
 impl Site {
     /// The files this site's completion hooks write, by the path within the
     /// site.
-    pub(crate) fn extras(&self) -> BTreeMap<String, Vec<u8>> {
-        let config = self.config();
-        let planned = self.planned();
-        let mut files = BTreeMap::new();
-        if config.build.sitemap {
-            files.insert("sitemap.xml".to_owned(), sitemap(self, &planned));
-        }
-        if config.build.feed {
-            // Every name the feed is published under is the same feed, told
-            // where it is: a reader that found it at an alias is given that
-            // alias as the feed's own address.
-            let names = std::iter::once("rss.xml".to_owned())
-                .chain(config.build.feed_aliases.iter().cloned());
-            for name in names {
-                files.insert(name.clone(), feed(self, &planned, &name));
+    ///
+    /// Kept once built: the feed and the sitemap are the same bytes for as long
+    /// as the site is, and the price of drawing them is not one a reader of
+    /// either should pay twice.
+    pub(crate) fn extras(&self) -> &BTreeMap<String, Vec<u8>> {
+        self.written().get_or_init(|| {
+            let config = self.config();
+            let planned = self.planned();
+            let mut files = BTreeMap::new();
+            if config.build.sitemap {
+                files.insert("sitemap.xml".to_owned(), sitemap(self, &planned));
             }
-        }
-        files
+            if config.build.feed {
+                // Every name the feed is published under is the same feed, told
+                // where it is: a reader that found it at an alias is given that
+                // alias as the feed's own address.
+                let names = std::iter::once("rss.xml".to_owned())
+                    .chain(config.build.feed_aliases.iter().cloned());
+                for name in names {
+                    files.insert(name.clone(), feed(self, &planned, &name));
+                }
+            }
+            files
+        })
     }
 
     /// The file the site has at this path, when one of its hooks wrote it.

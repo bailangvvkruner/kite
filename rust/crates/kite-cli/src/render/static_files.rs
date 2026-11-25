@@ -16,9 +16,9 @@
 //! 4. the theme's `assets/`, under `assets/`;
 //! 5. a plugin's assets, under the plugin's own directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -44,7 +44,32 @@ pub struct Found {
     pub content_type: String,
     /// When it was last written, in seconds since the epoch.
     pub modified: Option<i64>,
+    /// The body as each compression sends it, by the encoding's name.
+    ///
+    /// Compressed once, because the same bytes compress to the same bytes: a
+    /// stylesheet squeezed on every request is a stylesheet squeezed once per
+    /// reader, and squeezing is the most expensive thing this file does.
+    packed: Mutex<HashMap<&'static str, Vec<u8>>>,
 }
+
+impl Found {
+    /// The body as `encoding` sends it, compressed the first time it is asked
+    /// for.
+    fn packed(&self, encoding: crate::render::encode::Encoding) -> Vec<u8> {
+        let mut packed = self.packed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bytes) = packed.get(encoding.name()) {
+            return bytes.clone();
+        }
+        let bytes = crate::render::encode::encode(self.body.clone(), encoding);
+        packed.insert(encoding.name(), bytes.clone());
+        bytes
+    }
+}
+
+/// The largest file kept between requests. Above it a read is cheaper than the
+/// memory, because such a file is asked for once and its bytes are copied to
+/// the client anyway.
+const KEPT: u64 = 1 << 20;
 
 impl Site {
     /// The file the site has at this path, when the path names one a build
@@ -54,7 +79,7 @@ impl Site {
     /// also what keeps a request from walking out of the project: `..` is
     /// resolved before anything is opened, and a path that leaves the root
     /// names nothing at all.
-    pub(crate) fn static_file(&self, path: &str) -> Option<Found> {
+    pub(crate) fn static_file(&self, path: &str) -> Option<Arc<Found>> {
         let path = path.split(['?', '#']).next().unwrap_or(path);
         let within = path.strip_prefix(self.prefix())?;
         let rel = clean(within)?;
@@ -62,16 +87,45 @@ impl Site {
         // A bundle's own files come first: their address depends on where the
         // page went, so nothing else can know it.
         if let Some(source) = self.bundle_file(&rel)
-            && let Some(found) = read(&self.root().join(source), &rel)
+            && let Some(found) = self.held(&self.root().join(source), &rel)
         {
             return Some(found);
         }
         for root in self.static_roots() {
-            if let Some(found) = read(&root.join(&rel), &rel) {
+            if let Some(found) = self.held(&root.join(&rel), &rel) {
                 return Some(found);
             }
         }
         None
+    }
+
+    /// One file, read once until the project is read again.
+    ///
+    /// A file that has not changed is the same bytes on every request, and
+    /// asking the file system for them again costs two orders of magnitude more
+    /// than handing over what was already read: opening a file is the expensive
+    /// part, not the bytes. The site is read again whenever one of its files
+    /// changes, and this cache goes with it.
+    ///
+    /// A big file is not kept: a project's photographs are the one thing that
+    /// can be larger than the whole of the rest of it, and a page of them would
+    /// be held in memory to save a read that happens once per picture.
+    fn held(&self, path: &Path, rel: &str) -> Option<Arc<Found>> {
+        if rel.is_empty() {
+            return None;
+        }
+        if let Ok(files) = self.files().read()
+            && let Some(found) = files.get(path)
+        {
+            return Some(Arc::clone(found));
+        }
+        let found = Arc::new(read(path, rel)?);
+        if found.body.len() as u64 <= KEPT
+            && let Ok(mut files) = self.files().write()
+        {
+            files.insert(path.to_path_buf(), Arc::clone(&found));
+        }
+        Some(found)
     }
 
     /// The files in the project's `static/`, which is the one root a project
@@ -159,23 +213,31 @@ fn join(root: &Path, rel: &str) -> PathBuf {
 /// Reads one file, when it is one: a directory is not a file a build copies,
 /// and a file that cannot be read is answered as absent rather than as an
 /// error, because the next root may have it.
+///
+/// It is opened once and asked about through the handle it was opened with:
+/// a path is the expensive thing to name on Windows, and asking the same path
+/// twice for the same file costs more than the read itself.
 fn read(path: &Path, rel: &str) -> Option<Found> {
     if rel.is_empty() {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_dir() {
-        // A file is read whole: a page's picture is small enough that seeking
-        // it would cost more than holding it.
-        let body = std::fs::read(path).ok()?;
-        return Some(Found {
-            body_name: rel.to_owned(),
-            body,
-            content_type: content_type(rel),
-            modified: changed(&meta),
-        });
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.is_dir() {
+        return None;
     }
-    None
+    // A file is read whole: a page's picture is small enough that seeking it
+    // would cost more than holding it.
+    let mut body = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut body).ok()?;
+    Some(Found {
+        body_name: rel.to_owned(),
+        body,
+        content_type: content_type(rel),
+        modified: changed(&meta),
+        packed: Mutex::new(HashMap::new()),
+    })
 }
 
 /// When a file was last written, in whole seconds.
@@ -304,7 +366,7 @@ fn clean(path: &str) -> Option<String> {
 /// A range is answered as a part of the *compressed* bytes, which is what Go
 /// does and what a browser expects: the encoding is a layer over the file, and
 /// the range names the bytes of the layer the browser reads.
-pub(crate) fn served(file: Found, method: &Method, headers: &HeaderMap) -> Response {
+pub(crate) fn served(file: &Found, method: &Method, headers: &HeaderMap) -> Response {
     // A `Content-Type` already set is kept and never sniffed; the table answers
     // by the name, which for a site's file is always its extension.
     let kind = file.content_type.clone();
@@ -312,12 +374,15 @@ pub(crate) fn served(file: Found, method: &Method, headers: &HeaderMap) -> Respo
         true => crate::render::encode::negotiate(text(headers, "accept-encoding")),
         false => crate::render::encode::Encoding::Identity,
     };
-    let mut body = file.body;
+    // The bytes are copied out of the cache rather than moved: the same bytes
+    // answer the next request, and a copy of forty kilobytes is a few
+    // microseconds against the hundred an open costs.
+    let mut body = file.body.clone();
     let mut compressed = false;
     if encoding != crate::render::encode::Encoding::Identity
         && body.len() >= crate::render::encode::WORTH_COMPRESSING
     {
-        body = crate::render::encode::encode(body, encoding);
+        body = file.packed(encoding);
         compressed = true;
     }
 

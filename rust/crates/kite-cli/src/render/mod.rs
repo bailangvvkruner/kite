@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 /// the same promise the Go server makes when it watches the project, and the
 /// only way a page the studio just saved is on the site at all.
 pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Response {
-    let site = match site::Site::open(root) {
+    let site = match site::Site::shared(root) {
         Ok(site) => site,
         // A project whose `kite.yaml` will not parse is not served as a site;
         // the studio still says what is wrong with it.
@@ -40,8 +40,7 @@ pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Re
     // a `static/posts/x/index.html` written by hand is a file nobody asked the
     // site to draw. Go's `handle` is the same order -- its router, then the
     // files, then the 404 page.
-    let answer = site.answer(path);
-    if !answer.found {
+    if !site.names_a_page(path) {
         // A build writes the feed and the sitemap after the pages, over any
         // static file of the same name, so they answer before the disk does.
         if let Some(file) = site.extra(path) {
@@ -50,7 +49,7 @@ pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Re
         if site.within(path).is_some() {
             // Then the files a build would copy.
             if let Some(file) = site.static_file(path) {
-                return static_files::served(file, method, headers);
+                return static_files::served(&file, method, headers);
             }
         } else if path == "/" {
             // A site published under a path is served under it too, so a link
@@ -60,12 +59,20 @@ pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Re
             // and what is left is for whoever reads the answer plainly.
             return redirect(site.home_url());
         }
+        // Nothing names this path, so the site's own 404 page does -- drawn
+        // here, and only here.
+        return drawn(site.answer(path), StatusCode::NOT_FOUND, method, headers);
     }
-    let status = if answer.found {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    };
+    drawn(site.answer(path), StatusCode::OK, method, headers)
+}
+
+/// One page of the site, sent in the way the asking takes it.
+fn drawn(
+    answer: site::Answer,
+    status: StatusCode,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
     // A page is rendered once and then sent in the way the asking takes it,
     // which is what makes a site's own pages as cheap to read as its files.
     let encoding = crate::render::encode::negotiate(

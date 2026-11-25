@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -40,6 +42,13 @@ pub struct Site {
     /// out when a file is first asked for, because it is a walk of every
     /// bundle and most requests want no file at all.
     published: OnceLock<BTreeMap<String, String>>,
+    /// The feed and the sitemap, built once. They are drawn from the same
+    /// pages every time, so a request that rebuilt them would be spending a
+    /// millisecond to arrive at the bytes it already had.
+    extras: OnceLock<BTreeMap<String, Vec<u8>>>,
+    /// Static files already read, by the path they were read from. Emptying the
+    /// cache when the site is read again is the whole of the invalidation.
+    files: RwLock<HashMap<PathBuf, Arc<crate::render::static_files::Found>>>,
     /// The path the site lives under, as in `https://example.com/blog`: empty
     /// for a site at the root of its host.
     prefix: String,
@@ -137,6 +146,165 @@ impl PlannedItem {
     }
 }
 
+/// The site in the cache, if it is the one `root` holds at `stamp`.
+fn cached(cache: &Option<Held>, root: &Path, stamp: u64) -> Option<Arc<Site>> {
+    let (cached_root, cached_stamp, site, _) = cache.as_ref()?;
+    if cached_root == root && *cached_stamp == stamp {
+        return Some(Arc::clone(site));
+    }
+    None
+}
+
+/// A site, the shape its files had when it was read, and when that reading was
+/// last checked against the file system.
+type Held = (PathBuf, u64, Arc<Site>, Instant);
+
+/// The site the last request read, and the shape its files had then.
+///
+/// A read lock, not a mutex: every request asks, and none of them changes
+/// anything until a file does. A mutex would put every answer behind one
+/// thread's turn at it, which is how a server that only reads ends up slower
+/// than one that reads and writes.
+static CACHE: OnceLock<RwLock<Option<Held>>> = OnceLock::new();
+
+/// How long an answer is trusted without the file system being asked again.
+///
+/// It is a ceiling on how stale the site can be if the watcher misses a change,
+/// not the usual wait: a save is seen by the watcher and never waits for it.
+/// Ten milliseconds is shorter than the gap between a save and a reload, and
+/// long enough that the project is checked once per rush of askings instead of
+/// once per asking.
+const RECHECK: Duration = Duration::from_millis(10);
+
+/// When the project was last checked against the file system, in milliseconds
+/// since `SHARED_FROM`.
+///
+/// Outside the lock on purpose: a reader that only wants to know whether the
+/// check is due must not be queued behind the one doing it, and an atomic read
+/// of a number is the whole of the question.
+static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
+static SHARED_FROM: OnceLock<Instant> = OnceLock::new();
+
+/// Milliseconds since the cache was first used, which is a clock that starts at
+/// a known number and never goes back -- what `Instant` is for, in a shape an
+/// atomic can hold.
+fn millis() -> u64 {
+    let from = SHARED_FROM.get_or_init(Instant::now);
+    from.elapsed().as_millis() as u64
+}
+
+/// The watcher that keeps the cache honest, held so that it keeps running.
+static WATCHING: OnceLock<notify::RecommendedWatcher> = OnceLock::new();
+
+/// Starts watching `root`, once, if it is not already watched.
+///
+/// A watcher that cannot be started is not an error: the stamp still notices a
+/// change, a little later. Said the other way, serving a stale page for ten
+/// milliseconds is worse than the cost of asking, and much better than refusing
+/// to serve at all because a directory could not be watched.
+fn watch(root: &Path) {
+    if WATCHING.get().is_some() {
+        return;
+    }
+    let started = notify::recommended_watcher(|event: notify::Result<notify::Event>| {
+        // Anything at all under the project is a reason to look again. What
+        // changed is not interesting: the whole site is cheap to read, and
+        // deciding which page a rename touched is a description of the
+        // watcher's moods rather than of the site.
+        if event.is_err() {
+            return;
+        }
+        if let Some(cache) = CACHE.get() {
+            *cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+        // The next request must not be answered from the cache on the strength
+        // of a check that was made before this change.
+        LAST_LOOK.store(0, Ordering::Relaxed);
+    });
+    let Ok(mut watcher) = started else {
+        return;
+    };
+    {
+        use notify::Watcher as _;
+        for folder in ["", "content", "themes", "i18n"] {
+            let path = if folder.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(folder)
+            };
+            // A project without a themes folder of its own is a project using
+            // the built-in one, and watching a folder that is not there is not
+            // an error worth reporting.
+            let _ = watcher.watch(&path, notify::RecursiveMode::Recursive);
+        }
+    }
+    let _ = WATCHING.set(watcher);
+}
+
+/// What a project's files looked like a moment ago.
+///
+/// It is a stamp rather than a comparison: the question is not what changed,
+/// only whether anything did. A page is written by replacing it, so its name,
+/// its size, or the instant on it is different afterwards, and folding those
+/// three together says "read it again" without reading a byte of it.
+///
+/// What is folded is what the site is drawn from -- the configuration, the
+/// content, the themes, and the strings -- and not the whole directory: a build
+/// writing `public/` must not make the server re-read the project it just read.
+fn stamp(root: &Path) -> u64 {
+    // FNV-1a: the point is to notice a difference, not to hide a secret.
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let fold = |hash: u64, bytes: &[u8]| {
+        bytes.iter().fold(hash, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+        })
+    };
+
+    let mut paths = vec![(root.join("kite.yaml"), None)];
+    let mut folders = vec![root.join("content"), root.join("themes"), root.join("i18n")];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // What kind of thing this is, and how big, and when it changed, all
+            // came back with the listing: asking the file system again for each
+            // of them is what made a stamp cost a millisecond.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                paths.push((entry.path(), entry.metadata().ok()));
+            }
+        }
+    }
+    // Sorted, because a directory is read in whatever order the file system
+    // keeps it in, and two ways of listing the same files must fold the same.
+    paths.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut hash = OFFSET;
+    for (path, listed) in paths {
+        hash = fold(hash, path.to_string_lossy().as_bytes());
+        // A file that went away is a difference too, and its name was already
+        // folded: nothing more is said about it.
+        let Ok(meta) = listed.map_or_else(|| std::fs::metadata(&path), Ok) else {
+            continue;
+        };
+        hash = fold(hash, &meta.len().to_le_bytes());
+        if let Ok(when) = meta.modified()
+            && let Ok(since) = when.duration_since(std::time::UNIX_EPOCH)
+        {
+            hash = fold(hash, &since.as_nanos().to_le_bytes());
+        }
+    }
+    hash
+}
+
 use kite_site::item::Item;
 
 /// What a site is drawn with when it is being tried rather than published.
@@ -175,6 +343,67 @@ impl Site {
     pub fn open(root: &Path) -> anyhow::Result<Self> {
         let config = Self::configured(root)?;
         Self::of(root, config)
+    }
+
+    /// The project at `root`, read again only when its files have changed.
+    ///
+    /// A site is read from a few dozen files and the theme's templates are
+    /// compiled from six more; doing that on every request costs milliseconds a
+    /// time, and a server that answers a stylesheet only after re-reading every
+    /// page is slower than the disk it is reading.
+    ///
+    /// What decides is the file system, not this function: a watcher is started
+    /// over the project the first time it is read, and any change it reports
+    /// drops the cached site. That is how the Go side keeps the same promise,
+    /// and it is the only way that works: finding a change by looking costs
+    /// about as much as finding out there is none.
+    ///
+    /// The stamp is still taken, but rarely: it is the fallback for a change the
+    /// watcher could not report, and a sighted read of the project every so
+    /// often is cheap enough to keep the cache honest.
+    pub fn shared(root: &Path) -> anyhow::Result<Arc<Site>> {
+        watch(root);
+        let cache = CACHE.get_or_init(|| RwLock::new(None));
+        let now = millis();
+        // A check that has just been made answers for everything that comes
+        // until the next one is due, so a rush of requests costs one look and
+        // not one each.
+        let due =
+            now.saturating_sub(LAST_LOOK.load(Ordering::Relaxed)) >= RECHECK.as_millis() as u64;
+        if !due {
+            let held = cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_root, _, site, _)) = held.as_ref()
+                && cached_root == root
+            {
+                return Ok(Arc::clone(site));
+            }
+        }
+        let stamp = stamp(root);
+        {
+            let held = cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(site) = cached(&held, root, stamp) {
+                LAST_LOOK.store(now, Ordering::Relaxed);
+                return Ok(site);
+            }
+        }
+        // Only a project that changed is read under the write lock, and the
+        // readers that were already on their way are told to look again rather
+        // than shown half of a project being replaced.
+        let mut held = cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(site) = cached(&held, root, stamp) {
+            LAST_LOOK.store(now, Ordering::Relaxed);
+            return Ok(site);
+        }
+        let site = Arc::new(Site::open(root)?);
+        LAST_LOOK.store(millis(), Ordering::Relaxed);
+        *held = Some((root.to_path_buf(), stamp, Arc::clone(&site), Instant::now()));
+        Ok(site)
     }
 
     /// Reads a project as a variant would draw it, which is how a preview
@@ -233,6 +462,8 @@ impl Site {
             pages,
             routes,
             published: OnceLock::new(),
+            extras: OnceLock::new(),
+            files: RwLock::new(HashMap::new()),
             prefix,
             build_year,
             taxonomies,
@@ -252,6 +483,18 @@ impl Site {
     /// What each page bundle publishes beside its page, by output path.
     pub(crate) fn published(&self) -> &OnceLock<BTreeMap<String, String>> {
         &self.published
+    }
+
+    /// The feed and the sitemap, if they have been built yet.
+    pub(crate) fn written(&self) -> &OnceLock<BTreeMap<String, Vec<u8>>> {
+        &self.extras
+    }
+
+    /// The static files already read, by the path each was read from.
+    pub(crate) fn files(
+        &self,
+    ) -> &RwLock<HashMap<PathBuf, Arc<crate::render::static_files::Found>>> {
+        &self.files
     }
 
     /// The project as it is configured, for the files beside the pages: the
@@ -382,8 +625,7 @@ impl Site {
     /// answer is a page either way, and a host's default one would not say the
     /// site's name.
     pub fn answer(&self, path: &str) -> Answer {
-        let key = self.key(path);
-        let Some(route) = self.routes.get(&key) else {
+        let Some(route) = self.routes.get(self.key(path)) else {
             return Answer {
                 found: false,
                 html: generated(self.not_found(path)),
@@ -414,9 +656,22 @@ impl Site {
 
     /// The path as the routes spell it: no leading or trailing slash, and the
     /// site's own path kept when it has one.
-    fn key(&self, path: &str) -> String {
+    ///
+    /// It stays borrowed, because a route is looked up on every request and a
+    /// name that only needs its ends trimmed does not need to be copied.
+    fn key<'a>(&self, path: &'a str) -> &'a str {
         let path = path.split(['?', '#']).next().unwrap_or(path);
-        path.trim_matches('/').to_owned()
+        path.trim_matches('/')
+    }
+
+    /// Whether the site draws a page at this path.
+    ///
+    /// Asked before the page is drawn, because the answer is often no -- a
+    /// stylesheet, a picture, the feed -- and drawing the site's 404 page for
+    /// each of those, only for the caller to send a file instead, is a page
+    /// drawn to be dropped.
+    pub fn names_a_page(&self, path: &str) -> bool {
+        self.routes.contains_key(self.key(path))
     }
 
     fn home(&self, page: i64) -> anyhow::Result<String> {

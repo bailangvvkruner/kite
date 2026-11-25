@@ -404,6 +404,38 @@ go test -count=1 -run Parity -v ./internal/cli/
     （无 ETag 时）、无 CT/Length/Encoding；`412` = 200 的整套框架（CC/Vary/CT/LM/CE）**减** `Accept-Ranges`。
 127. **[S39] brotli `CompressorWriter` 没有 `finish()`**——用 `flush()`
     （`writer.write_all(..).and_then(|()| writer.flush())`）。`Drop` 不保证把最后一块写出去。
+128. **[性能] 压测的前提是两侧响应的字节等价**。数字只有在“同一个站、同一个 URL、解压后同一串字节”
+    的前提下才有意义：`/` 差 378 字节是 Go 的 `\r\n`（铁律 #105），`/style.css` `/logo.svg`
+    `/img/photo.png` `/rss.xml` **逐字节相同**。没有这一步，任何 speedup 都只是两个不同的回答谁快。
+129. **[性能] 重建 release 前必须杀掉在跑的 serve**（`Get-Process kite,kite-release | Stop-Process -Force`），
+    否则 `failed to remove file …\target\release\kite.exe`、`拒绝访问 (os error 5)`——
+    而 PowerShell 管道把 cargo 的失败报成 `exit code 1`，看上去像测试红了（铁律 #26）。
+130. **[性能] Go `serve` 天生有两层缓存，Rust 一开始一层都没有**。
+    `Server.project()` 用 `s.mu.RLock` 返回**启动时**读的 `s.site`，另有 `pagecache.go` 与
+    `watch.go`（fsnotify）。Rust 曾每请求 `Site::open`——重扫 22 个 md、重编译主题模板，
+    **3.07ms/请求**。性能差的根源是**缓存的缺失**，不是语言。文章页 1.64× → 61× 全是这一条的功劳。
+131. **[性能] `stamp` 的 syscall 要用 `DirEntry` 的现成属性**：`entry.is_dir()` 加
+    `entry.metadata()` 是每条目两次系统调用；`entry.file_type()` + `entry.metadata()` 是每条目一次
+    （`DirEntry` 在 Windows 上把 `WIN32_FIND_DATA` 一起带回来了）。1.008ms → 346µs。
+132. **[性能] 自造的图片夹具必须带噪声**。1400×1000 的平滑渐变只压出 38KB——它压得动，所以测不出拷贝成本；
+    800×600 加 ±20 的噪声是 1.41MB，这才是一张照片该有的体积。
+133. **[性能] `RECHECK` 的基准必须是“上次核对时刻”，不是“上次重建时刻”**（本轮最大的坑）。
+    把 `Instant` 放在缓存元组里，只在 `Site::open` 时写一次，结果是**10ms 之后快路径永久失效**、
+    每个请求都付一次 346µs 的 stamp：探针量到 `shared=342µs`，计数器量到 `stamps=60003 of 20000`。
+    正确形态是锁外的 `AtomicU64` + 进程启动的 `Instant` 基准：命中后刷新它，快路径 58ns。
+134. **[性能] `answer()` 在未命中时也画 404 页**——而 `page()` 接下来会去取静态文件并把那页丢掉。
+    于是每个 `/style.css` `/logo.svg` `/rss.xml` 都白画一次 19KB 的模板（14µs）。
+    先问 `names_a_page()`，需要 404 页时才画。**“返回一个值”和“返回这个值之前先做一件贵事”不是一回事**。
+135. **[性能] Windows 上打开一个文件是 20–30µs**。`fs::metadata(path)` + `fs::read(path)` = 路径 stat
+    + open + 句柄 fstat + read + close = **5 次系统调用 ≈ 110µs**，这就是 163 字节的 `logo.svg`
+    只有 8.8k rps 的全部原因（同一框架答 77 字节 JSON 是 34.9k rps，28.6µs）。
+    改为“open 一次、其余问句柄”后是 4 次；真正的答案是热路径**零次**：内容缓存（铁律 #136）。
+136. **[性能] 文件内容与压缩结果都可以缓存，失效由同一个 watcher 负责**。静态文件随 `Site` 一起缓存
+    （`Arc<Found>`，>1MB 不存：照片是站点里唯一可能比其余全部更大的东西）；压好的字节按编码名存在
+    `Found.packed`（同内容 → 同压缩字节，brotli q9 对 40KB 是 ~200µs/次）。brotli 0.62× → 2.67×。
+137. **[性能] 每个响应的固定开销可以由 163 字节的响应单独量出来**（`/logo.svg`），
+    它与传输大小无关：`/style.css`（40KB）与 `/logo.svg`（163B）在 Rust 侧的 RPS 只差 9µs，
+    正是那 32KB 的内存拷贝。把“大小”这个变量剥掉，才能说清慢在哪一层。
 
 ---
 
@@ -2670,6 +2702,81 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净（`kite-site` 的 `
 
 ---
 
+## 5.36 性能实测：`kite serve` —— “先证明两边答的一样，再比谁快”
+
+**为什么是它**：S39 之后 `kite serve` 在功能上齐了，但“齐了”不等于“能用”。用户的要求是**实测**：
+真实站点、真实 URL、两边 release 二进制、同并发、同请求数、交替多轮，不看理论。
+
+**前提（铁律 #128）**：数字只有在一侧和另一侧答的是**同一串字节**时才有意义。
+四份静态文件（`style.css` 40482B、`app.js` 39522B、`logo.svg` 163B、`img/photo.png` 1414080B）与
+`rss.xml`（7744B）**逐字节相同**；页面 CRLF 归一后相同（Go 多 378 个 `\r`）。
+
+**夹具**（全在 `D:/aaa/tmp`，不进仓库）：
+`bench/main.go` → `bench.exe`（单进程单 transport、`DisableCompression:true`、`--url/--n/--c/--ae/--warm`）；
+`fixtures/main.go` 生成 CSS/JS/SVG/PNG；两份同内容站 `site-go`/`site-rust`（22 篇 md，pageSize:3）；
+`run.ps1` 跑 14 个用例、交替两轮取各侧最好成绩。机器 12 物理核 / 20 逻辑核。
+
+**第一轮（改之前）——两处真缺陷**：
+
+| 用例 | Go | Rust | 速度比 |
+|---|---|---|---|
+| 文章页 c=1 | 166 | 845 | 5.07× |
+| 静态 CSS c=12 | 13,429 | **1,512** | **0.11×** |
+| `rss.xml` c=12 | 29,294 | **1,845** | **0.06×** |
+
+**根因（铁律 #130）**：Go 的 `serve` 有两层缓存——`Server.project()` 的 `s.mu.RLock` 返回启动时读的
+`s.site`，另有 `pagecache.go` 与 `watch.go`。Rust 的 `render::page` **每请求** `Site::open(root)`：
+重扫 22 个 md、重编译主题模板，**3.07ms/请求**。差的是缓存，不是语言。
+
+**四次修改，每次都先量再改**：
+
+1. **`Site::shared(root)`**（`render/site.rs`）：`OnceLock<RwLock<Option<(root, stamp, Arc<Site>, ..)>>>`。
+   缓存语义已实证：给 `about.md` 追加一行 → **下一次请求即可见**（20/20），改回 → 立即消失。
+   文章页 5×→20×，但 `/` 仍 0.46×、CSS 仍 0.29×。
+2. **`stamp` 用 `DirEntry` 属性**（铁律 #131）：1.008ms → 346µs。
+3. **watcher（`notify`）驱动失效 + `RECHECK` 定期兜底**（铁律 #133）：“找变化”和“确认没变化”一样贵，
+   答案是把判断交给内核。`WATCHING: OnceLock<RecommendedWatcher>` 递归盯 `content/` `themes/` `i18n/`
+   与 `kite.yaml`，任何事件清空缓存。**但第一版写错了基准**——把 `Instant` 放在缓存元组里、只在
+   `Site::open` 时写，于是 10ms 后快路径永久失效。探针量到 `shared=342µs`、计数器量到
+   `stamps=60003 of 20000`，两个数字一对就定位了。改成锁外 `AtomicU64` + `LAST_LOOK` 后 **58ns**。
+4. **静态文件内容 + 压缩结果缓存**（铁律 #135/#136）：163 字节的 `logo.svg` 曾经只有 8.8k rps，
+   而同一框架答 77 字节 JSON 是 34.9k rps（28.6µs）——**差的 85µs 全在 5 次文件系统调用**。
+   `Arc<Found>` 按路径缓存（>1MB 不存）+ `Found.packed` 按编码名缓存压好的字节。
+   同时修了一个白工：`answer()` 未命中时也画 404 页，而 `page()` 接下来去取文件并丢掉——
+   先问 `names_a_page()`（铁律 #134）。
+
+**最终结果（14 个用例，交替两轮取各侧最好）**：
+
+| 用例 | Go | Rust | 速度比 |
+|---|---|---|---|
+| `/` c=1 | 2,724 | **10,137** | **3.72×** |
+| `/` c=12 | 8,995 | **24,179** | **2.69×** |
+| `/` c=64 | 12,125 | **35,749** | **2.95×** |
+| 文章页 c=1 | 171 | **10,221** | **59.7×** |
+| 文章页 c=12 | 1,156 | **24,777** | **21.4×** |
+| 文章页 c=64 | 1,670 | **35,066** | **21.0×** |
+| 静态 CSS c=1 | 5,770 | **16,883** | **2.93×** |
+| 静态 CSS c=12 | 13,575 | **29,418** | **2.17×** |
+| 静态 CSS c=64 | 13,418 | **39,493** | **2.94×** |
+| CSS gzip c=12 | 13,613 | **29,550** | **2.17×** |
+| CSS br c=12 | 11,690 | **29,259** | **2.50×** |
+| PNG 1.4MB c=12 | 2,808 | 2,592 | 0.92×（带宽上限） |
+| `rss.xml` c=12 | 29,593 | **31,216** | **1.05×** |
+| 404 页 c=12 | 13,367 | **23,960** | **1.79×** |
+
+**13/14 反超，1 个持平**。PNG 那一条不是实现问题：2,600 rps × 1.41MB ≈ **3.6GB/s**，是 loopback
+带宽到顶了，两侧 p50 都是 4.2ms。1.4MB > `KEPT`（1MB）所以它不缓存，而每次读盘的成本被传输时间
+摊薄到看不见。
+
+**回归**：`go test ./internal/serve/ -count=1` **ok 128.5s**（102 条全绿）；`kite-cli --bins` **224 passed**；
+clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现改动**（铁律 #13 的第五条例外：
+压测夹具全在 `D:/aaa/tmp`，不进仓库）。
+
+**未做的事，以及为什么**：`pagecache.go` 的对应物（渲染好的页面）**不需要**——Rust 渲染“/”（19KB、
+22 篇 md 的列表页）只要 ~35µs，而 Go 那一层缓存正是它每请求 5.8ms 的原因之一。**缓存是手段，不是目标**。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2879,6 +2986,17 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净（`kite-site` 的 `
 | D203 | 12-04 | **越界路径测试只断言“不泄漏”，不比状态码** | Go 的 `ServeMux` 在 handler 之前把 `/../kite.yaml` 清洗成 307 重定向，Rust 看到原样路径答 404——两者都守住了“不泄漏项目文件”这个真契约，状态码是框架的偶然（铁律 #125） |
 | D204 | 12-04 | **Range 测试不叠压缩** | 压缩流的一段不是可解压文件；要看格式就整个比（已由压缩那条测试覆盖）。这是测试的边界，不是实现对不齐 |
 | D205 | 12-04 | **页面压缩门槛/协商与静态文件同一套**（`negotiate`/`WORTH_COMPRESSING`） | 等价 Go `writePage` 走 `page.encoded(e)` 与 `serveBytes` 共用的那两个函数；两套门槛是两份可以走开的不一致 |
+| D206 | 12-05 | **`Site::shared(root)`：按 `(root, stamp)` 命中共享 `Arc<Site>`**，失效后整站重读 | 等价 Go `Server.project()` 的“启动时读一次、之后只换不修改”；整站重读（3ms）在“有人存了一行”的频率上根本不是成本，而增量重建是另一个项目 |
+| D207 | 12-05 | **`stamp` = FNV-1a 折 `kite.yaml` + `content/` + `themes/` + `i18n/` 的 name+len+mtime**，不折 `public/` | 这三处变了才会改变一个页面的字节；`public/` 是 `kite build` 的输出，serve 不读它（读的是 `routes`）。`public/` 里写文件不该让 serve 丢掉自己的缓存 |
+| D208 | 12-05 | **`notify` watcher 驱动失效 + `RECHECK` 定期 stamp 兜底**：找变化交给内核 | 轮询 3ms 一次和直接不缓存一样贵（铁律 #133）；而 watcher 起的失败模式是“变慢”而不是“错”——`RECHECK` 就是那个兵底 |
+| D209 | 12-05 | **`notify = "8"`**（离线 8.2.2） | 它就是 Go 那边 `fsnotify` 在 Windows 下的同一个机制（`ReadDirectoryChangesW`）；换一个库等于换一套漏事件的性格 |
+| D210 | 12-05 | **watcher 回调 = 任何事件清空整个 `CACHE` 并把 `LAST_LOOK` 归零**；递归盯 `""`/`content`/`themes`/`i18n`；watcher 起不来不报错 | “改了什么”不重要——整站重读很便宜，而判断“这个事件影响哪些缓存”正是不想写的那段代码。`kite.yaml` 靠根目录递归盯到 |
+| D211 | 12-05 | **`Site.extras: OnceLock<BTreeMap<String, Vec<u8>>>`**，访问器 `written()` | 对齐 Go `internal/serve/extras.go` 的 `sync.Once`：feed/sitemap 一个站只生成一次；`BTreeMap` 而不是 `HashMap` 是因为顺序免费去重 |
+| D212 | 12-05 | **`Site.files: RwLock<HashMap<PathBuf, Arc<Found>>>`**（`>KEPT=1MB` 不存），访问器 `files()` | 静态文件是热路径上最贵的一次系统调用（铁律 #135）；1MB 这个阀是因为一张照片可能比站点其余全部加起来还大 |
+| D213 | 12-05 | **`LAST_LOOK: AtomicU64`（ms，自 `SHARED_FROM: OnceLock<Instant>`）+ 锁外快路径** | 时间戳必须放锁外且**每次命中都刷新**，否则 RECHECK 只在“刚好 10ms 后”活一瞬（铁律 #133）；原子读是 1ns 级，读锁不是 |
+| D214 | 12-05 | **`key()` 借用返回 `&'a str`（`trim_matches('/')`）+ `Site::names_a_page()`** | 路由查找是每请求都走的一段，为它 `to_owned()` 一个 `String` 是纯亏；而“有没有这一页”与“画出这一页”是可分的两件事（铁律 #134） |
+| D215 | 12-05 | **`Found.packed: Mutex<HashMap<&'static str, Vec<u8>>>` 缓存压缩结果** | 同内容 → 同压缩字节，这是确定的；brotli q9 对 40KB 是 ~200µs，而拷贝 3KB 是 0.2µs。压缩后体积小，所以拷贝比零拷贝更简单且一样快 |
+| D216 | 12-05 | **不做 `pagecache`（渲染完的页面）** | Go 那一层是因为它渲染慢（每请求 5.8ms），Rust 渲染只要 ~35µs——“别忘了那个缓存”不等于“也要那个缓存”（铁律 #137） |
 
 
 ---
