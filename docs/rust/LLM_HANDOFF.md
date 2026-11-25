@@ -20,14 +20,17 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.25（S29）与 §7。
-> 一句话现状（S29 结束）：`--impl=rust` 下 API 已逐字节搬到“除了认证、`/apps`、`/publish/push` 与插件之外的绝大部分”：
-> 十三条读（`/setup` `/site` `/auth/session` `/account` `/account/avatar` `/content-types` `/publish` `/settings` `/taxonomies*`
-> `/contents` `/contents/{id}` `/contents/{id}/media`）+ 十条写（`POST /contents` `PUT /settings` `PUT /contents/{id}`
-> `DELETE /contents/{id}` `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
-> `POST /publish/preflight` `POST /publish`）；服务对拍 63 条全绿（`go test ./internal/serve/ -run TestTheRust`），
-> e2e（`--workers=1`）：`list.spec.ts` 2/2、`editor.spec.ts` 9/9、`publish.spec.ts` 1/1。
-> 下一步：`/apps` ×2、`PUT /account/credentials`，然后 `POST /publish/push`（§7-66）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.27（S31）与 §7。
+> 一句话现状（S31 结束）：`--impl=rust` 下 API 已逐字节搬到“除了 `POST /publish/push`、账号资料/头像的写面、`/setup`、
+> `/preview` 与站点渲染之外的绝大部分”：十五条读（`/setup` `/site` `/auth/session` `/account` `/account/avatar`
+> `/content-types` `/publish` `/settings` `/taxonomies*` `/contents` `/contents/{id}` `/contents/{id}/media`
+> `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
+> + 十四条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
+> `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
+> `POST /publish/preflight` `POST /publish` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
+> `POST /auth/login|logout` `POST /apps/{kind}/{id}/install|update`）。
+> 服务对拍 69 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
+> 下一步：`POST /publish/push`（§7-66），然后账号资料/头像的写面与 `POST /setup`。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -1905,6 +1908,79 @@ e2e `session.spec.ts` **1/1**（Ctrl+S 401 → `/admin/sign-in?redirect=…` →
 
 ---
 
+## 5.27 S31：`/apps`——签名、索引与“谁说了算的是磁盘”
+
+**为什么是它**：e2e 只剩两条红，都是 `apps.spec.ts`：装一个主题再把它升到新版本，以及一次插件升级要作者
+同意新版本会从别的站点加载代码。这一屏同时也是整份 API 里唯一一条“答案依赖第三方签名”的路——
+`GET /apps` 的每一行都要先把索引验签，再拿站点上的 `kite.lock` 与磁盘上的文件核对。
+
+**一片搬完的**（10 个新文件，5.2k 行）：
+
+- `requires.rs`——版本区间（`>=a <b || =c`、逗号与空格等价、空分支拒），`described` 去掉 git describe 的
+  `-12-g<hash>[-dirty]` 尾巴；**不是 release 的版本不放进区间**（`dev`、纯数字短哈希），而 describe 出来的
+  构建**按它描述的那个 tag** 参与比较；
+- `lock.rs`——`kite.lock` 的读与写两个半边：`Pin`/`Entry`/`Grant`、`tree`（逐文件 sha256，**字节级 CRLF 归一**，
+  不吃 `from_utf8_lossy` 以免毁掉非 UTF-8 的文件）、`checksum`（对文件表的摘要）、`write_entry`/`write_list`/
+  `scalar`（引号规则照 yaml.v3）、`Grant::exceeds`；
+- `kind.rs`——`Kind::{Theme,Plugin}` 一枚枚举，`dir`/`manifest`/`api_version` 都挂在它身上；两个名字校验器
+  （`valid_theme_name`、`valid_plugin_id`）也归这里，`install.rs` 只 re-export；
+- `plugin.rs`——全量的 `Manifest`（含 `requires`/`inject`/`hosts`/`hooks`）与 `check()`：校验顺序
+  id → name → version → apiVersion 必填 → apiVersion 相等 → inject 与 hooks 不能都空 → inject 的 html 不能空；
+  `hosts()` 把声明与**从注入代码里扫出来的**域名并起来；
+- `archive.rs`——手写 zip reader（见 D125）：EOCD 回扫、central directory、zip64 extra、method 0/8
+  （`flate2::read::DeflateDecoder`）、“单一顶层文件夹”的剥离、`__MACOSX`/`.git`/`.DS_Store` 的忽略，
+  错误文案逐字照 Go `archive.Unpack`；
+- `apps/mod.rs`——索引的形状（`format`/`generated`/`apps[]`）、`usable`/`find`/`release`、
+  `pick`（“这个 Kite 能装的最高版本”）与 `fits`/`matches`、`track`/`status`/`granted`（`Delisted` → `Problem` →
+  `Latest` → `Yanked` 的次序 = Go）；
+- `apps/sign.rs`——minisign 验签（D124）：主签名覆盖文件字节，全局签名覆盖**主签名字节 ‖ trusted comment
+  文本（不含换行）**；公钥行 42 字节 = `0x6445` LE + key id u64 LE + 32 字节 Ed25519，key id 是
+  `blake2b-256(pubkey)` 的前 8 字节 LE；
+- `apps/client.rs`——取件：`ureq`（D-依赖）、1 小时缓存、`ETag`/`304`、比 `generated` 防回滚、离线回落
+  （`offline=true` 用留存副本）、体积上限逐条、图片/图标的嗅探（PNG/JPEG/GIF/WebP）；
+- `apps/install.rs`——`fetch` 一个 release（校验 sha256 与 size、解包、`check_theme`/`check_plugin`）、
+  `put`（拒空包、拒已装、写新删旧、清空目录、落 lock）、`installed_themes`/`installed_plugins`；
+- `apps/handlers.rs`——七条路（`list`/`detail`/`screenshot`/`icon`/`install`/`update_plan`/`update`），
+  以及 `AppInfo`/`AppVersion`/`AppDetail`/`UpdatePlan`/`Needs` 这些按 Go 字段序排的 DTO。
+
+**这一轮唯一的真 bug 在“谁说了算的是磁盘”（D122，铁律 #23 的第二次现场）**：第一次跑 e2e 两张全红，
+屏幕上是“索引连不上”。原因是 `State` 在启动时读一次 `kite.yaml` 就把 apps client 建好了，而 e2e 是**先起站点、
+再改配置指向假索引**（并等 `/settings` 的 ETag 变成新的才往下走）。父进程 Go 每次 `Refresh` 都会按**当前配置**
+重建 client（`view()` 里那句 `apps.ClientFor(current.Config.Apps…)`），所以 Go 侧看得见改动、Rust 侧一直问那个
+已经死掉的地址。修法不是“重启子进程”，而是把它做成 Rust 的形状：`contents::Apps` 每次**问磁盘要当前配置**，
+只在 `(index, key)` 变了时重建 client（`Made{index,key,client}`，`Mutex` 里放着，一次页面画十几行只读一次文件）。
+一个配置坏掉的站点仍然照常服务，只是 app center 不在——与 Go 那句“log 之后继续没有 client”同义。
+
+**两处 clippy 决定的形状**：七个 `Result<T, Response>` 的辅助函数触发 `result_large_err`。模块级 `#![allow]`
+（D123）而不是逐个 `Box`：拒绕就是“已经做好的那个答案”，每个调用点做的事情一模一样（`Err(response) =>
+return response`），box 一次只为让一个没人拆开的值变小。`archive.rs` 的 `entries_of` 从 `Zip::read` 改成自由
+函数（E0599/E0308 一轮），`archive.rs:155` 的 `as u32` 去掉（`external` 本来就是 u32）。
+
+**五处红，全在测试自己身上**（铁律 #21 的第五次验证）：
+
+1. `apps::tests` 的 fixture 里 `0.1.0` 没有 `requires`，于是“0.4.0 的 Kite 无版本可装”那条**答对了**（0.1.0 确实
+   装得上）——给两个版本都写上 `>=0.5`；
+2. `handlers` 的索引 fixture 少了 `"api"`，于是 release 被判“写给别的契约” → `problem` 有值、`version` 是空；
+3. `requires` 的单测**把 Go 的语义记反了**：`0.6.0-12-g…` 不是“不被区间约束”，而是**按 `0.6.0` 受约束**；
+   拆成两条（源码构建 vs describe 出来的构建），第四条断言因此从 `is_ok` 变 `is_err`；
+4. `../theme.yaml` 那个“走出包外”的语料**被放过了**：检查跑在剥掉“单一顶层文件夹”之后的名字上，而那个
+   “文件夹”恰好是 `..` → 剥完就合法了。修法是把 `valid_path` 检查提到剥前缀之前（**先验整条归档名，再剥**）；
+5. deflate 那条测试**自己写的 zip 是坏的**：central directory 少了 internal-attrs 那 2 字节（44 而不是 46），
+   并且 method 写成了 0——于是 reader 按 stored 读，拿回的是压缩流。测试写坏字节等于没测，改的是测试的字节。
+
+**验证**：`kite-cli --bins` **168 passed**（122 → +46）；clippy `-D warnings` 干净；
+服务对拍 **68/69**，唯一那条 `TestTheRustApiEditsAFileSomebodyElseWrote` 是**跨秒的假红**（两侧各自 stamp
+“现在”，两次写入正好落在同一秒的两侧），复跑即绿（§7-70）；e2e 全量 **17 passed / 1 failed**——
+`apps.spec.ts` 两条转绿（装 0.1.0 → 升 0.2.0 → `kite.lock` 与 `themes/paper/theme.yaml` 都跟着变；插件升级要勾选
+“loads from cdn.example.com” 才放行、勾完 `kite.lock` 里有那一行），剩下的红只有 `github.spec.ts`（Go 上也红）。
+
+**已知缺口**（§7-71..74）：SVG 图标（Go `harmlessSVG` 的 XML 白名单没搬，Rust 选择**拒**而不是猜）、
+AVIF 图片（Go 的 `DetectContentType` 认得，Rust 的魔数表不认）、`ureq` 的 TLS 信任根与离线/代理环境、
+手写 zip reader 对真实打包器（Info-ZIP / 7-Zip / Windows 压缩文件夹）的兼容面，以及 `lock::scalar` 的引号规则
+只对自己的语料验过。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2030,6 +2106,12 @@ e2e `session.spec.ts` **1/1**（Ctrl+S 401 → `/admin/sign-in?redirect=…` →
 | D119 | 11-26 | **账号写操作之后的对拍按侧带会话**（`sameSendBoth` + `sessionOf`） | 只有两侧持有逐字节相同的 `account.json` 时 cookie 才能跨侧比；`salt`/`secret` 是铸的不是导的，写一次就分叉（铁律 #85） |
 | D120 | 11-26 | **反代补回 `X-Forwarded-Proto`**：来客已给的照传，否则看 `r.In.TLS` | 标准库在 `Rewrite` 模式下**删除**这个头，而 cookie 的 `Secure` 只看它；不补则越过代理的每个会话都是明文 cookie（浏览器在 https 上会存下一枚本该拒的） |
 | D121 | 11-26 | **`Max-Age` 跟 Go 一致：按写 cookie 的时刻算**，用 `auth::Moment{at, nanos}` 承载“秒 + 已过去的零头” | 浏览器读的就是这个数，它是契约；`until(expires) = expires - at - (nanos > 0)` 把取整规则写成一行方法，同一条 30 天会话因此常见 2591999 而不是 2592000 |
+| D122 | 11-27 | **apps client 跟着磁盘上的 `kite.yaml` 走**：`contents::Apps` 每次 `get()` 读一次配置，`(index, key)` 没变就交回同一个 `Arc<Client>`（`Made{index,key,client}`） | 命名索引是作者在 studio 里做的事（e2e 就是先起站点再改配置，等 `/settings` 的 ETag 才往下走）；启动时建一次就等于“改完必须重启”，而 Go 侧本来每请求重建（`view()`）。用缓存的理由不是省 CPU，是**一次页面画十几行时不要读十几次文件** |
+| D123 | 11-27 | **`apps/handlers.rs` 用模块级 `#![allow(clippy::result_large_err)]`**，不把 `Response` 装箱 | 拒绕就是“已经做好的那个答案”，每个调用点都只做 `Err(response) => return response`；装箱是每次拒绝一次分配、换一个没人拆开的值变小。与 `api::read` 的 `Box<Response>`（D116）分工：那里调用者要 `?` 并把错误继续传 |
+| D124 | 11-27 | **minisign 验签用 `ed25519-dalek 3.0.0-rc.0` 默认 features + `blake2 0.10`**；公钥/签名字节手解，不引 `minisign` crate | 认的形式只有两种（公钥行、`.minisig` 四行），而 key id 是 `blake2b-256(pubkey)` 前 8 字节 LE——这是**格式事实**，不是某个库的选择；依赖面小到能逐行读 |
+| D125 | 11-27 | **zip 用手写 reader（`archive.rs`），不用 `zip` crate** | 这里要的是 Go `archive.Unpack` 的**错误句子与选取规则**（EOCD 回扫、单一顶层文件夹、`__MACOSX` 忽略、每条上限），而不是一个通用 zip API；只用 stored/deflate，`flate2` 已为它在这里 |
+| D126 | 11-27 | **`Kind` 枚举统一 theme/plugin**（`dir`/`manifest`/`api_version`/两个名字校验器都挂在它身上） | 两者的差异只有三个常量与一条校验，却出现在取件、装包、lock、七条 handler 里；两套平行函数就是两份会走样的错误文案 |
+| D127 | 11-27 | **取件失败拆四类 `Fault::{Untrusted,Unreachable,Answered,Other}`**，`fail_apps` 只做一次映射（502 `index_untrusted` / 502 `index_unreachable` / 400 `invalid_request`） | 浏览器要根据码说不同的话（“签名不对”与“网络不通”对作者的建议完全不同）；分类在产生错误的地方，映射在造 HTTP 答案的地方，中间不丢信息 |
 
 ---
 
@@ -2042,7 +2124,9 @@ e2e `session.spec.ts` **1/1**（Ctrl+S 401 → `/admin/sign-in?redirect=…` →
    S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法、
    S21b `POST /wordcount`、S21 `POST /contents`、S22 `PUT /contents/{id}`、S23 `GET /contents/{id}/media`、
    S24 `GET /account` 与 `GET /account/avatar`、S26 `DELETE /contents/{id}` 与 `POST /contents/{id}/restore`、
-   S27 `POST /contents/{id}/media` 与 `POST /media`、S28 `GET /publish`、S29 `POST /publish` 与 `POST /publish/preflight`）。
+   S27 `POST /contents/{id}/media` 与 `POST /media`、S28 `GET /publish`、S29 `POST /publish` 与 `POST /publish/preflight`、
+   S30 账号写面（`PUT|DELETE /account/credentials`、`DELETE /account/sessions`、`POST /auth/login|logout`）、
+   S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级））。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
    剩下的单位仍是屏幕：`/apps`、`/account` 的写面（`PUT /account/credentials`、`PUT /account/profile`、
    `PUT /account/avatar`）、`POST /publish/push`，然后是认证写面（`POST /auth/login`、`POST /setup`）、
@@ -2250,6 +2334,7 @@ e2e `session.spec.ts` **1/1**（Ctrl+S 401 → `/admin/sign-in?redirect=…` →
     剩下那 3 条全是 `/publish`；`GET /publish` → `editor.spec.ts` 9/9；`POST /publish` → `publish.spec.ts` 1/1；
     `PUT /account/credentials` → `session.spec.ts` 1/1。
     此刻剩下的红：`/apps` ×2——都是未移植端点（`GET /apps`、主题/插件的签名与索引）。
+    （S31 已销解：两条转绿，全量 e2e **17 passed / 1 failed**，剩下那一条仍是 `github.spec.ts`。）
     另有一条与迁移无关的假红：`github.spec.ts` 在 Go 实现上也超时（`Connect` 按钮反复重挂），归因时先排除它。）
 63. **手机照片里的 GPS 还没抹掉**（S27, D107）：Go 在 `handleUpload` 里调 `img.WithoutLocation`
     （JPEG 的 `FFD8`、PNG 的 `\x89PNG`、`RIFF….WEBP`、HEIF 按签名分派，`internal/render/img/location.go` 941 行），
@@ -2284,6 +2369,30 @@ e2e `session.spec.ts` **1/1**（Ctrl+S 401 → `/admin/sign-in?redirect=…` →
     `http.ServeContent` 得到的那些行为（`Range` 分段、`If-None-Match`/`If-Modified-Since` 的 304、精确的
     `Content-Length`）Rust 侧一行没有：今天的 `GET /account/avatar` 恒 200 直出整块字节。对拍只比 200 与 ETag，
     所以两边一致；**一个断点续传的客户端或一个缓存过的浏览器会看出差别**。接上传面时一并搬，别只搬写。
+70. **对拍里“两侧各自 stamp 现在”会跨秒假红**（S31，铁律 #78 的另一面）：`TestTheRustApiEditsAFileSomebodyElseWrote`
+    断言两侧写入后的 `updated_at` 相同，而每一侧都是在**自己那一步**取现在——两次写入正好落在同一秒的两侧时，
+    断言的是一秒的差（`04:48:30` vs `04:48:29`）。它在本轮 69 条里红过一次、单独复跑即绿。
+    **修法不是放宽断言**（那里“时间变了”是真契约），而是像 create 那样把它归一：两侧的时间在同一次运行里相差不超 1 秒
+    就视为同一个。今天先记着：看到它红，先看是不是秒边界，别去改写入逻辑。
+71. **SVG 图标没搬**（S31）：Go 的 `apps/svg.go` 先 XML 解码再放行——根必须是 `svg`，拒 `script`/`foreignobject`/
+    `iframe`/`object`/`embed`/`audio`/`video`、拒 `on*` 属性、拒会取 CSS 的东西、`href` 只放 `#…` 与 `data:image/…`。
+    Rust 的 `icon()` **直接拒 SVG**（代码里写明了“做不到这个检查的一侧选择拒，而不是猜”），所以一个用 SVG 图标的包在
+    两边的答不一样（Go 200 + `image/svg+xml`，Rust 415）。浏览器上图标是装饰（装了包才看得到），e2e 不踩。
+    **Rust 独开门之前补**，补的时候白名单不是“黑名单加一条”，而是**只要不认的就不放**。
+72. **AVIF 不认**（S31）：Go 的 `http.DetectContentType` 认得 `ftypavif`，Rust `client.rs` 的魔数表只有
+    PNG/JPEG/GIF/WebP。一个用 AVIF 截图的包在 Rust 侧会 415（Go 200）。与 §7-58/§7-71 同一条线：
+    **图片嗅探是两边各自写的表**，差在表上，不在逻辑上。要么把 AVIF 认上（`ftyp` + brand 在 4–12 字节），
+    要么两边都不认；别只补 AVIF 而让 HEIC/JXL 继续分叉。
+73. **`ureq` 的 TLS 信任根与代理环境没验过**（S31）：取件走 `ureq 2`（`default-features=false, features=["tls","gzip"]`），
+    而 Go 走 `net/http` + 系统信任库。两者在**本机、离线、`HTTPS_PROXY` 已设**三种环境下是否同答，没有语料：
+    对拍的假索引都是 loopback 上的 http。真差异会出现在自签/企业中间人证书上（Go 可能过、Rust 可能拒）。
+    另：`gzip` 开了但 `Accept-Encoding` 的交互没测；`MaxAge` 的 1 小时与 `?refresh=true` 的叠加只有单测。
+74. **手写 zip reader 的兼容面只是自己喂的语料**（S31，D125）：enforced 的是 Go `archive.Unpack` 的**选取规则与句子**，
+    但真实打包器会带上：data descriptor（流式写 zip 时 central 与 local 的 crc/大小不一致）、UTF-8 文件名标志、
+    zip64 的**两种**写盘方式、以及目录条目的各种 external attrs。今天只有自建字节与 e2e 的 FakeIndex（也是自建）验过。
+    拿 Windows “发送到 → 压缩文件夹”、7-Zip、`git archive --format=zip` 各做一个包跑一遍，是补这一格的最小代价。
+    同一轮的旁证：`lock::scalar` 的引号规则（空串、含 `:` 或 `#` 的串、看起来像数字的名字）只对自己写的语料验过，
+    没跟 yaml.v3 逐字节对过一份“刁钻字符串”的 lock。
 69. **`X-Forwarded-Proto` 的信任面**（S30, D120）：反代现在“来客给了就照传”。伪造它的代价只是“在一台 http
     服务器上拿到一枚 `Secure` cookie”（浏览器会拒存），所以选了最省事的写法。**但真部署时这条链上有几跳
     （负载均衡 → 反代 → API）决定了谁该覆盖它**：如果最前面那一跳会覆盖成自己的 `https`，这里的“照传”就是

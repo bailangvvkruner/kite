@@ -229,6 +229,9 @@ async fn answer(
         if path == "/content-types" {
             return crate::content_types::get(&state).await;
         }
+        if path == "/apps" {
+            return crate::apps::handlers::list(&state, query, headers).await;
+        }
         if path == "/publish" {
             // Where the content has got to: a question about the repository the
             // site is served from, not about the site itself.
@@ -251,6 +254,46 @@ async fn answer(
         }
         if let Some(id) = capture("/contents/{id}/media", path) {
             return crate::media::list(&state, &id).await;
+        }
+    }
+
+    // The index of themes and plugins, and installing from it. One path shape
+    // carries six routes, so the segments are read here rather than by the
+    // table alone.
+    if let Some(rest) = path.strip_prefix("/apps/") {
+        let mut segments = rest.split('/');
+        let kind = segments.next().unwrap_or_default();
+        let id = segments.next().unwrap_or_default();
+        let tail = segments.next();
+        if !kind.is_empty()
+            && !id.is_empty()
+            && segments.next().is_none()
+            && let (Some(kind), Some(id)) = (decode(kind), decode(id))
+        {
+            match (method.clone(), tail) {
+                (Method::GET, None) => {
+                    return crate::apps::handlers::detail(&state, &kind, &id, headers).await;
+                }
+                (Method::GET, Some("screenshot")) => {
+                    return crate::apps::handlers::screenshot(&state, &kind, &id).await;
+                }
+                (Method::GET, Some("icon")) => {
+                    return crate::apps::handlers::icon(&state, &kind, &id).await;
+                }
+                (Method::POST, Some("install")) => {
+                    return crate::apps::handlers::install(
+                        &state, &kind, &id, query, headers, body,
+                    )
+                    .await;
+                }
+                (Method::GET, Some("update")) => {
+                    return crate::apps::handlers::update_plan(&state, &kind, &id, query).await;
+                }
+                (Method::POST, Some("update")) => {
+                    return crate::apps::handlers::update(&state, &kind, &id, headers, body).await;
+                }
+                _ => {}
+            }
         }
     }
 

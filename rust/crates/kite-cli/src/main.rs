@@ -7,6 +7,11 @@
 use clap::{CommandFactory, Parser, Subcommand};
 
 mod api;
+// The index of themes and plugins, and installing from it.
+mod apps;
+// Zip archives, read here rather than by a crate, because the bytes in them
+// are what a theme's files are and the reader is where they are checked.
+mod archive;
 // Who is using the studio: the menu the editor draws once it has a session.
 mod account;
 mod auth;
@@ -18,10 +23,19 @@ mod db;
 // A draft is the body every write takes, and the word count is the first route
 // that reads one.
 mod draft;
+// A theme or a plugin: the two kinds of package an index lists.
+mod kind;
+// `kite.lock`: what a site has installed, and where each package came from.
+mod lock;
 // The files an item keeps beside it: the first read that looks at the content
 // directory rather than at the index.
 mod media;
+// A plugin's descriptor, read for what a running studio has to know.
+mod plugin;
+// What a package says it needs of Kite, in the version ranges a theme or a
+// plugin writes.
 mod project;
+mod requires;
 // Where the content has got to: the repository, and what a publish would carry.
 mod publish;
 mod query;

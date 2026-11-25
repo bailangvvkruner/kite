@@ -79,6 +79,17 @@ pub struct Manifest {
     pub api_version: String,
     pub title: String,
     pub description: String,
+    /// The theme's own address, which the index compares against the repository
+    /// it lists the theme under.
+    pub homepage: String,
+    /// The range of Kite releases the theme is written for.
+    pub requires: String,
+    /// What the theme can be built for: `static`, `dynamic`, or nothing, which
+    /// means both.
+    pub capabilities: Vec<String>,
+    /// The picture of itself the theme ships, when it is not one of the names
+    /// Kite looks for.
+    pub screenshot: String,
     pub layouts: Vec<Layout>,
     pub menus: Vec<Menu>,
     /// What the theme can be configured with. A theme author gets a settings
@@ -87,6 +98,28 @@ pub struct Manifest {
     /// How many items a page of each listing shows when the theme would rather
     /// not follow `build.pageSize`.
     pub pagination: std::collections::BTreeMap<String, i64>,
+}
+
+impl Manifest {
+    /// Reports whether the theme can be built into a static site. A theme that
+    /// declares no capabilities at all can be built either way.
+    pub fn supports_static(&self) -> bool {
+        self.capabilities.is_empty()
+            || self
+                .capabilities
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("static"))
+    }
+
+    /// Reports whether the theme can be drawn from a running site.
+    #[allow(dead_code)] // what a preview asks; the preview is the next port
+    pub fn supports_dynamic(&self) -> bool {
+        self.capabilities.is_empty()
+            || self
+                .capabilities
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("dynamic"))
+    }
 }
 
 /// The file a named theme is read from, when it is one the site installed.
@@ -119,7 +152,7 @@ pub fn open(root: &Path, name: &str) -> Result<Manifest, String> {
     parse(&text).map_err(|err| format!("{DIR}/{name}: {err}"))
 }
 
-fn parse(text: &str) -> Result<Manifest, String> {
+pub fn parse(text: &str) -> Result<Manifest, String> {
     serde_yaml::from_str(text).map_err(|err| err.to_string())
 }
 

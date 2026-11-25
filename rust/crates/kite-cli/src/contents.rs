@@ -45,11 +45,22 @@ pub struct State {
     /// the Go side asks before it decides whether one is needed: the studio
     /// either offers to take a password away or does not draw the button.
     pub may_open: bool,
+    /// Where themes and plugins come from, when this server installs any.
+    ///
+    /// It is the site's own index when `kite.yaml` names one, and Kite's when
+    /// it does not: a site that has not said otherwise is offered what Kite
+    /// publishes, and the client keeps what it fetches under `.kite/cache` so
+    /// that reading a studio page does not need the network twice.
+    pub apps: Apps,
 }
 
 impl State {
     /// Opens the project this server was started in.
-    pub async fn open(root: &std::path::Path, writable: bool, may_open: bool) -> anyhow::Result<Arc<Self>> {
+    pub async fn open(
+        root: &std::path::Path,
+        writable: bool,
+        may_open: bool,
+    ) -> anyhow::Result<Arc<Self>> {
         let project = Live::open(root)?;
         let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
         let guard = Guard::new(crate::auth::open(root)?);
@@ -59,12 +70,70 @@ impl State {
             writable,
             guard,
             may_open,
+            apps: Apps::new(root),
         }))
     }
 
     /// The project, as the files it is read from stand now.
     pub async fn project(&self) -> Arc<Project> {
         self.live.project().await
+    }
+}
+
+/// Where themes and plugins come from, as the site's config names them now.
+///
+/// The client is worked out from `kite.yaml` on demand rather than kept from
+/// startup, because naming an index is something an author does in the studio,
+/// and a site that had to be restarted to notice would be teaching its author
+/// to restart it. What it fetched is kept on disk, so asking again costs a read
+/// of one small file.
+pub struct Apps {
+    root: std::path::PathBuf,
+    /// What was made for the index and key the config named last, so that a page
+    /// that reads the index does not make a client for every row it draws.
+    now: std::sync::Mutex<Option<Made>>,
+}
+
+/// A client, and the naming of the index it was made from.
+struct Made {
+    index: String,
+    key: String,
+    client: Option<std::sync::Arc<crate::apps::client::Client>>,
+}
+
+impl Apps {
+    fn new(root: &std::path::Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            now: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The client to read the index with, or `None` when this site cannot reach
+    /// one: a config that cannot be read, or a key that is not a key.
+    pub fn get(&self) -> Option<std::sync::Arc<crate::apps::client::Client>> {
+        let config = kite_site::config::load(&self.root).ok()?;
+        let index = config.apps.index;
+        let key = config.apps.key;
+        let mut now = self.now.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(made) = now.as_ref()
+            && made.index == index
+            && made.key == key
+        {
+            return made.client.clone();
+        }
+        // A key that cannot be read leaves the app center out of the studio and
+        // the rest of it working, which is what the Go side does when the same
+        // client cannot be made.
+        let client = crate::apps::install::client_for(Some(&self.root), &index, &key)
+            .ok()
+            .map(std::sync::Arc::new);
+        *now = Some(Made {
+            index,
+            key,
+            client: client.clone(),
+        });
+        client
     }
 }
 
