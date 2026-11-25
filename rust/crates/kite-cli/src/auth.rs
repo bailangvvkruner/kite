@@ -11,10 +11,9 @@
 //! hash as well as its secret, so changing the password signs every browser out
 //! without a list of sessions to go and revoke.
 //!
-//! What is *not* here yet is the other half: minting a session (`POST
-//! /auth/login`, `POST /setup`). Reading one is what a screen needs on every
-//! request; minting one is what the form behind it needs, and that needs argon2
-//! verification and a cookie writer, which have their own slice to port.
+//! What is *not* here is minting one. That is [`guard`], beside it: reading a
+//! session is what a screen needs on every request, and minting one is what the
+//! form behind it needs, with a password check and a cookie of its own.
 
 use std::path::Path;
 
@@ -29,6 +28,10 @@ use subtle::ConstantTimeEq;
 use crate::api;
 use crate::contents::State;
 use crate::wire;
+
+mod guard;
+
+pub use guard::{Guard, Issued, SignIn, cleared_cookie, seconds, secure, spoken};
 
 /// Where an account is stored, relative to the project root.
 ///
@@ -62,6 +65,23 @@ const SALT_LENGTH: usize = 16;
 /// Length is the only property worth enforcing: composition rules push people
 /// towards "Passw0rd!" and away from a passphrase.
 pub const MIN_PASSWORD_LENGTH: i32 = 8;
+
+/// The longest password this will store, so that hashing one cannot be used to
+/// make the server spend an afternoon on a single request.
+pub const MAX_PASSWORD_LENGTH: usize = 1024;
+
+/// The longest name an account signs in with.
+pub const MAX_USER_LENGTH: usize = 64;
+
+/// How long a session lasts, and how long one told to be remembered does.
+///
+/// A token carries its own end, so these are read when one is minted and never
+/// again: shortening them later does not cut short a session already issued.
+pub const SESSION_LIFETIME: i64 = 12 * 60 * 60;
+pub const REMEMBER_LIFETIME: i64 = 30 * 24 * 60 * 60;
+
+/// The length of a session secret, which is what makes a token unforgeable.
+const SECRET_LENGTH: usize = 32;
 
 /// Where an account was read from.
 ///
@@ -138,21 +158,50 @@ impl Account {
         })
     }
 
-    /// A token for a brand new session, for tests to compare against.
+    /// A token for a session that runs out at `expires`.
     ///
     /// The nonce is what makes two tokens minted in the same second differ, so
-    /// that signing in again replaces a cookie rather than reproducing one that
-    /// has already travelled.
-    #[cfg(test)]
-    fn issue(&self, expires: i64) -> String {
+    /// that signing in again replaces the cookie rather than reproducing one that
+    /// has already travelled -- a session byte-identical to one already captured
+    /// is a session that cannot be told apart from a replay.
+    pub fn issue(&self, expires: i64, remember: bool) -> String {
+        use rand::RngCore as _;
+
+        let mut nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
         let payload = serde_json::to_vec(&Claims {
             user: self.user.clone(),
             expires,
-            remember: false,
+            nonce: URL_SAFE_NO_PAD.encode(nonce),
+            remember,
         })
-        .expect("a claim made of a string and a number serializes");
+        .expect("a claim made of strings and a number serializes");
         let body = URL_SAFE_NO_PAD.encode(payload);
         format!("k1.{body}.{}", sign(&self.session_key(), &body))
+    }
+
+    /// Whether a name and a password match this account.
+    ///
+    /// Both comparisons run in constant time, and a wrong name still pays for a
+    /// hash, so that how long an answer took does not report whether there is a
+    /// user by that name.
+    pub fn verify(&self, user: &str, password: &str) -> bool {
+        let Ok(hash) = read_phc(&self.password) else {
+            return false;
+        };
+        let Ok(params) =
+            argon2::Params::new(hash.memory, hash.time, hash.threads, Some(hash.sum.len()))
+        else {
+            return false;
+        };
+        let mut sum = vec![0u8; hash.sum.len()];
+        let computed =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+                .hash_password_into(password.as_bytes(), &hash.salt, &mut sum);
+        if computed.is_err() {
+            return false;
+        }
+        bool::from(sum.ct_eq(&hash.sum)) & bool::from(user.as_bytes().ct_eq(self.user.as_bytes()))
     }
 }
 
@@ -169,21 +218,29 @@ pub struct Session {
 /// The signed payload, as briefly as the Go side spells it because it travels on
 /// every request.
 ///
-/// Go's payload also carries a nonce and a remember flag. Neither is read here:
-/// the nonce only makes two tokens minted in one second differ, and how long a
-/// browser keeps a cookie is the browser's business once the token has an expiry
-/// of its own. Unknown fields are ignored by serde, which is the same thing Go's
-/// decoder does.
+/// There is no session id: nothing is stored server side, so there would be
+/// nothing to look it up in. The nonce only makes two tokens minted in one
+/// second differ; it is read and not used, which is the same thing Go does with
+/// it. Every field is spelled as Go spells it, because a token minted on either
+/// side has to be readable by the other.
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Claims {
     #[serde(rename = "u")]
     user: String,
     #[serde(rename = "x")]
     expires: i64,
+    #[serde(rename = "n")]
+    nonce: String,
     /// Absent rather than `false` when the browser was not asked to keep it,
     /// which is how Go's `omitempty` writes it and how a shorter token reads.
-    #[serde(rename = "r", default)]
+    #[serde(rename = "r", default, skip_serializing_if = "is_false")]
     remember: bool,
+}
+
+/// Whether a claim carries the flag at all, for the one that Go leaves out when
+/// it is not set.
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// The on-disk shape of an account, versioned so that a later format can be
@@ -279,6 +336,283 @@ fn load(root: &Path) -> anyhow::Result<Option<Account>> {
     }))
 }
 
+/// Why an account could not be stored or changed, in the API's terms.
+///
+/// These are the API's distinctions rather than the file's: a name that cannot
+/// be stored is a different answer from a studio that has to keep its password,
+/// and each one is answered with a different status.
+#[derive(Debug)]
+pub enum Refused {
+    /// A name or password that cannot be stored, naming the field it is in.
+    Field {
+        field: &'static str,
+        message: String,
+    },
+    /// The account comes from the environment, and is changed where it is set.
+    Fixed,
+    /// Taking the password away would leave the studio open to other machines.
+    Guarded,
+    /// The account changed while this change was being prepared.
+    Changed,
+    /// The file could not be written. Only the log is told what happened: a
+    /// path on this machine is not a client's business.
+    Broken(String),
+}
+
+impl Refused {
+    /// What the caller is told, which is nothing for a file that would not
+    /// write.
+    pub fn message(&self) -> &str {
+        match self {
+            Refused::Field { message, .. } => message,
+            Refused::Fixed => {
+                "this account comes from KITE_ADMIN_USER and KITE_ADMIN_PASSWORD, and is changed where they are set"
+            }
+            Refused::Guarded => {
+                "this server can be reached from other machines, so its studio has to keep a password"
+            }
+            Refused::Changed => {
+                "the account changed while this was being done; load it again and retry"
+            }
+            Refused::Broken(_) => "internal error",
+        }
+    }
+}
+
+impl From<std::io::Error> for Refused {
+    fn from(err: std::io::Error) -> Refused {
+        Refused::Broken(err.to_string())
+    }
+}
+
+/// Whether a name can be stored, and why not when it cannot.
+///
+/// The rules are about who has to type the name back in, so they are counted in
+/// characters rather than bytes: a name of 64 ideographs is 64 characters to its
+/// owner and 192 bytes to the disk.
+pub fn check_user(user: &str) -> Result<(), Refused> {
+    let field = |message: String| Refused::Field {
+        field: "user",
+        message,
+    };
+    if user.trim().is_empty() {
+        return Err(field("a user name is required".into()));
+    }
+    if user.trim() != user {
+        return Err(field("a user name cannot start or end with a space".into()));
+    }
+    if user.chars().count() > MAX_USER_LENGTH {
+        return Err(field(format!(
+            "a user name can have at most {MAX_USER_LENGTH} characters"
+        )));
+    }
+    if user.chars().any(char::is_control) {
+        return Err(field("a user name cannot hold control characters".into()));
+    }
+    Ok(())
+}
+
+/// Whether a password can be stored, and why not when it cannot.
+pub fn check_password(password: &str) -> Result<(), Refused> {
+    let field = |message: String| Refused::Field {
+        field: "password",
+        message,
+    };
+    match password.chars().count() {
+        n if n < MIN_PASSWORD_LENGTH as usize => Err(field(format!(
+            "a password needs at least {MIN_PASSWORD_LENGTH} characters"
+        ))),
+        n if n > MAX_PASSWORD_LENGTH => Err(field(format!(
+            "a password can have at most {MAX_PASSWORD_LENGTH} characters"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Stores a password for a project that has none, or replaces the one it has.
+///
+/// The session secret survives the change: a new password ends every session
+/// because a token is signed with a key derived from the name and the hash
+/// together, so re-keying the secret as well would end them for the same reason
+/// twice and make a restart the only way to keep one.
+pub fn set_password(root: &Path, user: &str, password: &str) -> Result<Account, Refused> {
+    check_user(user)?;
+    check_password(password)?;
+
+    let secret = match load(root) {
+        Ok(Some(existing)) => existing.secret,
+        Ok(None) => new_secret(),
+        Err(err) => return Err(Refused::Broken(err.to_string())),
+    };
+    let account = Account {
+        user: user.to_owned(),
+        password: hash_of(password).map_err(|err| Refused::Broken(err.to_string()))?,
+        secret,
+        source: Source::File,
+    };
+    account.save(root)?;
+    Ok(account)
+}
+
+impl Account {
+    /// This account with a new name, a new password, or both; empty keeps what
+    /// is there.
+    ///
+    /// The secret is kept, and the sessions end anyway: the key a token is
+    /// signed with is derived from the name and the hash, both of which have
+    /// just changed.
+    pub fn change(&self, user: &str, password: &str) -> Result<Account, Refused> {
+        let mut next = Account {
+            user: self.user.clone(),
+            password: self.password.clone(),
+            secret: self.secret.clone(),
+            source: Source::File,
+        };
+        if !user.is_empty() {
+            check_user(user)?;
+            next.user = user.to_owned();
+        }
+        if !password.is_empty() {
+            check_password(password)?;
+            next.password = hash_of(password).map_err(|err| Refused::Broken(err.to_string()))?;
+        }
+        Ok(next)
+    }
+
+    /// This account with a new session secret, which ends every session at once
+    /// without changing how anybody signs in.
+    pub fn rotated(&self) -> Account {
+        Account {
+            user: self.user.clone(),
+            password: self.password.clone(),
+            secret: new_secret(),
+            source: Source::File,
+        }
+    }
+
+    /// Writes this account where a project stores one, with the modes a
+    /// credential is given: readable by its owner and nobody else.
+    pub fn save(&self, root: &Path) -> Result<(), Refused> {
+        let stored = Written {
+            version: 1,
+            user: &self.user,
+            password: &self.password,
+            secret: STANDARD_NO_PAD.encode(&self.secret),
+            updated_at: stamp(),
+        };
+        let mut data =
+            serde_json::to_vec_pretty(&stored).map_err(|err| Refused::Broken(err.to_string()))?;
+        data.push(b'\n');
+        write_private(root, FILE, &data)?;
+        Ok(())
+    }
+}
+
+/// Deletes the stored account, leaving the studio open on a machine only this
+/// one can reach and refused on any other.
+pub fn remove(root: &Path) -> Result<(), Refused> {
+    match std::fs::remove_file(root.join(FILE)) {
+        Ok(()) => Ok(()),
+        // Nothing stored is the state that was asked for, so a removal of
+        // something already gone is not a failure.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The account file as it is written, in the Go side's field order: the two
+/// implementations write each other's files.
+#[derive(serde::Serialize)]
+struct Written<'a> {
+    version: i64,
+    user: &'a str,
+    password: &'a str,
+    secret: String,
+    updated_at: String,
+}
+
+/// A secret no session can be forged with, because nobody has ever seen it.
+fn new_secret() -> Vec<u8> {
+    use rand::RngCore as _;
+
+    let mut secret = vec![0u8; SECRET_LENGTH];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    secret
+}
+
+/// Writes a file under `.kite/secrets` that only its owner can read.
+///
+/// The directory is narrowed before the file is written and the file is created
+/// with its final mode rather than widened afterwards: a credential that is
+/// readable for the moment between those two steps has still been readable.
+fn write_private(root: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    let target = root.join(name);
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+        narrow(dir, 0o700)?;
+    }
+    let mut temporary = target.clone().into_os_string();
+    temporary.push(".tmp");
+    let temporary = std::path::PathBuf::from(temporary);
+
+    let written =
+        write_narrowed(&temporary, data).and_then(|()| std::fs::rename(&temporary, &target));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Creates a file that only its owner can read, and writes it in full.
+fn write_narrowed(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    narrow(path, 0o600)
+}
+
+/// Gives a path a mode, on the platforms that have one. Windows has no
+/// permissions that would express who may read a file, so it says nothing and
+/// the file is left with the one it was created with.
+fn narrow(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// When this was written, spelled as Go spells a `time.Time` on the wire: whole
+/// seconds, and as much of the fraction as it has with no trailing zeros.
+fn stamp() -> String {
+    let now = chrono::Utc::now();
+    let text = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let Some((head, rest)) = text.split_once('.') else {
+        return text;
+    };
+    let digits = rest.strip_suffix('Z').unwrap_or(rest).trim_end_matches('0');
+    if digits.is_empty() {
+        return format!("{head}Z");
+    }
+    format!("{head}.{digits}Z")
+}
+
 /// `GET /api/v1/auth/session`.
 ///
 /// What a client is told about signing in, and nothing else: the account name
@@ -287,16 +621,14 @@ fn load(root: &Path) -> anyhow::Result<Option<Account>> {
 /// needed at all is reported regardless, since a client cannot decide whether to
 /// draw a form without it.
 pub async fn get(state: &State, headers: &HeaderMap) -> Response {
+    let guard = &state.guard;
     let mut info = wire::SessionInfo {
-        required: state.account.is_some(),
+        required: guard.required(),
         authenticated: false,
         user: String::new(),
         expires_at: None,
     };
-    if let Some(account) = state.account.as_ref()
-        && let Some(token) = cookie(headers, COOKIE_NAME)
-        && let Some(session) = account.session(token, now())
-    {
+    if let Some(session) = guard.session(headers) {
         info.authenticated = true;
         info.user = session.user;
         info.expires_at = Some(wire::instant(session.expires));
@@ -331,10 +663,42 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
 /// Now, as a unix second: the unit a token carries, so that a server and the
 /// browser it issued one to cannot disagree about the second they are in.
 pub(crate) fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_secs() as i64)
-        .unwrap_or_default()
+    Moment::now().at()
+}
+
+/// The instant a decision was taken: a second, and the part of it that has
+/// already gone.
+///
+/// A cookie counts its remaining life down from the instant rather than from the
+/// second it names, so a session minted partway through a second is written one
+/// second shorter than the lifetime says. It is the Go side's arithmetic, kept
+/// because the header is the contract and a browser round trip is not.
+#[derive(Clone, Copy)]
+pub(crate) struct Moment {
+    at: i64,
+    nanos: u32,
+}
+
+impl Moment {
+    pub(crate) fn now() -> Moment {
+        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(since) => Moment {
+                at: since.as_secs() as i64,
+                nanos: since.subsec_nanos(),
+            },
+            Err(_) => Moment { at: 0, nanos: 0 },
+        }
+    }
+
+    pub(crate) fn at(&self) -> i64 {
+        self.at
+    }
+
+    /// The whole seconds from here to `expires`, rounded down: the part of the
+    /// current second that has already gone is not part of a lifetime.
+    pub(crate) fn until(&self, expires: i64) -> i64 {
+        expires - self.at - i64::from(self.nanos > 0)
+    }
 }
 
 /// The PHC string for a password, spelled the way the Go side spells one.
@@ -362,12 +726,25 @@ fn hash_of(password: &str) -> anyhow::Result<String> {
     ))
 }
 
+/// An argon2id hash taken apart, so that a password is checked against the cost
+/// it was stored with rather than against a cost chosen today: a server that
+/// refused a hash it had written in an earlier release would lock its author out
+/// of their own studio.
+struct Phc {
+    memory: u32,
+    time: u32,
+    threads: u32,
+    salt: Vec<u8>,
+    sum: Vec<u8>,
+}
+
 /// Whether a string is an argon2id hash this can verify against.
-///
-/// Only the shape is checked here, because a rebuild of the parameters is not
-/// something this route does: it reads a session, and a session that is not
-/// signed by this account is not one whatever the hash says.
 fn parse_phc(hash: &str) -> Result<(), String> {
+    read_phc(hash).map(|_| ())
+}
+
+/// The parts of a stored hash.
+fn read_phc(hash: &str) -> Result<Phc, String> {
     let parts = hash.split('$').collect::<Vec<_>>();
     if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" {
         return Err("not an argon2id hash".into());
@@ -403,7 +780,15 @@ fn parse_phc(hash: &str) -> Result<(), String> {
     if salt.is_empty() || sum.is_empty() {
         return Err("empty salt or hash".into());
     }
-    Ok(())
+    let parameter =
+        |prefix: &str| named(prefix).ok_or_else(|| format!("unreadable argon2 {prefix} parameter"));
+    Ok(Phc {
+        memory: parameter("m=")?,
+        time: parameter("t=")?,
+        threads: parameter("p=")?,
+        salt,
+        sum,
+    })
 }
 
 /// A key derived from another one and a label, so that one secret can sign more
@@ -444,7 +829,7 @@ mod tests {
     #[test]
     fn a_token_signed_here_names_its_user_until_it_runs_out() {
         let me = account("admin", HASH, 7);
-        let token = me.issue(2_000);
+        let token = me.issue(2_000, false);
 
         let session = me.session(&token, 1_999).expect("a session just issued");
         assert_eq!(session.user, "admin");
@@ -459,14 +844,14 @@ mod tests {
     fn a_token_from_another_account_is_not_one() {
         let me = account("admin", HASH, 7);
         let somebody_else = account("admin", HASH, 8);
-        let token = somebody_else.issue(2_000);
+        let token = somebody_else.issue(2_000, false);
         assert!(me.session(&token, 1_000).is_none());
     }
 
     #[test]
     fn a_changed_password_ends_the_sessions_it_had() {
         let before = account("admin", HASH, 7);
-        let token = before.issue(2_000);
+        let token = before.issue(2_000, true);
         let after = account(
             "admin",
             "$argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHRzYWx0c2E$\
@@ -479,7 +864,7 @@ mod tests {
     #[test]
     fn a_tampered_token_is_not_a_session() {
         let me = account("admin", HASH, 7);
-        let token = me.issue(2_000);
+        let token = me.issue(2_000, false);
 
         // Every way a token can be wrong: a changed byte in the body, a changed
         // byte in the signature, a signature that is the right shape and the

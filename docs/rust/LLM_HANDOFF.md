@@ -1825,6 +1825,86 @@ studio 的对话框里(下一格的按钮是 "Publish without the hooks"),所以
 
 ---
 
+## 5.26 S30：认证与账号的写半边——“会话归谁所有”决定了门在哪一侧
+
+**为什么是它**：`session.spec.ts` 是唯一一条“浏览器被门拦下、写字写一半、登录之后原样接回来”的屏幕。
+它按下去的第一个请求就是 `PUT /api/v1/account/credentials`（设密码），而那一条是 501；`GET /account` 的四个
+布尔一直是算出来的，却没有一个能被改变——上一轮只搬了读。
+
+**一片搬完的**：
+
+- `auth.rs` 的写半边：claims（`{u,x,n,r}`，`n` 是 8 字节 nonce，`URL_SAFE_NO_PAD`）、`issue`/`verify`
+  （双常数时间，用户名错也付 argon2 的钱）、`Phc`/`read_phc`、`Refused` 三种拒绕、`check_user`/`check_password`、
+  `set_password`（已有账号复用 secret）、`Account::change`/`rotated`/`save`/`remove`、`Written`（字段序
+  version,user,password,secret,updated_at）、`write_private`（目录 0o700、tmp 0o600、rename）、`stamp()`；
+- `auth/guard.rs`：`Issued`/`cleared_cookie`/`SignIn`/`Guard`/`Throttle`/`http_date`/`secure`/`spoken`/`seconds`；
+- `account.rs`：三大写 handler（`put_credentials`/`delete_credentials`/`end_sessions`）与
+  `Change`/`Confirmation`/`check`/`confirm`/`described`/`with_cookie`/`refused_sign_in`/`refused_account`；
+- 新 `sessions.rs`：`POST /auth/login`、`POST /auth/logout`（D117）；
+- 路由七条；`api::gate` 改走 guard；`api::read<T>` 统一解码（D116）。
+
+**门到底在哪一侧：这一轮唯一的 Go 改动（D118）**。`--impl=rust` 之后，会话是 upstream 签的，而 Go 手里那份
+`Guard` 是**启动时读到的一份副本**。账号一改密码，`Guard.Renew` 会把所有旧 session 作废——包括 Go 自己记着的
+那些——于是 upstream 刚换发的新 cookie 到 Go 门前就被拒。现场是 `GET /api/v1/account: status: go 200, rust 401`：
+拦住它的不是 upstream，是**反代自己**。修法：`allow()` 在 `!Required || publicPaths` 之后加一句
+`if s.forward != nil { return true }`——**会话归守住它的那个进程所有**。origin 检查仍在最前，
+序列不变（`CheckOrigin` → setup → 公开路径 → 转发 → session）。
+
+**第二个缺口在反代自己身上（D120）**：`httputil.ReverseProxy` 在 `Rewrite` 模式下会**删掉**
+`X-Forwarded-Proto`（标准库注释里写着），而 cookie 的 `Secure` 只看这一个头。于是越过这条代理的每一个会话
+都是明文 cookie——浏览器在 https 上会把它当普通 cookie 存，而那正是 `Secure` 想防的事。修法：`Rewrite` 里
+按“来客在哪一侧”补回去（已有该头就照传，否则看 `r.In.TLS`）。对拍里 `X-Forwarded-Proto: https` 那一格
+就是它的现场：两侧都答 `kite_session=…; Secure`。
+
+**`Max-Age` 的时钟基准（D121）**：Go 的 `session.go::cookie` 用的是**写 cookie 那一刻**——
+`int(expires.Sub(now).Seconds())`，而 `now` 是 argon2 已经跑完之后取的；所以同一条 30 天的 remember 会话，
+答案几乎总是 `Max-Age=2591999`。Rust 原本按“决定登录那一刻”算 → 恒 `2592000`，对拍必然差 1。
+**选择让 Rust 跟着 Go**（而不是让 harness 归一化）：浏览器拿到的就是这个数，它是契约。
+写法是 `auth::Moment{at, nanos}` 代替裸 `i64`——`until(expires) = expires - at - (nanos > 0)`，
+取整规则变成一个方法，`Issued` 只持有一个 `Moment` 而不再持有时刻的两种解释。单测把两半都钉住
+（`nanos: 0` → 2592000，`nanos: 400_000_000` → 2591999）。
+
+**账号的写操作结束所有会话，包括发起的那一个（铁律 #82）**：`Guard.Renew` 的注释就是这么写的
+（“the one that asked for the change included”），实现是 `account.issue(当前 expires, remember)`——
+用旧 expires、旧 remember、**新 secret** 重新签一枚。所以改名/改密码的**同一个答案里**既有新 cookie，
+也意味着“旧 cookie 从此 401”。对拍第一版拿旧 cookie 去读 `/account` 就撞在这上面，`cookiesOf(...)[0]` 直接 panic。
+
+**cookie 互通的前提是逐字节相同的 `account.json`（铁律 #85）**：session key 是从 `secret` 与“用户名+密码”的
+哈希派生的，而 `salt`/`secret` 是**铸出来**的不是导出来的。所以“两侧看到的 cookie 一样”只在共享同一个文件时
+成立（`accountPair` → `auth.SetPassword` + `copyAccount` 复制字节）；任何一侧落盘过新密码之后两侧 key 就分叉，
+后续一律**按侧带自己的会话**（`sameSendBoth` + `sessionOf`，D119）。open studio 那条（首次设密码）是反例：
+两侧各起一个空项目、各铸一枚，只验自己那一枚。
+
+**throttle 是六次免费，不是五次**：Go 的 `throttle.Refused` 先 `failures++` 再判 `over = failures - free > 0`，
+所以第 6 次失败**之后**才设 `blocked`，第 7 次才被拦；而**被拦下的那一次不计入失败**，因此等待不会增长——
+“密码对但门关着”那句仍是 `try again in 1s`。`Retry-After` 与句子里那个数必须相同（`ceil`，不小于 1）。Rust 逐字照此。
+
+**五处红：三处在测试，两处在源码**
+
+1. 两侧各建账号 → salt/secret 分叉 → Go 的 cookie 在 Rust 侧 401（铁律 #85，改测法）；
+2. 改名之后还用旧 cookie → `an answer of 401 set 0 cookies`（铁律 #82，改测法）；
+3. **对拍里“等一会儿”的行为不能交错执行（铁律 #86）**：`sameSend` 是“先 Go 再 Rust”，于是每一侧在自己两步
+   之间都等了对方那一步的时间。Go 的 argon2 约 50ms、Rust 的 debug 构建约 1.5s，于是第 7 次猜密码落在 Go 的
+   1s 等待之外（答 401）、却落在 Rust 的之内（答 429）。修法不是放宽断言，而是**让每一侧自己把整段脚本一次
+   跑完**，再逐条对答案（`script(handler) → []*recorder`）。这条对任何带时间的行为都成立：限流、缓存过期、
+   `If-None-Match` 的时钟。
+4. **Go `allow()` 用陈旧 guard 拒掉 upstream 的 cookie**（D118，改源码）；
+5. **反代删掉了 `X-Forwarded-Proto`**（D120，改源码）。
+
+**验证**：`credentials_parity_test.go` 六条全绿——开台设密码（含尾换行与 `guard.start()` 自动登录）、
+改密码（旧会话死、新会话活、两侧 `account.json` 逐字节相同）、拒改环境账号（`account_fixed`）、
+删密码（`password_required` + 清除 cookie 的全文）、登录/登出（四种 cookie 形状：plain / remember / secure / cleared）、
+失败计数（6 免费 → 第 7 次 429 `Retry-After: 1` → 密码对也关着 → 等完自己开 → 一次成功清零）。
+服务对拍 **69 条全绿**；`kite-cli --bins` **122 passed**；clippy `-D warnings` 干净；
+e2e `session.spec.ts` **1/1**（Ctrl+S 401 → `/admin/sign-in?redirect=…` → 登录 → 回原地址 →
+“Brought back what you wrote” → “Saved at ”），全量 e2e **15 passed / 3 failed**
+（`/apps` ×2 + `github.spec.ts` ×1，后者在 Go 上也红）。
+
+**已知缺口**：`PUT /account/profile`、`PUT|DELETE /account/avatar`、`POST /setup` 仍未接（§7-68 的
+`http.ServeContent` 面随之还在）；Rust 仍不能独自暴露端口（§7-59 的 cross-origin 门）。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1942,6 +2022,14 @@ studio 的对话框里(下一格的按钮是 "Publish without the hooks"),所以
 | D111 | 11-26 | **`skip_hooks` = scratch index + `commit-tree` + CAS `update-ref`**，不是 `--no-verify` | `--no-verify` 仍然用真实 index：作者暂存的东西会被卷进来，而这次提交的语义是“只提交点名的路径”。scratch index 让 clean filter/LFS 照跑、一个 hook 都不跑、作者的 index 一格不动（Go `escape.go` 的语义） |
 | D112 | 11-26 | **409 的体形是 `{error,plan?,done?,problem?}`**，走 `api::succeed_with(CONFLICT, Refused)`，不走 `api::fail` | 三种拒绕（`publish_refused` / `needs_confirmation` / `failed`）带的东西不一样，而 `fail` 的体只能装一句话。共用 `go_escape` 与尾换行，不共用形状 |
 | D113 | 11-26 | **`asked()` 的检查序 = Go**：publisher 非 git → 501 `read_only`；`!writable` → 405；解码；ids 解析（404 由 `contents::row_of` 出）；paths 空 → 400 field `ids` | 顺序决定“一个只读服务器收到坏 body”答什么，而这些都是作者能看见的：501 说“这个站没有发布器”，405 说“这台服务器只读”，400 说“你没说要发什么” |
+| D114 | 11-26 | **session 的铸币半边独立成 `auth/guard.rs`**；`Guard` 用 `RwLock<Option<Arc<Account>>>` + `tokio::sync::Mutex<()>` 串行 argon2 | 账号是“读多写少、写要独占”（一次改密码要能原子地换掉整份）；`spawn_blocking` 让 argon2 不占 worker 线程，与 Go 的 `verifying.Lock()` 同语义 |
+| D115 | 11-26 | **cookie 的字节以 Go `http.Cookie.String()` 实测为准**；只有 remember 带 `Expires`/`Max-Age`；清除用 epoch+1s；`Secure` 只看 `x-forwarded-proto` | 浏览器看到的就是这一串，所以它是契约；`kite_session=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=0; …` 里那个 `01` 秒是 Go `time.Unix(0,0)` 的既成事实 |
+| D116 | 11-26 | **请求体解码统一走 `api::read<T>` → `Result<T, Box<Response>>`**，错误文案逐字照 Go `decodeJSON` | 三种坏体都是契约（`malformed body: EOF`、`the body carries more than one document`、`malformed body: json: unknown field "x"`）；`Box` 是因为 `Response` 太大（clippy `result_large_err`） |
+| D117 | 11-26 | **登录/登出拆独立的 `sessions.rs`** | 它们只做一件事——铸或丢 cookie——并且是唯一两条不带会话也能回答的路由；与 `account.rs`（要有会话才回答）分开，免得“公开”这件事藏在账号的 handler 里 |
+| D118 | 11-26 | **`--impl` 转发模式下 Go `allow()` 不再查自己的 session**（`s.forward != nil → true`） | 会话归 upstream 所有；Go 那份 guard 是启动时的副本，一次改密码就全部过期，会把 upstream 刚签发的 cookie 拒在门外。origin 检查仍在最前，序列不变。**这是本迁移唯一一处 Go 侧净增行的改动** |
+| D119 | 11-26 | **账号写操作之后的对拍按侧带会话**（`sameSendBoth` + `sessionOf`） | 只有两侧持有逐字节相同的 `account.json` 时 cookie 才能跨侧比；`salt`/`secret` 是铸的不是导的，写一次就分叉（铁律 #85） |
+| D120 | 11-26 | **反代补回 `X-Forwarded-Proto`**：来客已给的照传，否则看 `r.In.TLS` | 标准库在 `Rewrite` 模式下**删除**这个头，而 cookie 的 `Secure` 只看它；不补则越过代理的每个会话都是明文 cookie（浏览器在 https 上会存下一枚本该拒的） |
+| D121 | 11-26 | **`Max-Age` 跟 Go 一致：按写 cookie 的时刻算**，用 `auth::Moment{at, nanos}` 承载“秒 + 已过去的零头” | 浏览器读的就是这个数，它是契约；`until(expires) = expires - at - (nanos > 0)` 把取整规则写成一行方法，同一条 30 天会话因此常见 2591999 而不是 2592000 |
 
 ---
 
@@ -2158,9 +2246,10 @@ studio 的对话框里(下一格的按钮是 "Publish without the hooks"),所以
     `POST …/media` ×2、`DELETE /contents/{id}` ×1、`/apps` ×2、`PUT /account/credentials` ×1。
     这意味着“反代写后读”这条链已经全绿，而 e2e 从现在起可以直接当“下一刀搬什么”的清单用：
     **每搬一片，红数就该降**；某一刀搬完红数不降，就是那一刀没接上（而不是“还差得远”）。
-    （S26/S27/S28/S29 验过四次：trash → `list.spec.ts` 2 passed；media → `editor.spec.ts` 6 passed / 3 failed，
-    剩下那 3 条全是 `/publish`；`GET /publish` → `editor.spec.ts` 9/9；`POST /publish` → `publish.spec.ts` 1/1。
-    此刻剩下的红：`/apps` ×2、`PUT /account/credentials` ×1——都是未移植端点。
+    （S26/S27/S28/S29/S30 验过五次：trash → `list.spec.ts` 2 passed；media → `editor.spec.ts` 6 passed / 3 failed，
+    剩下那 3 条全是 `/publish`；`GET /publish` → `editor.spec.ts` 9/9；`POST /publish` → `publish.spec.ts` 1/1；
+    `PUT /account/credentials` → `session.spec.ts` 1/1。
+    此刻剩下的红：`/apps` ×2——都是未移植端点（`GET /apps`、主题/插件的签名与索引）。
     另有一条与迁移无关的假红：`github.spec.ts` 在 Go 实现上也超时（`Connect` 按钮反复重挂），归因时先排除它。）
 63. **手机照片里的 GPS 还没抹掉**（S27, D107）：Go 在 `handleUpload` 里调 `img.WithoutLocation`
     （JPEG 的 `FFD8`、PNG 的 `\x89PNG`、`RIFF….WEBP`、HEIF 按签名分派，`internal/render/img/location.go` 941 行），
@@ -2187,3 +2276,15 @@ studio 的对话框里(下一格的按钮是 "Publish without the hooks"),所以
     （scratch index：`read-tree upstream` + `ls-tree -r <commit> -- <mine>` + `update-index --index-info` 重建树）。
     另外它成功后还要让父进程的读模型跟上（`result.Rebased` → `Refresh`，同 D104 的理由）。
     **搬它时不要顺手改 `/publish`**：它多出来的两个失败面是网络与凭据，而 rebase 多出来的一个是“重建的树能不能应用”。
+67. ~~`checkCredentials` 的字段错误码形状没确认~~（S30 销解）：Go 的 `checkCredentials(w, user, password, required)`
+    先查名再查密码，落码是 `invalid_request` + `field: "user"|"password"`，文案不带 `auth: ` 前缀。
+    `credentials_parity_test.go` 那条“双空 / 名字太短 / 密码太短”的格逐字节钉住了它；Rust 侧
+    `auth::check_user`/`check_password` 与 Go 同序（名字先于密码、`required=false` 时空值放过）。
+68. **头像的传输面还没搬**（S30）：`PUT|DELETE /api/v1/account/avatar` 仍是 501，所以 Go `handleAvatar` 用
+    `http.ServeContent` 得到的那些行为（`Range` 分段、`If-None-Match`/`If-Modified-Since` 的 304、精确的
+    `Content-Length`）Rust 侧一行没有：今天的 `GET /account/avatar` 恒 200 直出整块字节。对拍只比 200 与 ETag，
+    所以两边一致；**一个断点续传的客户端或一个缓存过的浏览器会看出差别**。接上传面时一并搬，别只搬写。
+69. **`X-Forwarded-Proto` 的信任面**（S30, D120）：反代现在“来客给了就照传”。伪造它的代价只是“在一台 http
+    服务器上拿到一枚 `Secure` cookie”（浏览器会拒存），所以选了最省事的写法。**但真部署时这条链上有几跳
+    （负载均衡 → 反代 → API）决定了谁该覆盖它**：如果最前面那一跳会覆盖成自己的 `https`，这里的“照传”就是
+    多余的；如果不会，`http` 的来客就可能自己声明 `https`。上线前要看一眼部署图的头处理。

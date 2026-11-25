@@ -282,6 +282,23 @@ func newForward(upstream *url.URL, src SiteSource, log *slog.Logger) http.Handle
 			// this side are matched without it.
 			r.SetURL(upstream)
 			r.Out.Host = upstream.Host
+			// The reverse proxy drops X-Forwarded-Proto along with the rest of the
+			// forwarding headers, and the implementation behind it decides whether a
+			// cookie is Secure from that header alone. Without this, every session
+			// this proxy handed on would be a plain one -- a browser on https would
+			// then be storing a cookie it should have refused.
+			//
+			// A header that reached us already says where the visitor is; trusting
+			// it costs nothing, since the worst a forged one can do is mark a cookie
+			// Secure on a plain connection.
+			switch proto := r.In.Header.Get("X-Forwarded-Proto"); {
+			case proto != "":
+				r.Out.Header.Set("X-Forwarded-Proto", proto)
+			case r.In.TLS != nil:
+				r.Out.Header.Set("X-Forwarded-Proto", "https")
+			default:
+				r.Out.Header.Set("X-Forwarded-Proto", "http")
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// A write that landed is a write this server has not read yet, and

@@ -1,22 +1,24 @@
-//! What the studio knows about the person using it.
+//! What the studio knows about the person using it, and how they sign in.
 //!
-//! This is the read half of `/account`: who is signed in, whether they may
-//! change that, and how they are shown. It is the menu the studio draws in its
-//! corner, and the editor asks for it as soon as the app has a session -- so it
-//! is what stands between a Rust server and an editor that renders.
+//! The read half is the menu the studio draws in its corner: who is signed in,
+//! whether they may change that, and how they are shown. The write half is the
+//! form behind it, which is the only place in the API where a password is
+//! checked and a cookie is handed out.
 //!
 //! Everything here is stored beside the account, under `.kite/secrets`, and for
 //! the same reason: a name and a picture are the author's, not the site's, and a
 //! build on another machine must not be able to read them.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest as _, Sha256};
 
 use crate::api;
-use crate::auth::{Account, Source};
+use crate::auth::{self, Account, Refused, SignIn, Source};
 use crate::contents::State;
 use crate::wire;
 
@@ -31,7 +33,7 @@ const AVATAR_FILE: &str = ".kite/secrets/avatar";
 
 /// `GET /api/v1/account`.
 pub async fn get(state: &State, headers: &HeaderMap) -> Response {
-    let info = describe(state, headers);
+    let info = describe(state, headers, None);
     match api::succeed(&info) {
         Ok(response) => response,
         Err(err) => crate::contents::internal(err.into()),
@@ -39,9 +41,14 @@ pub async fn get(state: &State, headers: &HeaderMap) -> Response {
 }
 
 /// The answer, for the caller whose cookie is in `headers`.
-fn describe(state: &State, headers: &HeaderMap) -> wire::AccountInfo {
+///
+/// `issued` is the session to describe instead of the one the request carries,
+/// for a change that has just handed out a new cookie: the caller is signed in
+/// to something the request it is holding predates.
+fn describe(state: &State, headers: &HeaderMap, issued: Option<&auth::Session>) -> wire::AccountInfo {
     let writable = state.writable;
-    let account = state.account.as_ref();
+    let account = state.guard.current();
+    let account = account.as_deref();
 
     let mut info = wire::AccountInfo {
         protected: account.is_some(),
@@ -74,7 +81,13 @@ fn describe(state: &State, headers: &HeaderMap) -> wire::AccountInfo {
         info.removable = info.editable && state.may_open;
     }
 
-    info.session = session_of(state, headers, account);
+    info.session = match issued {
+        Some(session) => Some(wire::AccountSession {
+            expires_at: wire::instant(session.expires),
+            remembered: session.remember,
+        }),
+        None => session_of(headers, account),
+    };
     info
 }
 
@@ -113,11 +126,7 @@ fn avatar_of(state: &State) -> Option<String> {
 
 /// The caller's own session, absent when they have none or when the studio asks
 /// for no password: a session on an open studio would describe nothing.
-fn session_of(
-    _state: &State,
-    headers: &HeaderMap,
-    account: Option<&Account>,
-) -> Option<wire::AccountSession> {
+fn session_of(headers: &HeaderMap, account: Option<&Account>) -> Option<wire::AccountSession> {
     let account = account?;
     let token = cookie(headers, crate::auth::COOKIE_NAME)?;
     let session = account.session(token, crate::auth::now())?;
@@ -281,6 +290,326 @@ pub async fn avatar(state: &State) -> Response {
         data,
     )
         .into_response()
+}
+
+/// `PUT /api/v1/account/credentials`.
+///
+/// One route for two moments: the first password a studio gets, and every change
+/// after it. They are told apart by whether there is an account, which is also
+/// what decides whether there is anything to confirm a change against.
+pub async fn put_credentials(state: &State, headers: &HeaderMap, body: Body) -> Response {
+    if !state.writable {
+        return readonly();
+    }
+    let change: Change = match api::read(body).await {
+        Ok(change) => change,
+        Err(response) => return *response,
+    };
+    let user = change.user.trim().to_owned();
+    let guard = &state.guard;
+    let root = state.live.root();
+
+    let Some(current) = guard.current() else {
+        // Nothing to confirm against: whoever reaches an open studio can already
+        // do everything in it, and a server runs open only where nobody else
+        // can reach it.
+        let user = if user.is_empty() { "admin".to_owned() } else { user };
+        if let Some(refused) = check(&user, &change.password, true) {
+            return refused_account(refused);
+        }
+        let account = match auth::set_password(root, &user, &change.password) {
+            Ok(account) => account,
+            Err(refused) => return refused_account(refused),
+        };
+        if let Err(refused) = guard.adopt(account) {
+            return refused_account(refused);
+        }
+        // The password was just set, so there is nothing to type again: the
+        // author is signed in by having chosen it.
+        return match guard.start() {
+            Ok(issued) => described(state, headers, &issued),
+            Err(why) => refused_sign_in(why),
+        };
+    };
+
+    if current.source() != Source::File {
+        return refused_account(Refused::Fixed);
+    }
+    // A name sent back unchanged is not a change, which is what lets a form
+    // post it along with the new password without renaming anybody.
+    let user = if user == current.user() {
+        String::new()
+    } else {
+        user
+    };
+    if user.is_empty() && change.password.is_empty() {
+        return api::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "nothing to change: send a new user name, a new password, or both",
+        );
+    }
+    // Checked before the password is confirmed, so that a typo in the new name
+    // does not cost one of the attempts guessing is limited to.
+    if let Some(refused) = check(&user, &change.password, false) {
+        return refused_account(refused);
+    }
+    let confirmed = match confirm(guard, &change.current_password).await {
+        Ok(confirmed) => confirmed,
+        Err(response) => return *response,
+    };
+    let Some(session) = guard.session(headers) else {
+        return internal();
+    };
+    let next = match confirmed.change(&user, &change.password) {
+        Ok(next) => next,
+        Err(refused) => return refused_account(refused),
+    };
+    // The file first: a server that failed to write it keeps checking the
+    // account it had, which is still the one on disk.
+    if let Err(refused) = next.save(root) {
+        return refused_account(refused);
+    }
+    if let Err(refused) = guard.replace(&confirmed, Some(next)) {
+        return refused_account(refused);
+    }
+    // Every other browser was signed out by the new hash. This one asked for the
+    // change, so it is signed in again under the account that now exists.
+    match guard.renew(&session) {
+        Ok(issued) => described(state, headers, &issued),
+        Err(why) => refused_sign_in(why),
+    }
+}
+
+/// `DELETE /api/v1/account/credentials`.
+///
+/// Takes the password away and leaves the studio open, which is only offered on a
+/// machine nothing else can reach.
+pub async fn delete_credentials(state: &State, headers: &HeaderMap, body: Body) -> Response {
+    if !state.writable {
+        return readonly();
+    }
+    let change: Confirmation = match api::read(body).await {
+        Ok(change) => change,
+        Err(response) => return *response,
+    };
+    let guard = &state.guard;
+    let Some(current) = guard.current() else {
+        return api::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "this studio has no password to remove",
+        );
+    };
+    if current.source() != Source::File {
+        return refused_account(Refused::Fixed);
+    }
+    if !state.may_open {
+        return refused_account(Refused::Guarded);
+    }
+    let confirmed = match confirm(guard, &change.current_password).await {
+        Ok(confirmed) => confirmed,
+        Err(response) => return *response,
+    };
+    if let Err(refused) = auth::remove(state.live.root()) {
+        return refused_account(refused);
+    }
+    if let Err(refused) = guard.replace(&confirmed, None) {
+        return refused_account(refused);
+    }
+    // There is no session to describe any more: the studio answers without one.
+    let info = describe(state, headers, None);
+    match api::succeed(&info) {
+        Ok(response) => {
+            with_cookie(response, &auth::cleared_cookie(auth::secure(headers)))
+        }
+        Err(err) => crate::contents::internal(err.into()),
+    }
+}
+
+/// `DELETE /api/v1/account/sessions`.
+///
+/// Signs out every browser but the caller's, by giving the account a new secret:
+/// the tokens already out there are signed with a key derived from it, so they
+/// stop being sessions without a list to go and edit.
+pub async fn end_sessions(state: &State, headers: &HeaderMap) -> Response {
+    if !state.writable {
+        return readonly();
+    }
+    let guard = &state.guard;
+    let Some(current) = guard.current() else {
+        return api::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "this studio has no sessions: it asks for no password",
+        );
+    };
+    if current.source() != Source::File {
+        return refused_account(Refused::Fixed);
+    }
+    let Some(session) = guard.session(headers) else {
+        return internal();
+    };
+    let next = current.rotated();
+    if let Err(refused) = next.save(state.live.root()) {
+        return refused_account(refused);
+    }
+    if let Err(refused) = guard.replace(&current, Some(next)) {
+        return refused_account(refused);
+    }
+    match guard.renew(&session) {
+        Ok(issued) => described(state, headers, &issued),
+        Err(why) => refused_sign_in(why),
+    }
+}
+
+/// A change to the account's credentials.
+///
+/// Every field is optional because the same body serves the first password and a
+/// change of one: an empty password keeps the current one, and an empty name
+/// keeps the account's.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Change {
+    /// Confirms the change. Required whenever there is a password to confirm, and
+    /// ignored while there is none.
+    current_password: String,
+    user: String,
+    password: String,
+}
+
+/// The password confirming a change that has no other fields.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Confirmation {
+    current_password: String,
+}
+
+/// A name or password that cannot be stored, checked before the current password
+/// is, so that a typo in the new one does not cost an attempt.
+fn check(user: &str, password: &str, required: bool) -> Option<Refused> {
+    if !user.is_empty()
+        && let Err(refused) = auth::check_user(user)
+    {
+        return Some(refused);
+    }
+    if (required || !password.is_empty())
+        && let Err(refused) = auth::check_password(password)
+    {
+        return Some(refused);
+    }
+    None
+}
+
+/// Confirms the password of the account in use, or answers why it was not.
+async fn confirm(guard: &auth::Guard, password: &str) -> Result<Arc<Account>, Box<Response>> {
+    match guard.confirm(password).await {
+        Ok(account) => Ok(account),
+        Err(SignIn::Wrong) => Err(Box::new(api::fail_field(
+            StatusCode::FORBIDDEN,
+            "wrong_password",
+            "current_password",
+            "the current password is not right",
+        ))),
+        Err(why) => Err(Box::new(refused_sign_in(why))),
+    }
+}
+
+/// The account as it now stands, and the cookie that keeps the caller signed in
+/// to it.
+fn described(state: &State, headers: &HeaderMap, issued: &auth::Issued) -> Response {
+    let info = describe(state, headers, Some(&issued.session));
+    match api::succeed(&info) {
+        Ok(response) => with_cookie(response, &issued.cookie(auth::secure(headers))),
+        Err(err) => crate::contents::internal(err.into()),
+    }
+}
+
+/// The same answer with a cookie set on it.
+pub(crate) fn with_cookie(mut response: Response, cookie: &str) -> Response {
+    if let Ok(value) = axum::http::HeaderValue::from_str(cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// Why a sign-in did not happen, in the API's words.
+pub(crate) fn refused_sign_in(why: SignIn) -> Response {
+    match why {
+        SignIn::Later(wait) => {
+            let retry = auth::seconds(wait);
+            let mut response = api::fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                &format!("too many attempts; try again in {}", auth::spoken(wait)),
+            );
+            if let Ok(value) = axum::http::HeaderValue::from_str(&retry.to_string()) {
+                response.headers_mut().insert("retry-after", value);
+            }
+            response
+        }
+        SignIn::Open => api::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "this server has no account to sign in to",
+        ),
+        SignIn::Wrong => api::fail(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "incorrect user name or password",
+        ),
+        SignIn::Broken(refused) => refused_account(refused),
+    }
+}
+
+/// Why a change was not made, in the API's words.
+fn refused_account(refused: Refused) -> Response {
+    match refused {
+        Refused::Field { field, message } => api::fail_field(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            field,
+            &message,
+        ),
+        Refused::Fixed => api::fail(
+            StatusCode::CONFLICT,
+            "account_fixed",
+            Refused::Fixed.message(),
+        ),
+        Refused::Guarded => api::fail(
+            StatusCode::CONFLICT,
+            "password_required",
+            Refused::Guarded.message(),
+        ),
+        Refused::Changed => api::fail(
+            StatusCode::CONFLICT,
+            "conflict",
+            Refused::Changed.message(),
+        ),
+        Refused::Broken(why) => {
+            eprintln!("account: {why}");
+            internal()
+        }
+    }
+}
+
+/// A server that was started to be read from cannot store an account.
+fn readonly() -> Response {
+    api::fail(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "read_only",
+        "this server is read only",
+    )
+}
+
+/// What the Go side answers when it cannot say what went wrong: the detail goes
+/// to the log, because it may name a path on this machine.
+fn internal() -> Response {
+    api::fail(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "internal error",
+    )
 }
 
 #[cfg(test)]

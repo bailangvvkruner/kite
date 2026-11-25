@@ -82,7 +82,7 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 		// One for each shape of "not there yet": a write with an answer of its
 		// own to make, a read whose whole body is a rendering, and a route that
 		// is a surface rather than a document.
-		{http.MethodPut, "/api/v1/account/credentials"},
+		{http.MethodPut, "/api/v1/account/profile"},
 		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
 		{http.MethodPost, "/api/v1/themes"},
 	} {
@@ -101,17 +101,22 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 	}
 }
 
-// The Go side keeps what a caller cannot see it owns: it decides who is asking
-// before anything is forwarded, so a route that has moved is not a way around
-// the door.
+// The door moves with the route: once an implementation stands behind the
+// proxy, the sessions it signs are the sessions the whole server honours, so a
+// request is stopped by the side that holds the account rather than by the frame
+// in front of it, which would only be guessing at a copy that has moved on.
+//
+// What does not move is that a route is not a way around the door: the check
+// happens before the routing, on the side that answers.
 func TestTheRustApiIsStillBehindTheGoDoor(t *testing.T) {
 	root := newProject(t, 1)
-	rust := rustImpl(t, root)
-
+	// The password first, because the door on the other side of the proxy is that
+	// file, read when the implementation starts.
 	account, err := auth.SetPassword(root, "admin", "correct horse battery")
 	if err != nil {
 		t.Fatal(err)
 	}
+	rust := rustImpl(t, root)
 	handler := newServer(t, root, serve.Options{
 		Admin: true, Auth: auth.New(account), APIUpstream: rust,
 	}).Handler()

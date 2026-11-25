@@ -67,6 +67,15 @@ func (s *Server) allow(w http.ResponseWriter, r *http.Request) bool {
 	if !s.auth.Required() || publicPaths[r.URL.Path] {
 		return true
 	}
+	// When another implementation answers the API, it is the one that knows who
+	// is signed in: it minted the cookie, and it is the one that ends it. A copy
+	// of the account kept here would go stale the first time that side changed a
+	// password, and from then on would refuse every session it had handed out.
+	// The origin check above stays, because a request from another site is
+	// refused before anybody's state is consulted.
+	if s.forward != nil {
+		return true
+	}
 	if _, err := s.auth.Session(r); err != nil {
 		fail(w, http.StatusUnauthorized, CodeUnauthorized, "sign in to continue")
 		return false

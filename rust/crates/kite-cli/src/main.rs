@@ -27,6 +27,7 @@ mod publish;
 mod query;
 mod release;
 mod serve;
+mod sessions;
 mod settings;
 mod setup;
 mod site;

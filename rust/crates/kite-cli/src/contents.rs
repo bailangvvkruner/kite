@@ -11,7 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 
 use crate::api::{self, PREFIX};
-use crate::auth::Account;
+use crate::auth::Guard;
 use crate::db::ReadModel;
 use crate::project::{Live, Project};
 use crate::query;
@@ -30,12 +30,15 @@ pub struct State {
     /// either way, and an answer that changed shape with the implementation
     /// would hide the editor from an author whose site is writable.
     pub writable: bool,
-    /// The account that guards this project, if it has one.
+    /// The account that guards this project, which is also everything a
+    /// request has to be told about a session: whether there is one, who it is,
+    /// and how a change of password ends every one of them.
     ///
-    /// Read once, when the server starts: a password change is a new sign-in for
-    /// every browser anyway, and a server that re-read the file per request
-    /// would answer differently halfway through one session.
-    pub account: Option<Account>,
+    /// It is built once, when the server starts, and changes only when the
+    /// studio changes the account it guards: re-reading the file per request
+    /// would let two servers disagree about the account halfway through one
+    /// session.
+    pub guard: std::sync::Arc<Guard>,
     /// Whether this server may be left with no password at all.
     ///
     /// It may only where nothing else can reach it, which is the same question
@@ -49,12 +52,12 @@ impl State {
     pub async fn open(root: &std::path::Path, writable: bool, may_open: bool) -> anyhow::Result<Arc<Self>> {
         let project = Live::open(root)?;
         let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
-        let account = crate::auth::open(root)?;
+        let guard = Guard::new(crate::auth::open(root)?);
         Ok(Arc::new(Self {
             live: project,
             index,
             writable,
-            account,
+            guard,
             may_open,
         }))
     }

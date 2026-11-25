@@ -135,13 +135,11 @@ fn gate(
     path: &str,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
-    let account = state.account.as_ref()?;
-    if is_public(path) {
+    let guard = &state.guard;
+    if is_public(path) || !guard.required() {
         return None;
     }
-    let signed = crate::auth::cookie(headers, crate::auth::COOKIE_NAME)
-        .and_then(|token| account.session(token, crate::auth::now()));
-    if signed.is_some() {
+    if guard.session(headers).is_some() {
         return None;
     }
     Some(fail(
@@ -271,11 +269,35 @@ async fn answer(
         return crate::publish::post(&state, body).await;
     }
 
+    // Signing in is how a session is minted, and it is one of the two questions a
+    // caller without one may ask. Signing out is the other, and it answers even
+    // when there was no session to end.
+    if method == Method::POST && path == "/auth/login" {
+        return crate::sessions::login(&state, headers, body).await;
+    }
+    if method == Method::POST && path == "/auth/logout" {
+        return crate::sessions::logout(headers).await;
+    }
+
     // The first write, and the shape every write that follows keeps: the same
     // `If-Match` requirement and the same refusal for a deployment started
     // without `--write`.
     if method == Method::PUT && path == "/settings" {
         return crate::settings::update(&state, headers, body).await;
+    }
+
+    // The account's own two forms: the password that guards it, and the sessions
+    // that password signs. Both confirm the current password rather than trusting
+    // the cookie alone, so that whoever finds a signed-in browser cannot lock its
+    // owner out of it.
+    if method == Method::PUT && path == "/account/credentials" {
+        return crate::account::put_credentials(&state, headers, body).await;
+    }
+    if method == Method::DELETE && path == "/account/credentials" {
+        return crate::account::delete_credentials(&state, headers, body).await;
+    }
+    if method == Method::DELETE && path == "/account/sessions" {
+        return crate::account::end_sessions(&state, headers).await;
     }
     // The first write of an item: everything the store owns -- the id, the
     // address, the timestamps -- is decided here rather than by the client.
@@ -485,6 +507,56 @@ fn failing(status: StatusCode, code: &'static str, message: &str, field: &str) -
         body,
     )
         .into_response()
+}
+
+/// Reads a request's JSON as the Go side's decoder does.
+///
+/// An empty body is an end of file, a second document is refused in the same
+/// words whatever it is, and a field the route does not have is named rather
+/// than dropped: silently ignoring one lets a client believe a value it sent is
+/// being honored.
+pub(crate) async fn read<T: serde::de::DeserializeOwned>(
+    body: axum::body::Body,
+) -> Result<T, Box<Response>> {
+    /// The same size a save may be.
+    const MAX_BODY: usize = 8 << 20;
+
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
+        Box::new(fail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            "the body is too large",
+        ))
+    })?;
+    match serde_json::from_slice::<T>(&bytes) {
+        Ok(value) => Ok(value),
+        Err(err) => Err(Box::new(fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &malformed(&err, &bytes),
+        ))),
+    }
+}
+
+/// Go's sentence for a body it could not read.
+fn malformed(err: &serde_json::Error, bytes: &[u8]) -> String {
+    // A body of nothing, or of nothing but spaces, reaches Go's decoder as an
+    // end of file before anything else can be said about it.
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return "malformed body: EOF".to_owned();
+    }
+    if err.to_string().starts_with("trailing characters") {
+        return "the body carries more than one document".to_owned();
+    }
+    let text = crate::draft::without_position(err);
+    // serde names an unknown field in backquotes and then lists every field it
+    // would have accepted; the part a client can act on is the name.
+    if let Some(rest) = text.strip_prefix("unknown field `")
+        && let Some((field, _)) = rest.split_once('`')
+    {
+        return format!("malformed body: json: unknown field {field:?}");
+    }
+    format!("malformed body: {text}")
 }
 
 /// A successful answer, written the way the Go side writes one: the value as one
