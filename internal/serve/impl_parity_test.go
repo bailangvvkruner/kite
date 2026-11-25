@@ -80,10 +80,11 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 
 	for _, ask := range []struct{ method, path string }{
 		// One for each shape of "not there yet": a write with an answer of its
-		// own to make, a read whose whole body is a rendering, and a route that
-		// is a surface rather than a document.
+		// own to make, a route that is a surface rather than a document, and a
+		// write that reaches past this project. Every read is answered now, so
+		// what is left here is what writing asks of a server.
 		{http.MethodPost, "/api/v1/site/pin"},
-		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
+		{http.MethodPut, "/api/v1/github"},
 		{http.MethodPost, "/api/v1/themes"},
 	} {
 		t.Run(ask.method+" "+ask.path, func(t *testing.T) {

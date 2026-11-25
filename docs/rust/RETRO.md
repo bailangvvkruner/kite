@@ -2211,6 +2211,84 @@ skim 对拍 ok **2.8s**、site1 **12/12**、site2 **54/55**、clippy `-D warning
 新端点不是新代码，是新的一次阅读。
 
 
+## S38 · 2026-12-03 · `rss.xml` / `sitemap.xml` 与 `/previews`：换个地址的同一个站
+
+### 做了什么
+
+| 文件 | 内容 |
+|---|---|
+| `rust/crates/kite-cli/src/render/extras.rs` | 新：`Extra{body,content_type}`、feed + sitemap 逐字节 XML、`served()`/`unsatisfied()`（`ServeContent` 语义） |
+| `rust/crates/kite-cli/src/render/site.rs` | `Planned`/`PlannedItem`、`Site::extra()`（`path.Clean`）、`Variant` + `open_as()`、`configured()`/`of()` 拆开 |
+| `rust/crates/kite-cli/src/previews.rs` | 新：`Previews` 内存表 + `IDLE`/`LIMIT`/`forget`、`PreviewBody` 手写 `Visitor`、三句拒绝文案、四条 handler |
+| `rust/crates/kite-cli/src/render/mod.rs` | `page()` 先问 extras 再落到页；`pub mod extras;` |
+| `rust/crates/kite-cli/src/api.rs` | `/previews` 四条路由；`answer()` 把 `HEAD` 归成 `GET` |
+| `rust/crates/kite-cli/src/account.rs` | `Wanted`/`RangeError`/`wanted()` 升 `pub(crate)`（extras 与 media 共用） |
+| `internal/serve/extras_parity_test.go` | 新：3 条（体字节 + 五个头 / 206 / 416 + HEAD / `/blog` / 关掉） |
+| `internal/serve/previews_parity_test.go` | 新：3 条（整站 ┉ PUT ┉ DELETE ┉ 拒绝 ┉ HEAD） |
+| `internal/serve/impl_parity_test.go` | 501 样本从 GET previews 深路径（已搬）换成 `PUT /api/v1/github` |
+| `internal/serve/update_parity_test.go` | 时间戳容差 ±1s |
+
+### 哪里判断错了
+
+**S38-1 · 我以为 `routes()` 的键与 `page.url` 是同一个字串。**
+它们不是：`page.url` 带站点路径前缀（`/blog/posts/x/`），我在 `routes()` 里存的键是剥掉前缀的，
+而 `Site::key()` 又在 lookup 时剥一次——于是“站点根在 `/`”时两者碰巧相等（因为前缀是空串），
+预览（前缀 `/api/v1/previews/{token}`）时永远不相等。症状非常挑：**只有单篇文章 404**，
+首页、列表、taxonomy、term、404 页全好。这个 bug 只在“站点自己的 prefix 也做查表依据”时才现形，
+而两个对拍站点的 prefix 都是空——**对拍的线画在哪里，就看不到线外的错**。
+修法是把“剥前缀”从 lookup 一侧彻底删掉，让键与 `page.url` 同口径（D190/铁律 #116）。
+
+**S38-2 · 我把 `HEAD` 当成了 handler 的事。**
+Go 的 mux 把 `HEAD` 交给 `GET` 的 pattern；Rust 的路由表只看 `GET`。于是预览页的 `HEAD` 答 405。
+更麻烦的是这个错**不在预览里**：它是 `answer()` 对整份 API 的处置。搬一个新面之前应该先问
+“这条路对别的动词怎么说”——`405` 与 `200` 的区别在浏览器预检与 `curl -I` 里都看得见。
+
+**S38-3 · 我又信了一次派生 `Deserialize` 的文案。**
+`#[derive(Deserialize)]` 说 `invalid type: integer 1, expected a string`，Go 说
+`json: cannot unmarshal number into Go struct field PreviewBody.theme of type string`；
+更糟的是 `#[serde(default)]` 会**默默丢掉未知字段**：`{"nope":true}` 在 Go 是 400（点名），
+在 Rust 是 201（高兴地开了一个预览）。这是“宽容”的一个具体代价：**宽容不等于兼容**。
+`draft.rs` 早就有手写 `Visitor` 的先例，我没去用它——因为“这次只是一个两字段的体”。
+两个字段也是契约。
+
+**S38-4 · 对拍里的时间容差。**
+`update_parity_test.go` 两边各发一次修改请求，于是各读一次锤。它绿了好几轮，然后红了一次——
+一秒的边界而已。修法不是“重跑一次”，是允许 ±1s 并把理由写在注释里（D119/铁律 #119）：
+**两个进程的两个时刻，同一秒是巧合。**
+
+### 对计划的修正
+
+1. **下一个 S 的第一件事是 `kite serve` 供静态文件**（§7-90）：这是这轮真正的发现——
+   extras 把 server 的“读文件”那一层露了出来。Go 的顺序是 extras → bundle → 项目 `static/` →
+   主题 static → 主题 assets → media → 404 页；Rust 只有 extras → 页。两者在 site1/site2 上
+   碰巧一样（主题 CSS 内联），但**作者贴一张图就会露**。预览侧同一条。
+2. `PUT /github`、`POST /site/pin`、`POST /export` 仍在（§7-80）；`order: weight` 仍在（§7-88）。
+3. “性能反超”还没有开始量。等 `kite build` 能跑，第一个该量的就是两站的 build 时间与内存。
+
+### 未验证的假设
+
+- **预览里的 static/made 文件**：Go 的 `previews.Serve` 有 `serveFile(staticRoots)` + `serveMade(images)`，
+  Rust 的 `previews::serve` 只 `site.answer(path)`。内置主题（样式内联）下两边都 404，所以没露。
+- **多段 Range**：Go 的 `ServeContent` 对 `bytes=0-9,20-29` 答 multipart/byteranges，Rust 只取第一段（§7-78）。
+- **`HEAD /account/avatar`、`If-Unmodified-Since`**：未对拍（§7-79）。
+- **`GET /` 在带路径的站点上**：Go 302 到 `/blog/`，Rust 404（§7-91）；两站都根在 `/`，没撞上。
+- **预览的 `theme` 真是内置主题名**（`default`）：拒绝文案那两条测的是“没有这个主题”与“路径逃逸”，
+  “一个装了但画不了的主题”那条文案（D187）只有单测。
+- **`/previews` 在作者真用时的并发**：两个浏览器同时开同一个 token 会共享一个 `Site`（只读，应当无碍），
+  但没人测过。
+
+## 小结：到 S38 为止的形状
+
+Go 侧还剩的 API 面：`PUT /github`（connect）、`POST /site/pin`、`POST /export`，
+再加上整条 CLI（`kite build` 本身）与 `kite serve` 的静态文件层。
+**服务对拍 96 条全绿**（`go test ./internal/serve/ -count=1` → ok **164.4s**）；
+站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）；
+`kite-cli --bins` **216 passed**、`kite-site --lib` **140 passed**、clippy `-D warnings` 干净。
+
+一句真话：**这轮两个真 bug 都不在我写的新文件里，而在我“以为已经是同一个字串”的两个地方
+——路由的键与它的前缀，`HEAD` 与 `GET`。** 新面是旧面的一次重新打量。
+
+
 
 
 

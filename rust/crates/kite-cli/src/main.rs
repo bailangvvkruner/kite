@@ -36,6 +36,9 @@ mod multipart;
 mod plugin;
 // What a draft will look like, drawn by the same renderer a build uses.
 mod preview;
+// The whole site drawn with a theme or settings being tried, at an address of
+// its own.
+mod previews;
 // What a package says it needs of Kite, in the version ranges a theme or a
 // plugin writes.
 mod project;

@@ -20,16 +20,16 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.33（S37）与 §7。
-> 一句话现状（S37 结束）：`--impl=rust` 下 **API 与站点渲染都已逐字节对齐**，除了一小撮：
-> `/previews` 的 CRUD、`POST /site/pin`、`POST /export`、`PUT /github`（connect，真网络面），
-> 以及 `PUT /github` 之外唯一的那扇"真网络"门。读取面十六条（`/setup` `/site` `/auth/session` `/account`
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.34（S38）与 §7。
+> 一句话现状（S38 结束）：`--impl=rust` 下 **API 与站点渲染都已逐字节对齐**，除了一小撮：
+> `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`kite serve` 的静态文件层（§7-90）、
+> 以及 `kite build` 与整条 CLI。读取面十六条（`/setup` `/site` `/auth/session` `/account`
 > `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
 > `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 写面十九条（上面十八条 + **`POST /preview`**）。
-> 服务对拍 **90 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
+> + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）。
+> 服务对拍 **96 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
 > e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：`/previews` CRUD 与 `kite build` 本身。
+> 下一步：`kite serve` 的静态文件层（§7-90）与 `kite build` 本身。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -348,6 +348,31 @@ go test -count=1 -run Parity -v ./internal/cli/
     会被当成一个非 loopback 主机，S35 那道门会拒绝监听，而 `cmp.ps1` 看到的只是“每页都是 404”。
 110. **[S37] 新端点是对旧读者的一次遍历**：`/preview` 的红全在 `skim` 与 markdown 里，一行不在 handler 里。
     搬任何“读一份编辑器里的东西”的端点前，先问它会重读哪几层（摘要/字数/裸 HTML/分隔线）。
+111. **[S38] Go 的 `serveError` 会删头**：`net/http/fs.go` 在 416/500 时**删除** `Cache-Control`、
+    `Content-Encoding`、`ETag`、`Last-Modified`。所以 Rust 的 `unsatisfied()`（416）**不能**带 `no-store`，
+    而 200/206/HEAD 才带。照“成功路径设一次头”的写法会多一个 `Cache-Control`。
+112. **[S38] extras 的路径按 Go `path.Clean` 归一**：`//rss.xml`、`/rss.xml/`、`/a/../rss.xml` 都指向
+    同一个文件。`Site::extra()` 必须 split `'/'`、跳过 `""`/`"."`、`".."` pop、再 join。
+113. **[S38] feed 的 `<media:content>` 只在 `cover` trim 后非空时出现**：空串≠“用页面 URL 顶”，
+    两者在 Go 是两个分支（`PlannedItem.cover` 是 meta 里的字符串，不是回退后的值）。
+114. **[S38] Go 的 `serve` 要 `--admin` 才有 previews**：`serve_test.go` 用 `serve.Options{Admin: true}`；
+    不带 admin 时 `POST /api/v1/previews` 一律 404 整页 HTML。Rust `kite serve` 默认就答，对拍时两边分别起。
+115. **[S38] 预览 HTML 对拍前必须把本次 token 的两种写法都换成 `PV/`**：绝对
+    `http://127.0.0.1:{port}/api/v1/previews/{token}/` 与相对 `/api/v1/previews/{token}/`。
+    token 每次随机，不归一无从比较；再 `\r\n`→`\n`（D172）。
+116. **[S38] `routes()` 的键必须与 lookup 同一口径**：`Site::key()` **不剥** `self.prefix`，
+    `routes()` 里所有键（`/`、`/page/{n}`、`/{kind}`、`/{kind}/page/{n}`、taxonomy、term、Single）
+    都按**带前缀的完整 URL**插。链接/`page.url` 保留前缀（预览链接必须指回预览自身）。
+    只看“站点 prefix 为空”的站点永远看不出这条。
+117. **[S38] `HEAD` 是路由表的事**：Go 的 mux 把 `HEAD` 交给 `GET` 的 pattern，Rust 的 `verdict()`
+    如果只对 `GET` 置 `allow`，`HEAD` 会答 405。`answer()` 必须把 `HEAD` 归成 `GET`（body 由传输层丢），
+    而 `HEAD` 在**成功路径**上，所以它带全套缓存头。
+118. **[S38] 请求体的错误文案是契约**：`#[derive(Deserialize)]` 的默认文案（`invalid type: integer 1,
+    expected a string`）不是 Go 的话；`#[serde(default)]` 还会**默默丢掉未知字段**。每一类都照
+    `draft.rs` 的先例手写 `Visitor`：`null`→空体、未知字段点名、错误类型说
+    `json: cannot unmarshal {kind} into Go struct field {Type}.{field} of type {want}`。
+119. **[S38] 对拍里的时间戳容差属于测试，不属于实现**：两个进程各读一次锤，同一秒是巧合。
+    允许 1 秒差并把理由写在注释里，比因一时运气红/绿要好。
 
 ---
 
@@ -2449,6 +2474,83 @@ site1 **12/12**、site2 **54/55**（改 skim 与 markdown 后复跑，仍只是 
 
 ---
 
+## 5.34 S38：`rss.xml` / `sitemap.xml` 与 `/previews` —— “同一个站，换个地址也是同一个站”
+
+**为什么是它**：这两块是 `kite build` 之前的最后两块屏幕。`rss.xml` 与 `sitemap.xml` 是 build 写下的
+`public/` 里的两个文件，而 `serve_test.go:160-310` 已经把“build 写的每个文件 == server 答的字节”定成了契约
+——所以它们不是“顺手加的两个端点”，而是**计划表（plan）本身的第二次拷问**：标题、摘要、封面、taxonomy、
+分页页、`lastmod`、排序破平，任何一处与 Go 的计划不同，都会在这里露出来。`/previews` 则是作者按得最多
+的按钮：把一个主题或一组设置**套在整个站上**先看一眼，而它同时是 `kite build` 的前置——
+`Site::open_as` 就是 `kite build --base-url` 的同一个入口。
+
+**Go 的契约**（`internal/build/build.go::Extras`、`internal/serve/extras.go`、`internal/api/previews.go`、
+`internal/serve/previews.go`、`internal/site/themes.go::Variant.With`）：
+
+- extras 是 build 的**最后一步**：先写 `public/` 里所有渲染的页，再写 feed 与 sitemap，**覆盖**同名
+  静态文件（`static/rss.xml` 陈旧的那份必须输）。
+- server 答 extras 时走 `http.ServeContent(modtime=zero)`：200 全量、206 span（`Content-Range: bytes a-b/size`）、
+  416（`invalid range` / `invalid range: failed to overlap`、`Content-Range: bytes */size`、`X-Content-Type-Options: nosniff`、
+  **无 `Cache-Control`**——Go 的 `serveError` 在 `net/http/fs.go` 里把这四个头删掉）、HEAD 空体；
+  成功路径与站点 404 页都带 `Cache-Control: no-store`。
+- 预览 = `project.With(Variant{Theme, Settings, BaseURL})`：复制 Config、改 `Theme.Name`/`Theme.Settings`/
+  `Site.BaseURL`，共享只读的 project/index，**不写盘**；站点的**每一条链接都指回预览自己**。
+- 预览的四个 handler：`POST /previews`→201 `{token,url}`、`PUT /previews/{token}`→200/404、
+  `DELETE /previews/{token}`→**恒 204**、`GET|HEAD /previews/{token}/{…}`→页或 404 页；
+  `previewIdle=30min`、`previewLimit=8`，插入前先清 idle 再逐出最老。
+
+**搬了什么**：
+
+- `render/extras.rs`（新）：`Extra{body,content_type}`、`extras()/extra()`、`served()/unsatisfied()`
+  （`ServeContent` 语义与 D178 的四个头）、feed 与 sitemap 的**逐字节** XML（两空格缩进、含文本元素单行、
+  leaf 双标签、Go `encoding/xml` 的转义表）。
+- `render/site.rs`：`Planned`/`PlannedItem`（`written()` 从 meta 里取 description/cover）、`Site::extra()`
+  （Go `path.Clean` 语义，D182）、`Variant` + `open_as()`（D184）。
+- `previews.rs`（新）：内存 `BTreeMap<token, Drawn{base,site,used}>`、`IDLE`/`LIMIT`、`forget()`、
+  token = 16 随机字节 hex（D186）、`unusable()` 的三句文案（D187）、`trial_of()` 的两处默认（D189）。
+- `render/mod.rs::page`：**先**问 `site.extra(path)`，**再**落到页；每请求 `Site::open`（不缓存），
+  404 与 200 都带 `no-store`。
+
+**四个真发现**
+
+1. **`routes()` 的键不带 base_url 的路径前缀，而 `page.url` 带**（D190）。预览的 prefix 是
+   `/api/v1/previews/{token}`，于是 `Single` 路由的键是带前缀的绝对地址、lookup 剥完前缀的地址，
+   两者永远不相等——表现是**预览里每一页都好，只有单篇文章 404**。修法：`routes()` 里三种键全部按
+   “带前缀的完整 URL”插，`Site::key()` **不再剥 `self.prefix`**；链接/`page.url` 继续保留前缀。
+   这条错得很有教育意义：它只在“站点的 prefix 不是空”时才出现，而两个对拍站点的 prefix 都是空。
+2. **`HEAD` 是路由表自己的事，不是 handler 的事**：Go 的 mux 把 `HEAD` 交给 `GET` 的 pattern，
+   Rust 的 `verdict()` 把 `allow` 只对 `GET` 置真，于是 `HEAD /previews/{token}/` 答 405。修法在
+   `answer()` 里把 `HEAD` 当 `GET` 处理（body 由传输层丢弃）。**这条影响的是整份 API 的 HEAD**，
+   不只是预览。
+3. **`PreviewBody` 的四类坏请求必须说出 Go 的那句话**（D191）：`Deserialize` 派生只会说
+   `invalid type: integer 1, expected a string`，而 Go 说
+   `json: cannot unmarshal number into Go struct field PreviewBody.theme of type string`；
+   `#[serde(default)]` 还会**默默丢掉未知字段**（`{"nope":true}` 在 Go 是 400，在 Rust 是 201）。
+   修法是给 `PreviewBody` 手写 `Visitor`（照 `draft.rs` 的先例）：`theme` 要文本、`settings` 要表、
+   未知字段点名、`null` 是空体、数组/数字/字符串是“不是 PreviewBody”。
+4. **`update_parity_test.go` 的时间戳比较容不下两秒**：两边各读一次钟，同一秒内是巧合而不是契约。
+   改成允许 1 秒差（`got.Sub(stamped)`），并把理由写在注释里——**这是测试的松动，不是实现的松动**。
+
+**对拍（新增 6 条，全绿）**：`internal/serve/extras_parity_test.go`（3 条：body 逐字节 + `Content-Range`/
+`Accept-Ranges`/`Last-Modified`、`Range: bytes=0-99` 的 206 前一百字节、`bytes=99999999-` 的 416、
+`HEAD` 空体、`/blog` 前缀、`feed: false`/`sitemap: false` 后彻底没有）；
+`previews_parity_test.go`（3 条：把 token 的绝对 URL 归一成 `PV/` 后比首页/列表/单篇/分类/术语/404/rss.xml
+的**整个站**、第二次 `PUT` 的 accent 与 footer_text 到页、`DELETE` 后 404、`PUT` 无 token 404、
+两个 `theme` 名称的拒绝、`HEAD` 与自己的 `GET` 的三个头一致）。
+
+**验证**：`go test ./internal/serve/ -count=1` **ok，164.4s**（90 + 3 extras + 3 previews，共 96 条全绿）；
+`kite-cli --bins` **216 passed**；`kite-site --lib` **140 passed**；site1 **12/12**、site2 **54/55**（仍只有 §7-84 那一页的
+chroma 分词）；clippy `-D warnings` 干净；`gofmt -l`（本轮四个文件）空。
+
+**Go 侧改动：两个对拍文件（新增 `extras_parity_test.go`、`previews_parity_test.go`）+ 两处测试修正**
+（`impl_parity_test.go` 把一条已经搬走的读换成还没搬的写、`update_parity_test.go` 的时间戳容差）。
+实现零改动——这是铁律 #13 的第三条例外。
+
+**下一位注意**：`kite serve` 不带 `--admin` 时 `POST /api/v1/previews` 一律 404（整个 HTML 页），所以
+对拍预览时**两边要分别起**：Rust 默认就答，Go 必须 `--admin`；`curl -I` 的输出不能进 `ConvertFrom-Json`，
+取状态用 `-o file -w "%{http_code}"`。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2630,6 +2732,20 @@ site1 **12/12**、site2 **54/55**（改 skim 与 markdown 后复跑，仍只是 
 | D175 | 12-02 | **`<!--more-->` 在 AST 上摘掉**（`undivided()`，大小写无关，允许 `<!-- more -->`），不在输出文本上做替换 | Go 是 `ReplaceChild` 成一个不画的节点；在渲染后的文本上删会误伤代码块里的同名行，而 AST 只认真正的顶层块 |
 | D176 | 12-02 | **Prev/Next 的 run 按 `{kind, locale}` 分组** | 一篇 post 的邻居不该是它的译文；Go 的 `planner.neighbors` 就是这么分组的 |
 | D177 | 12-02 | 对拍页面时 **`Content-Length` 各自对本体重算**，不与对方比；头只比 `Content-Type` 与 `Cache-Control` | 行尾不是契约（D172），所以两个长度本来就可以相差；但“声明值与自己的正文不符”永远是一个 bug |
+| D178 | 12-03 | **extras 的服务语义 = `http.ServeContent`（零 modtime）**：200 全量、206 span（`Content-Range: bytes a-b/size`）、416（`Content-Range: bytes */size`、nosniff、**无 `Cache-Control`/`Accept-Ranges`**）、HEAD 空体 | `serve_test.go` 已经把“build 写的字节 == server 答的字节”定为契约；Range 是浏览器缓存与下载器真实会用的那一半，不是加菜 |
+| D179 | 12-03 | **Range 解析复用 `account.rs::wanted()`**（升 `pub(crate)`，`Wanted{start,length}` 公开字段） | 服务器只能有一个 Range 解析器；两份就会在两处报不同的 416 文案 |
+| D180 | 12-03 | **`PlannedItem` 的 description/cover 由 `written()`（meta 字符串 trim）取**，cover 空就不写 `<media:content>` | Go 的 `PlannedItem` 读的是 meta 里的字符串，不是回退后的显示值；空串与“没有封面”在 feed 里是两件事 |
+| D181 | 12-03 | **`Planned.kind` 不建模**（无人读）；`Planned.excerpt = Page.skim_excerpt` | 模型只装读它的东西；`description|summary→开篇` 的回退链归 plan 侧，不归 `Planned` 侧 |
+| D182 | 12-03 | **extras 路径按 Go `path.Clean` 查**：split `'/'`、空/`"."` 跳过、`".."` pop、join | `//rss.xml` 与 `/a/../rss.xml` 在 Go 都到同一个文件；不归一就会把一个能访问的地址变成 404 |
+| D183 | 12-03 | **HTML 对拍只在 `Content-Type` 是 `text/html` 时 `\r\n`→`\n`**；头比较白名单不含 `Content-Length`/`Vary` | 行尾不是约定（D172）；`Vary` 是压缩协商的实现细节，不是屏幕上能看见的东西 |
+| D184 | 12-03 | **预览绘制 = Rust 版 `Variant.With`**：`Site::open_as(root, &Variant)` 复制 Config、改三处，共享只读 project/index，**不写盘** | 预览的全部意义就是“不落盘地看一遍”；写盘会让“看一眼”变成一次发布 |
+| D185 | 12-03 | **`Previews` 存内存 `BTreeMap<token, Drawn{base,site,used}>`**；`IDLE=30min`、`LIMIT=8`；插入前 `forget()`（先清 idle、再逐出最老），serve 时刷新 `used` | 与 Go 同数据同语义；一条 LRU 规则只在一个函数里。`BTreeMap` 而非 `HashMap` 是因为“取最老”要可重现 |
+| D186 | 12-03 | **token = 16 随机字节 hex（32 字符，`OsRng`）** | 不是秘密、只是不可猜；与 `auth.rs`/`create.rs` 的先例一致（不用 ULID：预览不排序） |
+| D187 | 12-03 | **`unusable(theme)` 的三句文案**：builtin→可画；无 manifest→`"no theme of that name is installed"`；有 manifest→`"this theme cannot be used: this server draws the built-in theme"` | 只画内置主题是当前实现的边界；**诚实作答**比冒充画一个没读的主题好，而作者能靠这句话分清“没装”与“装了但这里画不了” |
+| D188 | 12-03 | **预览 URL 前缀 = `{scheme}://{host}{PREFIX}/previews/`**，scheme 由 `x-forwarded-proto: https`（`auth::secure`）定，host 取 `Host` 头 | 预览链接要能被外面的人点开；反代后面的服务器看到的 `Host` 才是作者浏览器认识的 |
+| D189 | 12-03 | **`trial_of` 补默认**：空 theme→配置里的主题名、settings None→配置里的 settings 克隆；错误用 `Box<Response>` | 一个只关心 settings 的表单不该被迫把 theme 也抄一遍；`Box` 对齐 `api::read` 的 `Err` 形 |
+| D190 | 12-03 | **`routes()` 的键与 lookup 同一口径（都**不**剥前缀）**：键是带 base_url 路径前缀的完整地址，`Site::key()` 只去 `?`/`#` 与两端 `/` | 上一版把“剥前缀”放在自家 `key()` 里，于是 Single 路由（`page.url` 带前缀）与 lookup（剥完前缀）永远不相等——预览里只有单篇页 404。**只看 prefix 为空的站点永远看不见** |
+| D191 | 12-03 | **`PreviewBody` 手写 `Visitor`**（不靠 `#[derive(Deserialize)]` + `#[serde(default)]`） | 派生文案不是 Go 的话（`invalid type: integer 1` vs `cannot unmarshal number into Go struct field …`），而 `default` 会默默丢掉未知字段——`{"nope":true}` 在 Go 是 400、在派生版是 201 |
 
 
 ---
@@ -2648,10 +2764,10 @@ site1 **12/12**、site2 **54/55**（改 skim 与 markdown 后复跑，仍只是 
    S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级）、
    S32 `POST /publish/push`、S33 账号写面（`PUT /account/profile`、`PUT|DELETE /account/avatar`）、
    S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门、S36 站点渲染（逐字节，两站 67 页）、
-   S37 `POST /preview`。
+   S37 `POST /preview`、S38 `rss.xml`/`sitemap.xml`（含 Range/416/HEAD）与 `/previews` 全部四条（开/重画/关/看）。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
-   剩下的单位仍是屏幕：`/previews` 的 CRUD、`PUT /github`（connect，真网络面）、`POST /site/pin`、
-   `POST /export`、空文件夹首跑（§7-81）、CLI（~20 条命令）、develop 模式的 live-reload（§7-86）。
+   剩下的单位仍是屏幕：`PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、
+   空文件夹首跑（§7-81）、CLI（~20 条命令）、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -2974,3 +3090,14 @@ site1 **12/12**、site2 **54/55**（改 skim 与 markdown 后复跑，仍只是 
     Go 也一样（`planned` 返回 nil）。但**数据同一个库、两个进程**的问题仍在（§7-61）：预览读的是 Rust 侧
     自己打开的项目，草稿若刚被 Go 侧的索引器写进库，两边看到的 Prev/Next 可能差一拍。对拍里两个实现各自
     读同一份磁盘，所以这条只在“真双跑”时才可见。
+90. **`kite serve` 还不供静态文件**（S38 发现，**下一个 S 的第一件事**）：Go 的 `handle()` 是
+    `router.lookup` → **extras → static（bundle 文件 → 项目 `static/` → 主题 static → 主题 assets → media）
+    → `serveMade`（模板要的图）→ 404 页**；Rust 的 `render::page` 只有 extras → 页。所以：
+    主题带 `static/paper.css` 时就是白屏、作者贴在正文里的 `/media/x.png` 是碎图、
+    `kite build` 会复制而 server 不答的每个文件都是 404。site1/site2 两个语料的主题 CSS 是内联的，
+    所以 67 页对拍看不到这条。补它要一起搬 `serveFile`/`serveBytes`（`Accept-Encoding` 协商 + `Vary`）、
+    `staticRoots` 的四层顺序、`bundleFile`（页面自带文件按页面地址查），以及 `serveMade`（图片管线）。
+    预览侧同一条（`previews.Serve` 也调 `serveFile`/`serveMade`）。
+91. **裸 `/` 在带路径的站点上不回 302**（S38）：Go 的 `handle()` 在 `SitePath` 不匹配且
+    `r.URL.Path == "/"` 时 `302` 到 `Resolver.ForHome()`（`https://host/blog/`）；Rust 直接 404。
+    两个对拍站点都根在 `/`，所以没撞上；补它要同时改预览（预览的 `/` 已在 prefix 下，不受影响）。

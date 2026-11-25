@@ -318,7 +318,12 @@ func TestTheRustApiEditsAFileSomebodyElseWrote(t *testing.T) {
 		t.Fatalf("updated_at = %s, which is not when the edit happened", stamped)
 	}
 	if got := stampOf(t, p.rustRoot, rustItem.Locator); !got.Equal(stamped) {
-		t.Fatalf("the rust side stamped %s where the go side stamped %s", got, stamped)
+		// Two requests, so two readings of the clock: a second is as close as
+		// they can be held to each other without asking one process to lend
+		// the other its time.
+		if apart := got.Sub(stamped); apart > time.Second || apart < -time.Second {
+			t.Fatalf("the rust side stamped %s where the go side stamped %s", got, stamped)
+		}
 	}
 
 	// A date the draft changed is written as the string it now is: the type is

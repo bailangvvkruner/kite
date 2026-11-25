@@ -649,14 +649,15 @@ fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// One range of a picture, as the request asked for it.
 #[derive(Debug)]
-struct Wanted {
-    start: usize,
-    length: usize,
+/// A span of bytes a caller asked for.
+pub(crate) struct Wanted {
+    pub start: usize,
+    pub length: usize,
 }
 
 /// Why a `Range` header asks for no range that can be answered.
 #[derive(Debug)]
-enum RangeError {
+pub(crate) enum RangeError {
     /// The header is not a byte range at all.
     Malformed,
     /// It is one, and it names bytes this picture does not have.
@@ -669,7 +670,7 @@ enum RangeError {
 /// A single range is answered. More than one is not spliced here: Go answers
 /// those with a boundary it picks at random, and nothing a browser does asks for
 /// two at once.
-fn wanted(header: &str, size: usize) -> Result<Option<Wanted>, RangeError> {
+pub(crate) fn wanted(header: &str, size: usize) -> Result<Option<Wanted>, RangeError> {
     let Some(list) = header.strip_prefix("bytes=") else {
         return Err(RangeError::Malformed);
     };
@@ -714,7 +715,7 @@ fn wanted(header: &str, size: usize) -> Result<Option<Wanted>, RangeError> {
             }
         };
         if wanted.is_some() {
-            // More than one range: the whole picture is the answer.
+            // More than one range: the whole file is the answer.
             return Ok(None);
         }
         wanted = Some(this);

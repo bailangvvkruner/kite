@@ -182,7 +182,12 @@ pub async fn handle(
     let Some(path) = path.strip_prefix(PREFIX) else {
         // Outside the API is the site: one page, rendered from the project as
         // the disk holds it now, or the site's own 404 page.
-        return crate::render::page(state.live.root(), parts.uri.path());
+        return crate::render::page(
+            state.live.root(),
+            parts.uri.path(),
+            &parts.method,
+            &parts.headers,
+        );
     };
     let path = path.to_owned();
     if let Some(refusal) = gate(&state, &path, &parts.headers) {
@@ -200,6 +205,13 @@ async fn answer(
     headers: &axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Response {
+    // A `GET` route answers a `HEAD` too: what the caller asked with is a way
+    // of getting the headers of that answer, and the body is dropped by the
+    // transport rather than by the handler.
+    let method = match method {
+        Method::HEAD => Method::GET,
+        other => other,
+    };
     match verdict(&method, path) {
         Verdict::Unknown => {
             return fail(
@@ -324,6 +336,29 @@ async fn answer(
     }
     if method == Method::POST && path == "/preview" {
         return crate::preview::post(&state, query, body).await;
+    }
+
+    // A theme, or a setting, tried on the whole site: every page of it is drawn
+    // with the trial, at an address of its own, and the project is read rather
+    // than written.
+    if method == Method::POST && path == "/previews" {
+        return crate::previews::open(&state, headers, body).await;
+    }
+    if let Some(rest) = path.strip_prefix("/previews/") {
+        let (token, within) = match rest.split_once('/') {
+            Some((token, within)) => (token, Some(within)),
+            None => (rest, None),
+        };
+        match (&method, within) {
+            (&Method::PUT, None) => {
+                return crate::previews::update(&state, headers, token, body).await;
+            }
+            (&Method::DELETE, None) => return crate::previews::close(&state, token),
+            (&Method::GET | &Method::HEAD, Some(_)) => {
+                return crate::previews::page(&state, token, &format!("{PREFIX}{path}"));
+            }
+            _ => {}
+        }
     }
 
     // A publish is a write in two halves: what it would do, and doing it. Both

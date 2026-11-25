@@ -66,6 +66,9 @@ struct Page {
     url: String,
     date: Option<Date>,
     excerpt: String,
+    /// The opening of the item's own text, which is what a feed describes it by
+    /// when the item does not describe itself.
+    skim_excerpt: String,
     content: String,
     toc: Vec<Heading>,
     words: i64,
@@ -80,15 +83,106 @@ struct Term {
     slug: String,
 }
 
+/// One page a build would write, and what a completion hook is told about it.
+pub(crate) struct Planned {
+    /// The address the page answers at, with the site's prefix.
+    pub url: String,
+    /// The file a build writes it as, which is also the plan's order.
+    pub output: String,
+    /// Whether it lists nothing, which is what keeps it out of a sitemap.
+    pub empty: bool,
+    pub title: String,
+    /// The opening of the page's own text, which is what a feed shows of it
+    /// when the item does not describe itself.
+    pub excerpt: String,
+    /// The item it draws, for the pages that draw one.
+    pub item: Option<PlannedItem>,
+}
+
+/// The item behind one page, as a feed reads it.
+pub(crate) struct PlannedItem {
+    pub id: String,
+    pub kind: String,
+    pub published_at: Option<i64>,
+    pub updated_at: i64,
+    /// The item's own description, trimmed, or empty when it wrote none.
+    pub description: String,
+    /// The item's cover as it wrote it, or empty when it named none.
+    pub cover: String,
+    pub taxonomies: Vec<(String, Vec<String>)>,
+}
+
+impl PlannedItem {
+    fn of(page: &Page) -> Self {
+        Self {
+            id: page.item.id.clone(),
+            kind: page.item.kind.clone(),
+            published_at: page.item.published_at,
+            updated_at: page.item.updated_at,
+            description: written(&page.item, "description"),
+            cover: written(&page.item, "cover"),
+            taxonomies: page.item.taxonomies.clone(),
+        }
+    }
+}
+
 use kite_site::item::Item;
+
+/// What a site is drawn with when it is being tried rather than published.
+///
+/// A preview is the whole site, planned and drawn the way a build would draw
+/// it, only with another theme, another settings form or another address: the
+/// project on disk is read, never written.
+#[derive(Debug, Default)]
+pub struct Variant {
+    /// The theme to draw with; empty keeps the one the project names.
+    pub theme: String,
+    /// The settings to draw with; `None` keeps the stored ones.
+    pub settings: Option<BTreeMap<String, Any>>,
+    /// The address the site is published at; empty keeps the configured one.
+    pub base_url: String,
+}
+
+impl Variant {
+    /// The project's configuration as the variant would have it.
+    fn apply(&self, config: &mut Config) {
+        if !self.theme.is_empty() {
+            config.theme.name = self.theme.clone();
+        }
+        if let Some(settings) = &self.settings {
+            config.theme.settings = settings.clone();
+        }
+        if !self.base_url.is_empty() {
+            config.site.base_url = self.base_url.clone();
+        }
+    }
+}
 
 impl Site {
     /// Reads a project. A project that cannot be read is an error, because
     /// serving pages from half of one would be a lie about which half.
     pub fn open(root: &Path) -> anyhow::Result<Self> {
-        let config = kite_site::config::load(root)
+        let config = Self::configured(root)?;
+        Self::of(root, config)
+    }
+
+    /// Reads a project as a variant would draw it, which is how a preview
+    /// answers: the pages are the site's own, at the address the preview was
+    /// given.
+    pub fn open_as(root: &Path, variant: &Variant) -> anyhow::Result<Self> {
+        let mut config = Self::configured(root)?;
+        variant.apply(&mut config);
+        Self::of(root, config)
+    }
+
+    /// The project's configuration, read from `kite.yaml`.
+    fn configured(root: &Path) -> anyhow::Result<Config> {
+        kite_site::config::load(root)
             .map_err(|err| anyhow::anyhow!("{}", err.0))
-            .map_err(|err| err.context("kite.yaml"))?;
+            .map_err(|err| err.context("kite.yaml"))
+    }
+
+    fn of(root: &Path, config: Config) -> anyhow::Result<Self> {
         let kinds = types::kinds(&config);
         let theme = Theme::new(root, &config.site.language)?;
         let prefix = path_prefix(&config.site.base_url);
@@ -130,6 +224,95 @@ impl Site {
             prefix,
             build_year,
             taxonomies,
+        })
+    }
+
+    /// The project as it is configured, for the files beside the pages: the
+    /// feed and the sitemap are written from the same config the pages are.
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The kinds as they are configured, in the order a site reads them.
+    pub(crate) fn kinds(&self) -> &[Kind] {
+        &self.kinds
+    }
+
+    /// The path the site lives under, as in `https://example.com/blog`.
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The pages a build would write, in the order it writes them.
+    ///
+    /// The feed and the sitemap are read off this plan rather than off the
+    /// project, so that a server answers with the file a build wrote: the plan
+    /// is what decides which pages exist, what they are called, and which of
+    /// them say nothing worth listing.
+    pub(crate) fn planned(&self) -> Vec<Planned> {
+        let mut planned = Vec::with_capacity(self.routes.len());
+        for (key, route) in &self.routes {
+            let (empty, title, page) = match route {
+                // The home page is the site's front, whatever it lists, so it is
+                // never left out of what describes the site.
+                Route::Home { .. } => (false, self.listing_title("post"), None),
+                Route::List { kind, page } => (
+                    *page == 1 && self.kind_pages(kind).is_empty(),
+                    self.listing_title(kind),
+                    None,
+                ),
+                Route::Taxonomy { name } => (
+                    !self.pages.iter().any(|page| page.uses(name)),
+                    self.taxonomy_title(name),
+                    None,
+                ),
+                Route::Term {
+                    taxonomy,
+                    term,
+                    page,
+                } => (
+                    *page == 1 && !self.listed_under(taxonomy, term),
+                    self.term_name(taxonomy, term),
+                    None,
+                ),
+                Route::Single(at) => (
+                    false,
+                    self.pages[*at].item.title.clone(),
+                    Some(&self.pages[*at]),
+                ),
+            };
+            let url = match key.is_empty() {
+                true => format!("{}/", self.prefix),
+                false => format!("/{key}/"),
+            };
+            let rest = url.strip_prefix(self.prefix.as_str()).unwrap_or(&url);
+            let rest = rest.trim_matches('/');
+            let output = match rest.is_empty() {
+                true => "index.html".to_owned(),
+                false => format!("{rest}/index.html"),
+            };
+            planned.push(Planned {
+                url,
+                output,
+                empty,
+                title,
+                excerpt: page.map(|page| page.skim_excerpt.clone()).unwrap_or_default(),
+                item: page.map(PlannedItem::of),
+            });
+        }
+        // A build writes its outputs in the order they are named, whatever
+        // order the routes were found in; a file's address is its order.
+        planned.sort_by(|a, b| a.output.cmp(&b.output));
+        planned
+    }
+
+    /// Whether any item is filed under a term, which is what decides whether a
+    /// term's page lists anything.
+    fn listed_under(&self, taxonomy: &str, term: &str) -> bool {
+        self.pages.iter().any(|page| {
+            page.terms
+                .iter()
+                .any(|filed| filed.taxonomy == taxonomy && filed.slug == term)
         })
     }
 
@@ -175,10 +358,10 @@ impl Site {
         }
     }
 
-    /// The path as the routes spell it: no site prefix, no trailing slash.
+    /// The path as the routes spell it: no leading or trailing slash, and the
+    /// site's own path kept when it has one.
     fn key(&self, path: &str) -> String {
         let path = path.split(['?', '#']).next().unwrap_or(path);
-        let path = path.strip_prefix(&self.prefix).unwrap_or(path);
         path.trim_matches('/').to_owned()
     }
 
@@ -762,7 +945,8 @@ fn page(
         .collect();
 
     Page {
-        excerpt: described(&item).unwrap_or(skim.excerpt),
+        excerpt: described(&item).unwrap_or_else(|| skim.excerpt.clone()),
+        skim_excerpt: skim.excerpt,
         content: rendered.html,
         toc: rendered.toc,
         date,
@@ -784,6 +968,17 @@ fn layout(words: &Words, key: &str, fallback: &str) -> String {
     } else {
         text
     }
+}
+
+/// What an item wrote under one name, trimmed, or nothing when it did not.
+fn written(item: &Item, name: &str) -> String {
+    item.meta
+        .iter()
+        .find_map(|(key, value)| match (key.as_str(), value) {
+            (key, serde_yaml::Value::String(text)) if key == name => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The template an item names for itself, when it names one the theme may have.
@@ -851,7 +1046,8 @@ pub(crate) fn generated(page: String) -> String {
 
 /// How a site credits the program that built it: Kite and the version, or
 /// Kite alone for a build that has none.
-fn generator() -> String {
+/// What writes a site, as every page and every file beside them says it.
+pub(crate) fn generator() -> String {
     let version = kite_core::VERSION;
     match version.is_empty() || version == "dev" {
         true => "Kite".to_owned(),
@@ -890,7 +1086,10 @@ fn routes(
     let key = |path: &str| path.trim_matches('/').to_owned();
     let size = config.build.page_size.max(1);
 
-    routes.insert(String::new(), Route::Home { page: 1 });
+    // A site published under a path is addressed under it too: the plan's URLs
+    // carry the path, which is what lets a preview be the same site under a
+    // longer one.
+    routes.insert(key(&format!("{prefix}/")), Route::Home { page: 1 });
     let home =
         (pages.iter().filter(|page| page.kind.kind == "post").count() as i64 + size - 1) / size;
     for page in 2..=home.max(1) {
@@ -995,7 +1194,7 @@ fn external(path: &str) -> bool {
     }
 }
 
-fn term_slug(term: &str) -> String {
+pub(crate) fn term_slug(term: &str) -> String {
     let mut out = String::new();
     let mut dash = true;
     for ch in term.trim().chars() {

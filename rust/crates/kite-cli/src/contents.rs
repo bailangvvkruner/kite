@@ -59,6 +59,13 @@ pub struct State {
     /// nobody owns answers the form that claims it, and nothing else. A server
     /// on this machine alone has no flow, which is the ordinary case.
     pub setup: Option<Arc<crate::setup::Setup>>,
+    /// The whole sites being tried with a theme or settings, each at an address
+    /// of its own.
+    ///
+    /// They live in memory for as long as the server does: a preview is read on
+    /// every page of itself, and drawing it again for each one would make the
+    /// trial slower than the site it is trying.
+    pub previews: Arc<crate::previews::Previews>,
 }
 
 impl State {
@@ -80,6 +87,7 @@ impl State {
             may_open,
             apps: Apps::new(root),
             setup,
+            previews: Arc::new(crate::previews::Previews::new()),
         }))
     }
 
