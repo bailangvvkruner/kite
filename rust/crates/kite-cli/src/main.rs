@@ -25,6 +25,7 @@ mod setup;
 mod site;
 mod taxonomies;
 mod theme;
+mod update;
 mod url;
 mod version;
 mod web;

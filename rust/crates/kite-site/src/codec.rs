@@ -1,59 +1,101 @@
 //! Writing an item back to file bytes.
 //!
-//! This is the half of the codec a save needs: an item turned into the markdown
-//! file that holds it. A file Kite creates is written in one fixed order, and a
-//! file that already exists is edited in place so that changing one field costs
-//! one line of diff — the two are separate for that reason, and only the first
-//! is here so far.
+//! There is one encoder, and it takes the bytes the file has now. A file that
+//! does not exist yet is an empty slice, which is what makes a new file and an
+//! edited one the same job: the keys are the same keys, they are just added
+//! rather than replaced. What the edit machinery buys is that a save which
+//! changes one field costs one line of diff -- key order, comments, quoting,
+//! flow style and line endings all survive around it.
 
+use crate::frontmatter::Document;
 use crate::item::Item;
 use crate::time;
-use crate::yaml::{self, Value};
+use crate::yaml::Value;
 
-/// Renders an item as the file that holds it, for a file that does not exist
-/// yet.
+/// The keys a file's front matter holds in the order a hand writes them, which
+/// is also the order a key the file is missing is added in.
+const WRITE_ORDER: &[&str] = &[
+    "id",
+    "title",
+    "slug",
+    "status",
+    "created_at",
+    "updated_at",
+    "published_at",
+    "aliases",
+    "locale",
+];
+
+/// The legacy spellings this writer retires, each for a reason of its own.
+const LEGACY_DRAFT: &str = "draft";
+const LEGACY_SUMMARY: &str = "summary";
+const DESCRIPTION: &str = "description";
+
+/// Renders an item as the file that holds it.
 ///
 /// `taxonomies` is the type's own list, and it decides the order the lists are
 /// written in: a taxonomy the type does not declare is not written at all, which
 /// is what the Go side does too. Everything else in the front matter is
 /// `item.meta`, in key order.
-pub fn encode_new(item: &Item, taxonomies: &[String]) -> String {
-    let mut out = String::from("---\n");
-    push_pair(&mut out, "id", &Value::Text(item.id.clone()));
-    push_pair(&mut out, "title", &Value::Text(item.title.clone()));
-    push_pair(&mut out, "slug", &Value::Text(item.slug.clone()));
-    push_pair(&mut out, "status", &Value::Text(item.status.clone()));
-    for (key, unix) in [
-        ("created_at", item.created_at),
-        ("updated_at", item.updated_at),
-    ] {
-        if unix != 0 {
-            push_line(&mut out, &format!("{key}: {}", time::text(unix)));
-        }
+pub fn encode(item: &Item, taxonomies: &[String], existing: &[u8]) -> Result<Vec<u8>, String> {
+    let mut doc = Document::parse(existing).map_err(|err| format!("{}: {err}", item.locator))?;
+
+    let mut values: Vec<(&str, Value)> = vec![
+        ("id", Value::Text(item.id.clone())),
+        ("title", Value::Text(item.title.clone())),
+        ("slug", Value::Text(item.slug.clone())),
+        ("status", Value::Text(item.status.clone())),
+    ];
+    if item.created_at != 0 {
+        values.push((
+            "created_at",
+            Value::Stamp(time::text(item.created_at)),
+        ));
+    }
+    if item.updated_at != 0 {
+        values.push((
+            "updated_at",
+            Value::Stamp(time::text(item.updated_at)),
+        ));
     }
     if let Some(unix) = item.published_at {
-        push_line(
-            &mut out,
-            &format!(
-                "published_at: {}",
-                time::text_nanos(unix, item.published_at_nanos)
-            ),
-        );
+        values.push((
+            "published_at",
+            Value::Stamp(time::text_nanos(unix, item.published_at_nanos)),
+        ));
     }
     if !item.aliases.is_empty() {
-        let aliases = item
-            .aliases
-            .iter()
-            .map(|alias| Value::Text(alias.clone()))
-            .collect();
-        push_lines(
-            &mut out,
-            yaml::value_lines("aliases", &Value::List(aliases)),
-        );
+        values.push((
+            "aliases",
+            Value::List(item.aliases.iter().cloned().map(Value::Text).collect()),
+        ));
     }
     if !item.locale.is_empty() {
-        push_pair(&mut out, "locale", &Value::Text(item.locale.clone()));
+        values.push(("locale", Value::Text(item.locale.clone())));
     }
+    doc.set_all(WRITE_ORDER, &values);
+
+    // A time the file never kept is not introduced on the author's behalf: an
+    // item with no instant of its own takes the line out rather than writing one.
+    if item.published_at.is_none() {
+        doc.delete("published_at");
+    }
+    match item.deleted_at {
+        Some(unix) => doc.set("deleted_at", &Value::Stamp(time::text(unix))),
+        None => doc.delete("deleted_at"),
+    }
+
+    // Once a canonical status is written the legacy draft flag is redundant and
+    // would contradict it on the next read.
+    if doc.declares(LEGACY_DRAFT) {
+        doc.delete(LEGACY_DRAFT);
+    }
+    // A summary read as the description goes once the description is written or
+    // cleared, or it would come back as the description on the next read.
+    if meta_value(item, DESCRIPTION).is_some() && meta_value(item, LEGACY_SUMMARY).is_none() {
+        doc.delete(LEGACY_SUMMARY);
+    }
+
     for name in taxonomies {
         let terms = item
             .taxonomies
@@ -62,28 +104,61 @@ pub fn encode_new(item: &Item, taxonomies: &[String]) -> String {
             .map(|(_, terms)| terms.clone())
             .unwrap_or_default();
         if terms.is_empty() {
+            doc.delete(name);
             continue;
         }
         let terms = terms.into_iter().map(Value::Text).collect();
-        push_lines(&mut out, yaml::value_lines(name, &Value::List(terms)));
+        doc.set(name, &Value::List(terms));
     }
+
     // Keys come out sorted whatever order they were handed in, which is how a
     // YAML encoder writes a map: the file is the same no matter which field the
     // studio happened to send first.
     let mut meta: Vec<&(String, serde_yaml::Value)> = item.meta.iter().collect();
     meta.sort_by(|left, right| left.0.cmp(&right.0));
     for (key, value) in meta {
-        let value = Value::from_yaml(value);
-        // A field the studio cleared arrives as null and has no line: a key with
-        // no value is not something a fresh file ever needs to say.
+        // A value the draft sent back unchanged keeps the type the file gave it.
+        // This is the Go side's `keepTypes`, for the one type a form cannot
+        // carry: a bare timestamp is a time, and writing the text of it back as
+        // a string would quote a date a template compares.
+        let value = match value {
+            serde_yaml::Value::String(sent)
+                if doc
+                    .bare(key)
+                    .and_then(|held| time::yaml_timestamp(&held))
+                    .is_some_and(|text| &text == sent) =>
+            {
+                Value::Stamp(sent.clone())
+            }
+            other => Value::from_yaml(other),
+        };
+        // A field the admin cleared arrives as null and takes its key out of the
+        // file. A null the file already spells out is left as written, so saving
+        // an unrelated edit does not touch that line.
         if matches!(value, Value::Null) {
+            if doc.get(key).is_some_and(|old| !old.is_null()) {
+                doc.delete(key);
+            }
             continue;
         }
-        push_lines(&mut out, yaml::value_lines(key, &value));
+        doc.set(key, &value);
     }
-    out.push_str("---\n");
-    out.push_str(&layout_body(&item.body));
-    out
+
+    doc.set_body(&layout_body(&item.body));
+    Ok(doc.bytes())
+}
+
+/// Renders an item as the file that holds it, for a file that does not exist
+/// yet.
+pub fn encode_new(item: &Item, taxonomies: &[String]) -> Vec<u8> {
+    encode(item, taxonomies, b"").unwrap_or_default()
+}
+
+fn meta_value<'a>(item: &'a Item, key: &str) -> Option<&'a serde_yaml::Value> {
+    item.meta
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
 }
 
 /// A body laid out the way a hand keeps a markdown file: a blank line after the
@@ -100,24 +175,13 @@ fn layout_body(raw: &str) -> String {
     format!("\n{body}\n")
 }
 
-fn push_pair(out: &mut String, key: &str, value: &Value) {
-    push_lines(out, yaml::value_lines(key, value));
-}
-
-fn push_lines(out: &mut String, lines: Vec<String>) {
-    for line in lines {
-        push_line(out, &line);
-    }
-}
-
-fn push_line(out: &mut String, line: &str) {
-    out.push_str(line);
-    out.push('\n');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(item: &Item, taxonomies: &[String], existing: &[u8]) -> String {
+        String::from_utf8(encode(item, taxonomies, existing).unwrap()).unwrap()
+    }
 
     /// An item with nothing on it but the four keys a new file always has.
     fn item() -> Item {
@@ -156,7 +220,7 @@ created_at: 2026-11-24T17:15:58Z\n\
 ---\n\
 \n\
 Hello.\n";
-        assert_eq!(encode_new(&item(), &[]), want);
+        assert_eq!(text(&item(), &[], b""), want);
     }
 
     #[test]
@@ -165,9 +229,9 @@ Hello.\n";
         one.title = String::new();
         one.slug = "untitled".to_owned();
         assert!(
-            encode_new(&one, &[]).contains("\ntitle: \"\"\n"),
+            text(&one, &[], b"").contains("\ntitle: \"\"\n"),
             "{}",
-            encode_new(&one, &[])
+            text(&one, &[], b"")
         );
     }
 
@@ -175,14 +239,14 @@ Hello.\n";
     fn a_body_of_nothing_leaves_the_file_ending_at_its_front_matter() {
         let mut one = item();
         one.body = "\r\n".to_owned();
-        assert!(encode_new(&one, &[]).ends_with("---\n"));
+        assert!(text(&one, &[], b"").ends_with("---\n"));
     }
 
     #[test]
     fn a_body_keeps_its_own_lines_and_loses_the_blank_ones_around_them() {
         let mut one = item();
         one.body = "Body with\ntwo lines.\n".to_owned();
-        assert!(encode_new(&one, &[]).ends_with("---\n\nBody with\ntwo lines.\n"));
+        assert!(text(&one, &[], b"").ends_with("---\n\nBody with\ntwo lines.\n"));
     }
 
     #[test]
@@ -192,9 +256,9 @@ Hello.\n";
         one.published_at = Some(1_767_323_045);
         one.published_at_nanos = 500_000_000;
         assert!(
-            encode_new(&one, &[]).contains("\npublished_at: 2026-01-02T03:04:05.5Z\n"),
+            text(&one, &[], b"").contains("\npublished_at: 2026-01-02T03:04:05.5Z\n"),
             "{}",
-            encode_new(&one, &[])
+            text(&one, &[], b"")
         );
     }
 
@@ -230,7 +294,7 @@ categories:\n\
 \x20 - Tech\n\
 ---\n";
         assert_eq!(
-            encode_new(&one, &["tags".to_owned(), "categories".to_owned()]),
+            text(&one, &["tags".to_owned(), "categories".to_owned()], b""),
             want
         );
     }
@@ -271,22 +335,22 @@ list:\n\
 \x20 - b\n\
 weight: 3\n\
 ---\n";
-        assert_eq!(encode_new(&one, &[]), want);
+        assert_eq!(text(&one, &[], b""), want);
     }
 
     #[test]
     fn a_taxonomy_the_type_does_not_declare_is_not_written() {
         let mut one = item();
         one.taxonomies = vec![("tags".to_owned(), vec!["Go".to_owned()])];
-        assert!(!encode_new(&one, &[]).contains("tags"));
-        assert!(encode_new(&one, &["tags".to_owned()]).contains("tags:\n  - Go\n"));
+        assert!(!text(&one, &[], b"").contains("tags"));
+        assert!(text(&one, &["tags".to_owned()], b"").contains("tags:\n  - Go\n"));
     }
 
     #[test]
     fn a_field_the_studio_cleared_takes_its_line_with_it() {
         let mut one = item();
         one.meta = vec![("description".to_owned(), serde_yaml::Value::Null)];
-        assert!(!encode_new(&one, &[]).contains("description"));
+        assert!(!text(&one, &[], b"").contains("description"));
     }
 
     #[test]
@@ -294,7 +358,7 @@ weight: 3\n\
         let mut one = item();
         one.kind = "page".to_owned();
         one.locator = "content/pages/a-new-post.md".to_owned();
-        assert_eq!(encode_new(&one, &[]), encode_new(&item(), &[]));
+        assert_eq!(text(&one, &[], b""), text(&item(), &[], b""));
     }
 
     #[test]
@@ -309,8 +373,98 @@ weight: 3\n\
         ] {
             let mut one = item();
             one.title = title.to_owned();
-            let text = encode_new(&one, &[]);
+            let text = text(&one, &[], b"");
             assert!(text.contains(written), "{title}: {text}");
         }
+    }
+
+    #[test]
+    fn a_file_that_already_says_the_same_thing_is_not_rewritten() {
+        let existing = text(&item(), &[], b"");
+        assert_eq!(text(&item(), &[], existing.as_bytes()), existing);
+    }
+
+    #[test]
+    fn an_edit_keeps_the_rest_of_the_file_as_the_author_wrote_it() {
+        let existing = "---\n\
+id: 01M878X8N6KN7K78HPE7M32AZT\n\
+# the title the editor shows\n\
+title: Old title\n\
+slug: a-new-post   # and the address\n\
+status: draft\n\
+created_at: 2026-11-24T17:15:58Z\n\
+custom: kept\n\
+---\n\
+\n\
+Hello.\n";
+        let mut one = item();
+        one.title = "New title".to_owned();
+        let want = "---\n\
+id: 01M878X8N6KN7K78HPE7M32AZT\n\
+# the title the editor shows\n\
+title: New title\n\
+slug: a-new-post   # and the address\n\
+status: draft\n\
+created_at: 2026-11-24T17:15:58Z\n\
+custom: kept\n\
+---\n\
+\n\
+Hello.\n";
+        assert_eq!(text(&one, &[], existing.as_bytes()), want);
+    }
+
+    #[test]
+    fn a_key_the_item_no_longer_has_is_taken_out() {
+        let existing = "---\nid: 01M878X8N6KN7K78HPE7M32AZT\ntitle: A new post\nslug: a-new-post\nstatus: published\ncreated_at: 2026-11-24T17:15:58Z\npublished_at: 2026-01-02T03:04:05Z\n---\n";
+        let mut one = item();
+        one.status = "published".to_owned();
+        assert!(!text(&one, &[], existing.as_bytes()).contains("published_at"));
+    }
+
+    #[test]
+    fn the_legacy_draft_flag_goes_when_a_status_is_written() {
+        let existing = "---\nid: 01M878X8N6KN7K78HPE7M32AZT\ntitle: A new post\nslug: a-new-post\ndraft: true\n---\n";
+        let mut one = item();
+        one.updated_at = one.created_at;
+        assert!(!text(&one, &[], existing.as_bytes()).contains("\ndraft:"));
+    }
+
+    #[test]
+    fn a_summary_goes_once_a_description_is_written() {
+        let existing = "---\nid: 01M878X8N6KN7K78HPE7M32AZT\ntitle: A new post\nslug: a-new-post\nsummary: old words\n---\n";
+        let mut one = item();
+        one.meta = vec![(
+            "description".to_owned(),
+            serde_yaml::Value::String("new words".to_owned()),
+        )];
+        let written = text(&one, &[], existing.as_bytes());
+        assert!(written.contains("description: new words"), "{written}");
+        assert!(!written.contains("summary"), "{written}");
+    }
+
+    // A date the file wrote is a time to the Go side, and a draft sends back its
+    // text. Writing that text as a string would quote it, which is a line the
+    // author never touched changing under them.
+    #[test]
+    fn a_bare_timestamp_sent_back_unchanged_stays_bare() {
+        let existing = "---\nid: 01M878X8N6KN7K78HPE7M32AZT\ntitle: A new post\nslug: a-new-post\nevent: 2026-01-02T03:04:05Z\n---\n";
+        let mut one = item();
+        one.meta = vec![(
+            "event".to_owned(),
+            serde_yaml::Value::String("2026-01-02T03:04:05Z".to_owned()),
+        )];
+        let written = text(&one, &[], existing.as_bytes());
+        assert!(written.contains("\nevent: 2026-01-02T03:04:05Z\n"), "{written}");
+
+        // A value the file quoted is a string and goes back as one.
+        let quoted = existing.replace("event: 2026-01-02T03:04:05Z", "event: \"2026-01-02T03:04:05Z\"");
+        assert!(text(&one, &[], quoted.as_bytes()).contains("\nevent: \"2026-01-02T03:04:05Z\"\n"));
+
+        // And one the draft changed is whatever it now says.
+        one.meta = vec![(
+            "event".to_owned(),
+            serde_yaml::Value::String("2026-02-03T04:05:06Z".to_owned()),
+        )];
+        assert!(text(&one, &[], existing.as_bytes()).contains("\nevent: \"2026-02-03T04:05:06Z\"\n"));
     }
 }

@@ -126,6 +126,119 @@ fn digits(b: &[u8]) -> Option<i64> {
     Some(out)
 }
 
+/// The text a bare scalar would have if the Go side read it back as a time and
+/// wrote it out again: yaml.v3's timestamp resolution, then RFC 3339 formatting.
+///
+/// This exists for one decision: the Go side keeps a field the file wrote as a
+/// time as a time, and a draft that sends the same text back gets the bare
+/// scalar rather than a quoted string. Comparing the text with this function's
+/// answer is how both sides decide "the same text, unchanged".
+///
+/// yaml.v3 tries four layouts and the first that consumes the whole string wins;
+/// a date alone, an unpadded month, and a space instead of a `T` all resolve,
+/// while anything that does not spell the instant it names -- trailing zeros in
+/// the fraction, say -- does not match the text a client would send and is left
+/// as the string it was.
+pub fn yaml_timestamp(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    if b.len() < 8 || b[4] != b'-' {
+        return None;
+    }
+    let (month, at) = short_digits(b, 5)?;
+    if b.get(at) != Some(&b'-') {
+        return None;
+    }
+    let (day, at) = short_digits(b, at + 1)?;
+    let year = digits(&b[0..4])?;
+
+    if at == b.len() {
+        civil(year, month, day, 0, 0, 0, 0)?;
+        return Some(date_text((year, month, day), (0, 0, 0), 0, ""));
+    }
+
+    // A `T` says where the instant is; a space is the layout that does not, so
+    // a zone after one is text the Go side would refuse to parse.
+    let wants_zone = match b[at] {
+        b'T' | b't' => true,
+        b' ' => false,
+        _ => return None,
+    };
+
+    let (hour, at) = short_digits(b, at + 1)?;
+    if b.get(at) != Some(&b':') {
+        return None;
+    }
+    let (minute, at) = short_digits(b, at + 1)?;
+    if b.get(at) != Some(&b':') {
+        return None;
+    }
+    let (second, mut at) = short_digits(b, at + 1)?;
+
+    // Go's layout drops the dot and the zeros when the fraction is zero, so the
+    // text that matches is the text with those zeros gone.
+    let mut places = "";
+    if b.get(at) == Some(&b'.') {
+        let start = at + 1;
+        let mut end = start;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        places = &text[start..end.min(start + 9)];
+        at = end;
+    }
+
+    let offset = if wants_zone {
+        zone(&b[at..])?
+    } else {
+        if at != b.len() {
+            return None;
+        }
+        0
+    };
+    civil(year, month, day, hour, minute, second, offset)?;
+    Some(date_text(
+        (year, month, day),
+        (hour, minute, second),
+        offset,
+        places,
+    ))
+}
+
+/// Two digits at most, and at least one: `2006-1-2` is a date Go's layouts
+/// accept, so the reading cannot demand the padding the file usually has.
+fn short_digits(b: &[u8], at: usize) -> Option<(i64, usize)> {
+    let mut taken = 0;
+    let mut value = 0;
+    while taken < 2 && at + taken < b.len() && b[at + taken].is_ascii_digit() {
+        value = value * 10 + i64::from(b[at + taken] - b'0');
+        taken += 1;
+    }
+    (taken > 0).then_some((value, at + taken))
+}
+
+/// One timestamp as Go's RFC 3339 layout writes it: padded, the fraction with
+/// its trailing zeros dropped, and `Z` for a zero offset.
+fn date_text(date: (i64, i64, i64), clock: (i64, i64, i64), offset: i64, fraction: &str) -> String {
+    let (year, month, day) = date;
+    let (hour, minute, second) = clock;
+    let mut out = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    let places = fraction.trim_end_matches('0');
+    if !places.is_empty() {
+        out.push('.');
+        out.push_str(places);
+    }
+    if offset == 0 {
+        out.push('Z');
+    } else {
+        let (sign, offset) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
+        out.push_str(&format!("{sign}{:02}:{:02}", offset / 3600, offset % 3600 / 60));
+    }
+    out
+}
+
 /// The instant a civil date and a time of day denote, `offset` seconds east of
 /// UTC apart, in Unix seconds.
 ///
@@ -359,5 +472,45 @@ mod tests {
             "2026-01-02T03:04:05.5Z"
         );
         assert_eq!(text_nanos(1_767_323_045, 0), "2026-01-02T03:04:05Z");
+    }
+
+    // The four layouts yaml.v3 resolves, formatted back the way Go writes a
+    // time: this is the text a draft has to send back for the value to keep its
+    // type, and every one of these cases was read off `yaml.Node` by hand.
+    #[test]
+    fn a_bare_scalar_resolves_to_the_text_go_would_write_it_as() {
+        for (written, text) in [
+            ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z"),
+            ("2026-01-02t03:04:05Z", "2026-01-02T03:04:05Z"),
+            ("2026-1-2T3:4:5Z", "2026-01-02T03:04:05Z"),
+            ("2026-01-02 03:04:05", "2026-01-02T03:04:05Z"),
+            ("2026-01-02", "2026-01-02T00:00:00Z"),
+            ("2026-01-02T03:04:05.120Z", "2026-01-02T03:04:05.12Z"),
+            ("2026-01-02T03:04:05.000000001Z", "2026-01-02T03:04:05.000000001Z"),
+            ("2026-01-02T03:04:05+11:00", "2026-01-02T03:04:05+11:00"),
+            ("2026-01-02T03:04:05-05:30", "2026-01-02T03:04:05-05:30"),
+            ("2026-01-02T03:04:05.1234567899Z", "2026-01-02T03:04:05.123456789Z"),
+            ("2026-01-02T03:04:05+00:00", "2026-01-02T03:04:05Z"),
+        ] {
+            assert_eq!(yaml_timestamp(written).as_deref(), Some(text), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_scalar_that_is_not_a_time_has_no_such_text() {
+        for written in [
+            "",
+            "2026-01-02T03:04:05",
+            "2026-01-02T03:04",
+            "2026-01-02 03:04:05Z",
+            "2026-01-02T03:04:05+11",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-01-02T03:04:05.Z",
+            "2026-01-02T03:04:05Z ",
+            "later",
+        ] {
+            assert_eq!(yaml_timestamp(written), None, "{written}");
+        }
     }
 }

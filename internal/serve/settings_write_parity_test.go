@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/kite-plus/kite/internal/serve"
 )
 
 // The first write to move is PUT /api/v1/settings.
@@ -43,16 +41,7 @@ type pair struct {
 // newPair starts both implementations over the same project, twice.
 func newPair(t *testing.T, posts int) *pair {
 	t.Helper()
-	p := &pair{goRoot: newProject(t, posts), rustRoot: newProject(t, posts)}
-	if got, want := revisionOfFile(t, p.rustRoot), revisionOfFile(t, p.goRoot); got != want {
-		t.Fatalf("the two projects did not start the same: %s, %s", want, got)
-	}
-	p.fromGo = newServer(t, p.goRoot, serve.Options{Admin: true, Write: true}).Handler()
-	rust := rustImplWriting(t, p.rustRoot, true)
-	p.fromRust = newServer(t, p.rustRoot, serve.Options{
-		Admin: true, Write: true, APIUpstream: rust,
-	}).Handler()
-	return p
+	return newPairLike(t, posts, nil)
 }
 
 // revisionOfFile is the revision a save is drawn from: the digest of the file as

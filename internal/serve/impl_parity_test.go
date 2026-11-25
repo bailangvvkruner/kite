@@ -78,7 +78,7 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
 	for _, ask := range []struct{ method, path string }{
-		{http.MethodPut, "/api/v1/contents/post-00"},
+		{http.MethodDelete, "/api/v1/contents/post-00"},
 		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
 		{http.MethodPost, "/api/v1/themes"},
 	} {

@@ -189,6 +189,32 @@ go test -count=1 -run Parity -v ./internal/cli/
     报“第一个不同字节的位置 + 两边各 40 字节的 `%q` 窗口”。
 53. **[S21] `cargo fmt` 只格式化本轮碰过的文件**：全仓存量 diff（`api.rs`/`settings.rs`/`config.rs`/
     `entities.rs`/`skim.rs`/`yaml.rs`）单独一刀清，别混进功能提交里。
+54. **[S22] 重写一行时，注释前的空格归一为一格**：`yaml.rs` 的 `beside()` 只给一个空格——
+    Go `adoptStyle` 只搬 `LineComment` 文本、不搬对齐空格。**没碰的行字节原样保留**，
+    所以 3 空格对齐只活在未编辑的行里。
+55. **[S22] 断言“某键被删了”要带行首**：`contains("draft")` 会撞上 `status: draft`；用 `contains("\ndraft:")`。
+56. **[S22] handler 里 `Result<T, Response>` 会踩 clippy `result_large_err`**：
+    `require_if_match` 返回 `Result<String, Box<Response>>`，调用点 `return *refusal`。
+57. **[S22] JSON 响应一律走 `api::succeed` / `api::fail` / `api::fail_field`**：它们负责尾随 `\n` 与
+    `wire::go_escape`（`writeJSON` 的对应物——错误体里的 `&`、`<`、引号同样要转义）。409 这种复合体
+    没有 helper，但 `go_escape` + `\n` 一个不能少。
+58. **[S22] clippy `too_many_arguments` 阈值是 7**：`date_text` 8 参直接 `error: this function has too many
+    arguments (8/7)`；把日期与时刻打包成 tuple 参数（`date_text(date:(i64,i64,i64), clock:(i64,i64,i64), …)`）。
+59. **[S22] PowerShell 的 `(Get-Content -Raw) -replace … | Set-Content -Encoding utf8` 会加 UTF-8 BOM**：
+    检测 `[System.IO.File]::ReadAllBytes($p)[0..2] -join ',' == '239,187,191'`；修法
+    `[System.IO.File]::WriteAllText($p, $text, (New-Object System.Text.UTF8Encoding($false)))`。
+    （铁律 #20 的复发实例：**仓库文本永远不要用 PowerShell 生产**。）
+60. **[S22] 对拍 fixture 的 id 不能撞 `serve_test.go` 的 `newProject` 内置 id**：
+    about=`…YZ900`、colophon=`…YZ901`、hidden=`…YZ950`、launch=`…YZ951`、twin=`…YZ000`、book=`…YZB00`。
+    撞了就是 Go 侧 500（重复 id），而失败信息长得像 Rust 的错。fixture 用 `…YZF00`。
+61. **[S22] `settle` 的 slug holder 必须排除自身 id**（Go `takenSlugs(located, item.ID)` 语义）：
+    否则“改标题不搬家”的第二次整表单保存会把自己算作持有者，`second-title` 漂成 `second-title-2`。
+62. **[S22] 对拍会 `drain` 掉的东西要单独钉**：两侧各自盖上“现在”的时刻，`drained` 之后一模一样，
+    于是“Rust 没动 `updated_at`”这种错**在文件对比里看不见**。凡是 drain 过的值，都要在
+    “每一侧对自己负责”那一层再断言一次（如 `stampOf`：从文件里读回来，必须是刚过去的两分钟之内）。
+63. **[S22] yaml.v3 写“看着像时间的字符串”不加引号**：`keepTypes` 保住的 `time.Time`（`timev` 显式 PLAIN）
+    与“没保住、退化成 string”的同一段文本**写出来一模一样**。所以 Go 的类型保真在文件里不可观测，
+    Rust 的 `Value::Stamp` 与普通文本等价也无妨——类型只对读模型/渲染有意义。
 
 ---
 
@@ -1273,7 +1299,7 @@ Rust 侧对应的是 `item::decode` 的 `body_of()`（D80），两个单测分�
 - 铁律 #53：本轮只 `rustfmt` 了碰过的六个文件（`create.rs`/`wire.rs`/`item.rs`/`codec.rs`/`paths.rs`/`time.rs`），
   全仓 `cargo fmt --check` 仍有存量 diff，单独一刀清。
 
-### 下一片（已侦察，未动工）：`PUT /contents/{id}`
+### 下一片（已侦察；同一天就搬了，见 §5.18）：`PUT /contents/{id}`
 
 Go 的顺序（`internal/api/write.go:68` `handleUpdate`）：`writable` → **`requireIfMatch`**（空 → **428**
 `send the revision this edit was made against`；`*` → 400 `* would overwrite whatever is there; send a revision`；
@@ -1299,6 +1325,84 @@ writer 侧（`putContent` → `settle` → 读当前文件 → `checkRevision` �
 （`set`/`set_all`/`delete`/`set_body`/`declares`/`bytes`，保留注释、键序、行尾、引号风格，
 复用 S20 的 `yaml::Doc` 能力）——目前 `yaml::Doc` 只服务 `kite.yaml` 的**块链式**映射，
 离一个 front matter 文档（分隔符 + mapping + body）还差一层。TOML：`POST` 碰不到，`PUT` 会碰到（§7-12）。
+
+## 5.18 S22:`PUT /api/v1/contents/{id}` —— 第一份“会编辑的 front matter”
+
+**验收 oracle**：两侧各一份项目，先各自创建一条（POST），再对同一份“整表单”做 5 次编辑、
+对一份手写 fixture 做 3 次编辑、对 6 种拒绝各做一次。每一步比 **status + Content-Type + Cache-Control +
+Content-Length + body（drain 后）+ ETag（drain 后）+ 落盘文件字节（drain 后）**，
+并且每一侧先对自己负责（`revision == sha256(自己的文件)`、`ETag == "revision"`、`id`/`locator`/
+`created_at` 不动）、`updated_at` 必须是自己刚写的那一刻（铁律 #62）。
+文件：`internal/serve/update_parity_test.go`（~460 行，3 测试 / 8 编辑 / 6 拒绝）。
+
+### 刀一：`frontmatter::Document` 从“读”改成“读 + 保形编辑”
+
+这是三刀里最大的一刀，因为**它要把 S20 的 `yaml::Doc` 拉到第二个用户身上**。
+
+- 内部结构：`Document { map: Mapping, body: String, has_front_matter: bool, raw: Vec<u8>, bom: bool,
+  eol: &'static str, front: yaml::Doc, new_body: Option<String> }`。
+  **front matter 块直接交给 `yaml::Doc`**（与 `kite.yaml` 同一个编辑器），body 只存一个 `new_body`。
+- `bytes()`：**不脏就把 `raw` 原样吐回来**（`raw.clone()`，一个字节也不重排）；脏了才
+  `BOM? + "---" + eol + front.bytes() + "---" + eol + body`（分隔符条件 `!front.is_empty() || has_front_matter`）。
+  这条“不脏就不写”是全部保形性的源头：没改的东西不可能被改坏。
+- body 的行尾：`join_lines(region, eol, terminated)`——逐行 `strip_suffix('\r')` 再按**文的** eol 拼回去。
+  没有 front matter 的文件 body 保留原字节（CRLF 还是 CRLF）。
+- TOML（`+++`）今天**明确拒绝**：`frontmatter: TOML front matter is not read by this implementation`。
+  Go 有 `tomlFront`（`nested keys in TOML are not edited`），所以这是**已知缺口**（§7-56）。
+- 16 个单测：不脏逐字节、改一行只花一行、注释跟着活、无 front matter 的文件 `set` 之后长出块、
+  CRLF 文件编辑后仍是 CRLF、BOM 不掩 `---`。
+
+### 刀二：`update.rs` + 路由
+
+- `pub async fn put(state, headers, id, body) -> Response` 镜像 `handleUpdate` 的顺序：
+  `writable` → `require_if_match`（428/400/去引号）→ `decodeDraft` → 索引 `Get` → kind 不可改 → 
+  `item_of(draft, existing)` → 读当前文件 → **revision 比文件字节** → `stamp` → `Validate` → `Encode` → 写盘 → 
+  重新 `decode` 落盘字节 → 200 + `ETag`。
+- **`require_if_match` 返回 `Result<String, Box<Response>>`**（clippy `result_large_err`）。
+- **`conflict(...)`** 的 `theirs` 是从**磁盘字节**重新解码的 wire item，`actual_revision` 取自它、`ETag` 用 actual。
+- `item_of`：`id`/`locator`/`kind`/`created_at` 来自 existing，`updated_at` 为 0，只有
+  `declares("updated_at")` 时才填 `now_millis()/1000`——**更新永远不写 `created_at`**（Go 同）。
+- 答案从**落盘的字节**重建：写完再 `item::decode`，而不是把请求里的 item 回显——
+  “保存写下的”和“读者将看到的”必须是同一份字节。
+
+### 刀三：`keepTypes` 的 Rust 等价物
+
+Go 会在 meta 里把“draft 原样送回的 `time.Time`”恢复成时间类型（`keepType` 逐层递归）。
+Rust 没有 `time.Time`，于是用**文本相等**判定：
+
+```
+file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来的字符串
+  ⇒ Value::Stamp(送来的字符串)   // 裸写
+否则 ⇒ Value::from_yaml(String)   // 普通字符串
+```
+
+为此把 `time::yaml_timestamp` 定型成 yaml.v3 四 layout 的镜像（§7-54）：`T`/`t` 后必须有 zone、
+空格分隔则**不得**有 zone、仅日期 → 午夜 UTC、分数超 9 位截断（`time.Parse` 截到纳秒）。
+`date_text` 8 参踩了 clippy 的 7 参阈值 → 日期/时刻打包成 tuple（铁律 #58）。
+
+**结果：这条开销只影响读模型，不影响文件**——yaml.v3 写“看着像时间的字符串”本来就不加引号（铁律 #63），
+所以文件里看不出“保住了类型”与“退化成字符串”的区别。真正的验证点在语料里：`event: 2026-01-02T03:04:05Z`
+改与不改，两边文件都得是同一行裸时间。
+
+### 对拍修掉的两个真 bug
+
+1. **slug 漂移**：`settle` 的 holder 把自己算进了 `located`，第二次整表单保存（slug 空、标题不变）
+   把自己的 slug 当占位 → `second-title-2`（铁律 #61）。
+2. **fixture id 撞内置**：`…YZ900` 是 `newProject` 的 about 页，Go 侧直接 500（铁律 #60）。
+
+### 反证（三次）
+
+- `codec` 写 `time::text`（秒）而不是 `text_nanos` → 文件差一个 `.12`，红。
+- `update.rs` 把 `updated_at` 写成 `created_at` → **文件对比绿**（两侧都被 drain 成同一个占位）→ 
+  于是补 `stampOf`（从文件里读回来、必须是刚过去的两分钟）再反证 → 红。铁律 #62 就是这么来的。
+- `impl_parity_test.go` 里 `PUT` 那一行“未搬”的 501 断言：PUT 已经能答了，而且非 `--write` 时
+  答案是 **405 `this server is read only`**（Go 也用 405，不是 403）——换成 `DELETE`。
+
+### 验证
+
+- Go：`go test ./internal/serve/ -count=1` **整包绿**（45 个测试，33s）；`go vet` 干净；`gofmt -l` 干净。
+- Rust：`kite-site --lib` **134 passed**、`kite-cli --bins` **93 passed**、clippy `-D warnings` 干净。
+- `cargo fmt --check` 仍只有存量 diff（§7-52），按铁律 #53 不在这一刀里清。
 
 ---
 
@@ -1388,6 +1492,20 @@ writer 侧（`putContent` → `settle` → 读当前文件 → `checkRevision` �
 | D80 | 11-25 | **正文的行尾归一化归读模型（`item::decode::body_of`），不归写盘** | Go 写文件时把调用方的 `\r\n` 原样写进去，读回来才按“区域第一行的行尾”归一（铁律 #50）；放到写入侧会让“答案对、文件错”，正是对拍能抓到的那类 |
 | D81 | 11-25 | **每一侧先对自己的文件负责，再比两侧**（铁律 #51） | 两侧同错时“字符串相等”会绿；而“revision 不是你自己写的字节的摘要”这句报错直接指明断在哪一环 |
 | D82 | 11-25 | 对拍不等时用 **`differ()` + `%q`** 打第一个不同字节的位置（铁律 #52） | 行尾差异在 `%s` 下不可见，拿到的日志会让人以为两边一模一样 |
+| D83 | 11-25 | **`frontmatter::Document` 是“分隔符 + `yaml::Doc` + body”三层**：front matter 块交给与 `kite.yaml` 同一个保形编辑器，body 只存一个 `new_body` | 写侧要的是“改一个键只花一行”，自己写一个 YAML 发射器等于把 S20 那一刀重做 |
+| D84 | 11-25 | **`bytes()` 不脏时逐字节返回 `raw`** | 保形性的源头：没改的东西不可能被改坏；也让“保存而没改”这种动作天然零成本（语料里有断言） |
+| D85 | 11-25 | **`yaml::Value::Stamp(String)`**：时间是 YAML 的值类型，裸写；`canonical()` 与同文本 `Text` 相等 | 文件里已写好的时刻不能被“保存一次”换成另一种写法； canonical 相等保证没改的键不进 diff |
+| D86 | 11-25 | **codec 只有一个 `encode(item, taxonomies, existing)`**，新文件 = `existing: b""`；`encode_new` 是包装 | Go 的 `Encode` 也是这份活儿；两个编码器迟早分叉，而分叉的那一天就是文件与答案对不上的那天 |
+| D87 | 11-25 | **meta 为 null 时只删“原本非 null”的键** | 文件本来就写 `key: null` 的，保存一次无关编辑不该碰那行（D84 的具体例子） |
+| D88 | 11-25 | **`require_if_match` 的拒绝是 `Box<Response>`**，调用点 `return *refusal`（铁律 #56） | `Result<T, Response>` 过不了 clippy `result_large_err`，而这个门真的要返回完整响应 |
+| D89 | 11-25 | **`conflict(...)` 的 `theirs` 从磁盘字节重新解码**，`actual_revision` 取自它、`ETag` 用 actual | 冲突回答必须描述“现在磁盘上是什么”，不是“索引记得上一次是什么” |
+| D90 | 11-25 | **`item_of` 从 existing 拿 `id`/`locator`/`kind`/`created_at`，`updated_at=0`**；只有 `declares("updated_at")` 时才填 `now_millis()/1000` | 地址与身份不是一次编辑能改的东西；`updated_at` 加到原本没有这行的文件里会把“改一个词”变成“两行 diff” |
+| D91 | 11-25 | **`keepTypes` 的 Rust 等价物 = `doc.bare(key)` + `yaml_timestamp(旧文本) == 送来的字符串` → `Value::Stamp`** | Rust 没有 `time.Time` 可保，但能保“写出同一行”——而对拍比的就是文件 |
+| D92 | 11-25 | **`keepTypes` 落在 `codec::encode` 的 meta 循环里**，只覆盖顶层 meta 键 | 语料里的时间全在顶层；嵌套/整数保型等出现真实需求时再加，不预先写一条没验证的递归 |
+| D93 | 11-25 | **`yaml_timestamp` 的形状 = yaml.v3 四 layout 的镜像**：`T`/`t` 后必须有 zone、空格分隔禁 zone、仅日期→午 UTC、分数超 9 位截断 | 它不是“随便认一下时间”，而是“认出 yaml.v3 会把它当时间的那一串文本”；差一格就会把一个普通字符串当成时间 |
+| D94 | 11-25 | **`settle` 的 holder 排除自身 id**（Go `takenSlugs(located, item.ID)` 的直接镜像） | 不修则“改标题不搬家”的第二次整表单保存会漂 slug——而这是普通用户点击最多的路径 |
+| D95 | 11-25 | **`update_parity_test.go` 的 fixture id 用 `…YZF00`**（铁律 #60） | `newProject` 的内置 id 段占了 `…YZ900/901/950/951/000/B00`，撞了就是 Go 侧 500，报错长得像 Rust 的错 |
+| D96 | 11-25 | **drain 过的值要在“每侧对自己负责”那一层再钉一次**（`stampOf`） | drain 是为了容时间抖动，不是为了宽恕“没动”；不补这一钉，`updated_at` 不写也能绿（铁律 #62） |
 
 ---
 
@@ -1398,9 +1516,9 @@ writer 侧（`putContent` → `settle` → 读当前文件 → `checkRevision` �
    API 覆盖到「路由存在性」（S7）+ **十条读 + 两条写**逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
    S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法、
-   S21b `POST /wordcount`、S21 `POST /contents`）。写路径的对拍比读多一层：
+   S21b `POST /wordcount`、S21 `POST /contents`、S22 `PUT /contents/{id}`）。写路径的对拍比读多一层：
    比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。剩下的单位仍是屏幕：编辑器一屏
-   （`PUT/DELETE /contents`、`/contents/{id}/media`）、`/account`、`/publish`，
+   （`DELETE /contents`、`/contents/{id}/restore`、`/contents/{id}/media`）、`/account`、`/publish`，
    然后是认证写面（`POST /auth/login`、`POST /setup`）、`/preview`、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -1558,3 +1676,17 @@ writer 侧（`putContent` → `settle` → 读当前文件 → `checkRevision` �
 53. **`POST /contents` 的 `If-None-Match`/`If-Match: *` 没上语料**（S21）：Go 的 create 对 `If-Match` 只看
     “非空”，所以 `*` 与一个具体 revision 同一句拒；对拍只试了一个具体值。今天没人会用 `*` 建稿，但 `PUT`
     的 `*` 有真实语义（换取“只要存在就写”），搬到 `PUT` 时得单独验。
+    → **S22 补上了 `*`**：两侧都是 400 `* would overwrite whatever is there; send a revision`（`update_parity_test.go`
+    的 `a star` 行）。create 的 `*` 仍然没上语料。
+54. **`yaml_timestamp` 的 zone 形状已按 yaml.v3 四 layout 定型，`Format` 归一化仍是一处软肋**（S22）：
+    `2006-1-2 15:4:5`（空格分隔、无 zone）在 Go 里 resolve 成 UTC 的 `time.Time`，`h.Format(RFC3339Nano)`
+    会给出带 `Z` 的文本——与文件里那串**不是同一串**。所以“同文本”判定只在客户端回送 `Format` 结果时成立；
+    今天语料里的裸时间都是带 `Z` 的完整写法。补的时候要么把 `date_text` 的结果也拿来比一次（“解析—格式化一圈”），
+    要么承认这一格的差异。
+55. **`PUT` 答案里的 `published_at` 是秒精度**（S22）：Go 从索引读（`view.Reader.Get`），Rust 的
+    `wire::item_from` 也是 `timestamp(秒)`；而**文件里保留着分数**（`.12Z`）。两条断言必须分层：
+    答案断言 `…05Z`，文件断言 `.12Z`。这一条在 S22 之前就有（create 的 201 也如此），只是到了写分数时才撞上。
+56. **TOML front matter 在 `PUT` 上是一个真缺口**（S22，§7-12 的延续）：`frontmatter::parse` 对 `+++` 明确报错，
+    所以一个已经有 TOML front matter 的文件在 Rust 侧会变成 `scan::Problem`（被跳过、列表里不见），
+    而 `PUT` 会 500；Go 两边都正常（`tomlFront`，但不能编辑嵌套键）。**Rust 独自开门之前必须补**：
+    读用 `toml_edit`（保注释）、写只编辑顶层键，并逐字镜像 `nested keys in TOML are not edited`。

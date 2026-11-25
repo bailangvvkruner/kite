@@ -109,7 +109,7 @@ pub async fn post(state: &State, headers: &HeaderMap, body: Body) -> Response {
 
     let source = paths::source_path(kind, &item.locator);
     let data = codec::encode_new(&item, &kind.taxonomies);
-    if let Err(err) = write_atomically(&project.root, &source, data.as_bytes()) {
+    if let Err(err) = write_atomically(&project.root, &source, &data) {
         return internal(anyhow::anyhow!("file store: write {source}: {err}"));
     }
 
@@ -117,7 +117,7 @@ pub async fn post(state: &State, headers: &HeaderMap, body: Body) -> Response {
     // Go side reads it back too: a title left empty is answered as the slug the
     // file was given, and an item with no update time is answered with its
     // creation one.
-    let stored = match item::decode(kind, &item.locator, &source, data.as_bytes()) {
+    let stored = match item::decode(kind, &item.locator, &source, &data) {
         Ok(stored) => stored,
         Err(reason) => return internal(anyhow::anyhow!("file store: read {source}: {reason}")),
     };
@@ -188,7 +188,7 @@ fn item_of(draft: &Draft, kind: &Kind, id: String) -> Item {
 ///
 /// A number stays a number and a null stays a null: the codec drops a null key
 /// on the way out, so a field the studio cleared leaves no line behind.
-fn yaml_of(value: &Json) -> serde_yaml::Value {
+pub(crate) fn yaml_of(value: &Json) -> serde_yaml::Value {
     use serde_yaml::Value;
     match value {
         Json::Null => Value::Null,
@@ -219,7 +219,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    fn response(self) -> Response {
+    pub(crate) fn response(self) -> Response {
         match self {
             Refusal::Slug(message) => {
                 api::fail(StatusCode::BAD_REQUEST, "invalid_request", &message)
@@ -250,10 +250,19 @@ pub fn settle(
     }
 
     let (kind_name, locale) = (item.kind.clone(), item.locale.clone());
+    // The item being written does not hold its own slug: the file is where it
+    // is, and a save that keeps the address must not be refused for the address
+    // it already has.
+    let own = item.id.clone();
     let holder = |slug: &str| {
         located
             .iter()
-            .find(|other| other.kind == kind_name && other.slug == slug && other.locale == locale)
+            .find(|other| {
+                other.id != own
+                    && other.kind == kind_name
+                    && other.slug == slug
+                    && other.locale == locale
+            })
             .map(|other| other.locator.as_str())
     };
     let slug_free = |candidate: &str| holder(candidate).is_none();
@@ -346,7 +355,7 @@ fn first_free(base: &str, ok: &dyn Fn(&str) -> bool) -> Result<String, Refusal> 
 /// refused with names the field that is wrong. The id is checked for its syntax
 /// there as well; here it is minted a few lines above, so only its presence can
 /// be asked about.
-fn invalid(item: &Item) -> Option<String> {
+pub(crate) fn invalid(item: &Item) -> Option<String> {
     const PREFIX: &str = "content: invalid: ";
     if item.id.is_empty() {
         return Some(format!("{PREFIX}id is required"));
@@ -403,7 +412,7 @@ fn new_id_with(millis: u64, random: &mut impl RngCore) -> String {
     out
 }
 
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
@@ -628,7 +637,7 @@ mod tests {
             ("list".to_owned(), yaml_of(&serde_json::json!(["a", "b"]))),
             ("gone".to_owned(), yaml_of(&serde_json::json!(null))),
         ];
-        let text = codec::encode_new(&item, &post().taxonomies);
+        let text = String::from_utf8(codec::encode_new(&item, &post().taxonomies)).unwrap();
         let expected = format!(
             "---\nid: {}\ntitle: Meta\nslug: meta\nstatus: draft\ndeep:\n  x: 1\nkeep: \"yes\"\nlist:\n  - a\n  - b\nweight: 3\n---\n",
             item.id

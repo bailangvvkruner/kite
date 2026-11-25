@@ -211,6 +211,14 @@ async fn answer(
     if method == Method::POST && path == "/contents" {
         return crate::create::post(&state, headers, body).await;
     }
+    // The second: an edit is addressed by identity and guarded by the revision
+    // it was made against, so a draft that arrives against a stale version is
+    // refused rather than written over somebody else's work.
+    if method == Method::PUT
+        && let Some(id) = capture("/contents/{id}", path)
+    {
+        return crate::update::put(&state, headers, &id, body).await;
+    }
 
     // Ported, or not. Until one is, the honest answer is that this
     // implementation does not answer it, rather than an empty success.

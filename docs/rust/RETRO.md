@@ -1308,5 +1308,56 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **`impl RngCore` 在签名里要按名 import**；**`serde_yaml::Value::from(f64)`**；**`Value::Object(map)`**（#44–#46）。
 - **`cargo fmt` 只碰本轮文件**（#53）：全仓 `--check` 的存量 diff 是另一刀。
 
+---
+
+## S22：`PUT /contents/{id}` —— 第一份“会编辑的 front matter”
+
+**做了什么**
+
+- `kite-site/src/frontmatter.rs` 全文重写成 “分隔符 + `yaml::Doc` + body” 三层：不脏就逐字节返回 `raw`，
+  脏了才重拼；body 走 `join_lines`（逐行去 `\r`、按文的 eol 重拼）；16 个单测钉保形性。
+- `yaml.rs` 多一个 `Value::Stamp`（裸时间）与 `is_plain`；`codec.rs` 合成**单一 `encode(item, taxonomies, existing)`**，
+  新文件 = `existing: b""`；`time.rs` 把 `yaml_timestamp` 定成 yaml.v3 四 layout 的镜像。
+- `kite-cli/src/update.rs`（新，~350 行/5 单测）：`require_if_match`、`declares`、`item_of`、`conflict`、
+  写完读回再答（而不是回显请求）。
+- 对拍 `internal/serve/update_parity_test.go`（~460 行/3 测试）：5 整表单编辑 + 3 手写 fixture 编辑 + 6 拒收。
+
+**哪里判断错了**
+
+1. **先把 `drained` 当成无害的归一化**：两侧各自盖上“现在”的时刻，drain 之后一模一样——于是
+   “Rust 根本没动 `updated_at`”这个错在文件对比里**看不见**，反证也绿。补上 `stampOf`（从文件读回来、
+   必须是刚过去的两分钟）再反证才红。教训：**drain 是给时间抖动用的，不是给“没动”用的**（铁律 #62）。
+2. **高估了 `keepTypes` 的可观测性**：我以为“保住类型”会让文件里的时间带上引号，写了一条必红的断言——
+   结果 yaml.v3 写“看着像时间的字符串”本来就不加引号（`timev` 显式 PLAIN），所以保型与退化在文件里**完全同形**。
+   Rust 的 `Value::Stamp` 于是只是“多一层语义”，不是字节问题（铁律 #63）。
+3. **第二次踩 BOM**：`(Get-Content -Raw) -replace … | Set-Content -Encoding utf8` 给 Go 测试文件加了 UTF-8 BOM，
+   报错是 `missing ',' in argument list`（看着像语法错）。铁律 #20 的复发——**仓库文本永远不用 PowerShell 生产**。
+4. **PUT 已经能答了，却还挂在“未搬”表里**：`impl_parity_test.go` 期待 501，实测 405 `this server is read only`。
+   两件事同时学到：Go 用 **405**（不是 403）表示只读；反过来说，搬完一个新路由后要去翻“未搬”清单，
+   否则整套测会莫名其妙变红。
+
+**对计划的修正**
+
+- **TOML 从“下一个必须先确认的事”变成了“真缺口”**（§7-56）：`+++` 文件在 Rust 侧今天会被 `scan` 跳过、
+  `PUT` 会 500。它不再只是写路径的事：**读也不对**。Rust 独自开门前必须补 `toml_edit`。
+- **`syncDir` 又攒了一刀**（§7-40）：现在有两条写路径（create/update）共用 `write_atomically`，补一次就全好。
+- **写路径的下一刀是 `DELETE`**：它不写文件（进 trash、文件留盘），但会动索引与 `Locator`，比 `PUT` 少一层编码器。
+
+**未验证的假设**
+
+- `yaml_timestamp` 的“解析—格式化一圈”（§7-54）：空格分隔、无 zone 的写法会让“同文本”判定失去意义。
+- `PUT` 答案的 `published_at` 是秒精度而文件里有分数（§7-55）——两条断言必须分层，本轮才刚拆开。
+- `If-Match: *` 的写语义（§7-53）：本轮验的是“拒”，不是“换成只要存在就写”。
+
+**地雷**
+
+- **`frontmatter::Document` 的不脏路径是全部保形性的源头**：任何“总是重拼”的优化都会把注释、键序、
+  行尾、引号风格一起弄丢，而“没改的那几个字节”恰恰是对拍唯一看得见的东西。
+- **`oldText` 里的 `\r\n` 会被工具当成真换行**：Go 源码里要写 JSON 转义，就用双引号字符串写 `\\r\\n`，
+  不要用反引号包一层“看起来像转义”的文本。
+- **反证幅度要大于最细可观测粒度**（#30 的 S22 版）：`updated_at` 的差是 0 秒还是 10 个月，`drain` 之后都看不见；
+  唯一能看见的粒度是“文件里那个时刻是不是此刻”。
+- **fixture 的文件名/ID 要去撞一遍 `newProject` 的内置段**（铁律 #60）：撞了就是 Go 500，而报错长得像 Rust 的错。
+
 
 

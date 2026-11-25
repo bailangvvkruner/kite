@@ -113,35 +113,14 @@ pub fn decode(kind: &Kind, locator: &str, path: &str, data: &[u8]) -> Result<Ite
         published_at: published.map(|(unix, _)| unix),
         published_at_nanos: published.map_or(0, |(_, nanos)| nanos),
         deleted_at: first_time(&doc, &["deleted_at"]).into_non_zero(),
-        body: body_of(doc.body()),
+        body: doc.body().trim_matches(['\r', '\n']).to_owned(),
         revision: revision(data),
     })
 }
 
-/// The body as the Go side reads one: a document is lines, and a line carries
-/// no line ending of its own.
-///
-/// The region's line ending is the one its *first* line ends with. A file Kite
-/// laid out begins that region with the blank line after the front matter, so
-/// the ending is the writer's and a body pasted from Windows is read back with
-/// plain newlines. A region that starts with text -- a file with no front
-/// matter, or one whose body begins on the closing delimiter's next line --
-/// keeps the ending it spells, carriage returns and all.
-fn body_of(region: &str) -> String {
-    let eol = match region.find('\n') {
-        Some(at) if at > 0 && region.as_bytes()[at - 1] == b'\r' => "\r\n",
-        _ => "\n",
-    };
-    let lines: Vec<&str> = region
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r'))
-        .collect();
-    lines.join(eol).trim_matches(['\r', '\n']).to_owned()
-}
-
 /// `sha256:` and the digest, which is what the Go side derives from the same
 /// bytes.
-fn revision(data: &[u8]) -> String {
+pub fn revision(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let digest = hasher.finalize();

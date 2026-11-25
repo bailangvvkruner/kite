@@ -39,6 +39,10 @@ pub enum Value {
     /// A number as JSON carries one: every number is a `float64` until it is
     /// written, and it is written the way Go writes one (`1`, not `1.0`).
     Count(f64),
+    /// An instant, which is a value type of its own in YAML: it is written bare,
+    /// because quoting it would turn a time into a piece of text that no reader
+    /// would take for one.
+    Stamp(String),
     List(Vec<Value>),
     /// A mapping, written with its keys in order. A decoded map is sorted, as
     /// Go sorts one; a struct-like shape (a menu link) keeps its field order.
@@ -60,6 +64,10 @@ impl Value {
             Value::Flag(true) => "true".to_owned(),
             Value::Flag(false) => "false".to_owned(),
             Value::Text(text) => format!("{text:?}"),
+            // The same text is the same value whether it arrived as text or as
+            // the timestamp it spells: a file that already says this instant is
+            // not rewritten.
+            Value::Stamp(text) => format!("{text:?}"),
             Value::Count(number) => format!("={}", crate::config::go_float_text(*number)),
             Value::List(items) => {
                 let body: Vec<String> = items.iter().map(Value::canonical).collect();
@@ -541,6 +549,18 @@ impl Doc {
         self.slots.iter().find(|slot| slot.key == key)
     }
 
+    /// Whether a key's value is one bare scalar on its own line.
+    ///
+    /// A quoted value is a string whatever it spells, and a value that runs over
+    /// more than one line is not one a form could send back unchanged.
+    pub fn is_plain(&self, key: &str) -> bool {
+        self.slot_of(key).is_some_and(|slot| {
+            slot.style.shape == Shape::Scalar
+                && slot.style.look.quote == Quote::Plain
+                && slot.start == slot.end
+        })
+    }
+
     fn style_of(&self, key: &str) -> Style {
         self.slot_of(key).map(|slot| slot.style).unwrap_or(Style::NONE)
     }
@@ -779,12 +799,6 @@ fn comment_of(rest: &str) -> String {
     String::new()
 }
 
-/// One `key: value` entry, at column zero, as the lines it is written on, for a
-/// document that has no such key yet: what a new file's front matter is built of.
-pub(crate) fn value_lines(key: &str, value: &Value) -> Vec<String> {
-    emit_pair(key, value, Look::FREE, "")
-}
-
 /// One `key: value` entry, at column zero, as the lines it is written on.
 fn emit_pair(key: &str, value: &Value, look: Look, comment: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -908,6 +922,7 @@ fn scalar_text(value: &Value, quote: Quote) -> String {
         Value::Flag(false) => "false".to_owned(),
         Value::Count(number) => crate::config::go_float_text(*number),
         Value::Text(text) => text_scalar(text, quote),
+        Value::Stamp(text) => text.clone(),
         // A collection is written as lines of its own, never as one word.
         Value::List(_) => "[]".to_owned(),
         Value::Map(_) => "{}".to_owned(),
@@ -1286,7 +1301,7 @@ mod tests {
             ("plain", "title: plain"),
             ("a#b", "title: a#b"),
         ] {
-            let line = value_lines("title", &text(written)).join("\n");
+            let line = emit_pair("title", &text(written), Look::FREE, "").join("\n");
             assert_eq!(line, expected, "{written}");
         }
     }
