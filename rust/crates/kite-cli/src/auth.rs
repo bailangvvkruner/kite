@@ -545,7 +545,7 @@ fn new_secret() -> Vec<u8> {
 /// The directory is narrowed before the file is written and the file is created
 /// with its final mode rather than widened afterwards: a credential that is
 /// readable for the moment between those two steps has still been readable.
-fn write_private(root: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(root: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
     let target = root.join(name);
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
@@ -600,7 +600,7 @@ fn narrow(path: &Path, mode: u32) -> std::io::Result<()> {
 
 /// When this was written, spelled as Go spells a `time.Time` on the wire: whole
 /// seconds, and as much of the fraction as it has with no trailing zeros.
-fn stamp() -> String {
+pub(crate) fn stamp() -> String {
     let now = chrono::Utc::now();
     let text = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let Some((head, rest)) = text.split_once('.') else {

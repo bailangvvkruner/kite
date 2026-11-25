@@ -82,7 +82,7 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 		// One for each shape of "not there yet": a write with an answer of its
 		// own to make, a read whose whole body is a rendering, and a route that
 		// is a surface rather than a document.
-		{http.MethodPut, "/api/v1/account/profile"},
+		{http.MethodPost, "/api/v1/setup"},
 		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
 		{http.MethodPost, "/api/v1/themes"},
 	} {

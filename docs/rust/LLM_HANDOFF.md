@@ -20,17 +20,18 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.28（S32）与 §7。
-> 一句话现状（S32 结束）：`--impl=rust` 下 API 已逐字节搬到“除了账号资料/头像的写面、`/setup`、
-> `/preview` 与站点渲染之外的绝大部分”：十五条读（`/setup` `/site` `/auth/session` `/account` `/account/avatar`
-> `/content-types` `/publish` `/settings` `/taxonomies*` `/contents` `/contents/{id}` `/contents/{id}/media`
-> `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 十五条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.29（S33）与 §7。
+> 一句话现状（S33 结束）：`--impl=rust` 下 API 已逐字节搬到“除了 `/setup` 的写面、
+> `/preview` 与站点渲染之外的绝大部分”：十六条读（`/setup` `/site` `/auth/session` `/account`
+> `/account/avatar` `/content-types` `/publish` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
+> `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
+> + 十七条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
 > `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
-> `POST /publish/preflight` `POST /publish` `POST /publish/push` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
+> `POST /publish/preflight` `POST /publish` `POST /publish/push` `PUT /account/profile`
+> `PUT|DELETE /account/avatar` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
 > `POST /auth/login|logout` `POST /apps/{kind}/{id}/install|update`）。
-> 服务对拍 79 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：账号资料/头像的写面与 `POST /setup`。
+> 服务对拍 81 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
+> 下一步：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`/github` 与站点渲染。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -297,6 +298,22 @@ go test -count=1 -run Parity -v ./internal/cli/
     而 `%s` 下看不见那个 `\r`（#52 的现场）。比较用 `TrimSpace`，报错用 `%q`。
 91. **[S32] 文档里的数字要能重算**：接手时“69 条对拍”实际是 70（`git grep -h '^func TestTheRustApi' HEAD -- internal/serve | wc -l`）。
     每轮收尾先用一条命令把基线数出来，再写进 HANDOFF；否则下一轮把“+9”加在错基数上。
+92. **[S33] “合法邮件地址” = Go `mail.ParseAddress` 解析后 `addr.Address == 输入 && addr.Name == ""`**：
+    引号 local part（`"ada"@x`）**解析成功但会被重写**（去引号），所以不算“输入的地址”；只收裸 addr-spec。
+    域名不要求点（`ada@example` 合法）、`ada@-example.com`/`ada@ex_ample.com` 合法、`ada@[::1]` 拒
+    （IPv6 域字面量必须带 `IPv6:`）、`ada@[999.1.1.1]` 拒。语料来自 `net/mail` 探针，用完即删（#24）。
+93. **[S33] Go 1.23 起 `http.ServeContent` 的 **416** 会删 `Cache-Control`/`Content-Encoding`/`Etag`/`Last-Modified`**
+    （`serveError`），而 **412/304 不删**（`If-Match` 不中走的是 `w.WriteHeader(412)`）。于是**同一个路由上
+    不同状态码的头集合不同**：“416 也带着 ETag”看着更一致，但与 Go 不同。
+94. **[S33] `null` 是一个合法请求体**：Go `decodeJSON` 把 `null` 读成“没有字段的结构体”，
+    于是 `PUT /account/profile` 收 `null` 与 `{}` 等价。修在 `api::read` **一处**（这是 `decodeJSON` 的语义，
+    不是某条路由的），否则四条走它的路由都对不上。
+95. **[S33] 断言先验**形状**、再归一化**：`sameProfileOnDisk` 先把 `updated_at` blank 掉再拿正则验形状，
+    于是 `"updated_at": "moment"` 永远不是时刻——自己把自己钉死了。先对原文验形状，再 blank 后比两侧。
+96. **[S33] `multipart.Writer` 的每个 `form()` 自带结束边界 `--x--`**：把两个 `form()` 拼接**不是**合法 body。
+    要测“前面的 part 被跳过”，必须手拼两段（中间用 `--x` 而不是 `--x--`）。
+97. **[S33] 多段 Range 两侧永远不可能字节相同**：Go 用 `multipart.Writer` 拼，**边界随机**。
+    对拍里这类“已知不同”要**单列**并写清各自的答案，不混进“必须相等”的比较（§7-78）。
 
 ---
 
@@ -315,20 +332,26 @@ rust/
       src/version.rs         `kite version`，文本与 JSON 两种形态
       src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（签不出登录就不该开窗）
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
-      src/api.rs             `/api/v1` 的 65 条路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
+      src/api.rs             `/api/v1` 的路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
       src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
       src/draft.rs           写路径的请求体：Go 键序的 `Draft` 解码器（逐字拒绝句式）+ `published_at` 自己的 RFC3339 读法
       src/create.rs          `POST /contents`：settle（typed slug/重名后缀）→ ULID → `codec::encode_new` → 原子写 → 读回文件 → 201
       src/wordcount.rs       `POST /wordcount`：一份未落盘的草稿有多少词（skim 数正文，D66/§7-48）
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
       src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
-      src/publish/           publish/ 目录模块：`state`（六步递进）/ `plan`（看）/ `apply`（做）/ `wire`（请求体与三种 409）/ `git`（runner）；`GET /publish` 与 `POST /publish`（`/publish/push` 未搬，§7-66；`deployed` 恒 not_applicable，§7-65）
+      src/publish/           publish/ 目录模块：`state`（六步递进）/ `plan`（看）/ `apply`（做）/ `remote`（推与重放）/ `wire`（请求体与三种 409）/ `git`（runner）；`GET /publish`、`POST /publish`、`/publish/push`（`deployed` 恒 not_applicable，§7-65）
       src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind / count_terms、where/order/cursor 子句
       src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
       src/release.rs         这个站点用哪个 Kite 构建：kite.lock 的 pin、kitew 脚本、deploy.yml、版本号规则
       src/site.rs            `GET /site`：每 kind 计数、store×runtime、writable、problems
       src/setup.rs           `GET /setup`：本实现恒「不需要首跑」
       src/auth.rs            账号与它签的会话：`.kite/secrets/account.json` 或 `KITE_ADMIN_*`、argon2id PHC 形状、HMAC 验签、`GET /auth/session`
+      src/account.rs         `GET /account` 的菜单、资料与头像的读写（含 `ServeContent` 的整套条件答案，D133）
+      src/sessions.rs        `POST /auth/login|logout`：铸或丢 cookie（D117）
+      src/multipart.rs       手写 multipart（D132）：只认浏览器形状、整包限界、part 必须有 `filename`
+      src/media.rs           `GET /contents/{id}/media` 与两条上传（§5.19 / §5.23）
+      src/apps/              `/apps` 目录模块：`sign`（minisign）/ `client`（索引）/ `install`（zip）/ `handlers`
+      src/trash.rs           `DELETE /contents/{id}` 与 `POST …/restore`（同一个函数，D106）
       src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
       src/content_types.rs   `GET /content-types`：注册表 + 主题 layouts + 站点自己的“未分类”词
       src/theme.rs           读一个主题的描述符（`theme.yaml`）：内嵌默认主题共用仓库那一份，别的不回落
@@ -2066,6 +2089,79 @@ clippy `-D warnings` 干净；`rustfmt --edition 2024 src/publish/remote.rs`（�
 
 ---
 
+## 5.29 S33：账号的写面——`PUT /account/profile`、`PUT|DELETE /account/avatar` 与一张图片的“按段给”
+
+**为什么是它**：做到 S32，账号那条线只剩“人自己”没写面 —— 名字、邮箱、头像。它同时是整份 API 里**唯一一条
+请求体不是 JSON** 的路（`multipart/form-data`），也是唯一一条**答案不是全新生成**的路：Go 把头像交给
+`http.ServeContent`，于是 `If-Match`/`If-None-Match`/`If-Range`/`Range` 这一整套条件答案都在这一条路由上
+（§7-68）。
+
+**一片搬完的**（一个新模块 + 一个文件长出 ~800 行）：
+
+- `multipart.rs`（新，~330 行/7 单测）——**手写**解析器，不引 `multer`（D132）：只认浏览器写的形状（CRLF、
+  一个 `name` 下一个文件），整包先限界（`most + 64 KiB`）再解析，不合格整体拒；`part()` 返回
+  `Result<Vec<u8>, Why>`，`Why::{TooLarge, NoPart}`——**“太大”与“没文件”是两种拒法**，因为 Go 那两处的
+  状态码不同（413 / 400）；part 必须有**非空 `filename`**（同 Go `FormFile`：表单字段不是文件）；文件名只用来
+  判“是不是文件”，不参与命名落盘;
+- `account.rs`——`save_profile`（trim → 空则省略键 → 太长/控制字符/坏邮箱逐字段拒）、`well_formed_email`
+  （**只收裸 addr-spec**，D134，语料来自 `net/mail` 探针）、`avatar`（**自己实现 `http.ServeContent` 语义**，D133）、
+  `put_profile`/`upload_avatar`/`remove_avatar`、`save_avatar`（判四类字节，`write_private` 落盘）、
+  `take_avatar`（**不存在也算成功**）、`wanted`（Go `parseRange` 的语义：单段 206、多段→整份、suffix、
+  越界 → `NotOverlapping`、畸形 → `Malformed`）、`range_still_names`（`If-Range` 只认**强** ETag，日期不算）、
+  `etag_matches`（`*` / `W/` / 列表 / 垃圾即止）;
+- `wire::Profile` 加 `#[serde(default, deny_unknown_fields)]`——`{}` 是合法请求，未知键仍是
+  `malformed body: json: unknown field "nickname"`;
+- `api.rs`：四条路由（`PUT /account/profile`、`PUT|DELETE /account/avatar`，`GET` 改传 `headers`）。
+
+**两个“看起来该复用、其实不能”的地方**：
+
+1. **`ServeContent` 不引 `tower-http`**（D133）：`ServeFile` 那套的错误文案是 Go 的句子（`invalid range` /
+   `invalid range: failed to overlap`），且 416 要**删掉** ETag/Cache-Control/Content-Length（见下），
+   一个现成的中间件不会照这个做;
+2. **multipart 不引 `multer`**（D132）：它按 RFC 解析一切形状，而这里只需要一种形状；更关键的是
+   Go 的“太大”与“没这个 part”是两条不同的检查，第三方库会把它们合成一个错误。
+
+**这一轮新学到的三件事**（都是“Go 的行为藏在库的版本里”）：
+
+1. **`http.ServeContent` 的 416 会删头**：Go 1.23 起 `serveError` 会删 `Cache-Control`/`Content-Encoding`/
+   `Etag`/`Last-Modified`。第一次跑对拍红在 `Cache-Control: go "", rust "private, …"`，而 412/304 **不**走
+   `serveError`（`If-Match` 不中是直接 `WriteHeader(412)`）——**同一个路由上不同状态码的头集合不同**（铁律 #93）;
+2. **`null` 是一个合法请求体**：Go 的 `decodeJSON` 把 `null` 读成“没有字段的结构体”，于是 `PUT /account/profile`
+   收 `null` 与 `{}` 等价；Rust 的 serde 会拒（`invalid type: null, expected struct Profile`）。修在 `api::read`
+   一处（铁律 #94），因为这是 `decodeJSON` 的语义，不是 profile 的;
+3. **`If-Range` 的日期形不算“名字对得上”**：Go 只在值是**强** ETag 时用它，日期一律当不匹配（`modtime` 为零时
+   本来也没有 `Last-Modified` 可对）。
+
+**多段 Range 是本轮唯一的“故意不同”**：Go 用 `multipart.Writer` 拼，边界**随机**，两个实现永远不可能字节相同；
+浏览器也从不问两段。Rust 侧的做法是**整份 200**，并在对拍里把这一条单独写成“已知不同”，不混进比较（§7-78）。
+
+**对拍的写法**（`internal/serve/account_write_parity_test.go`，2 条）：
+
+- 项目用 `newPair`（`--admin --write`，无密码）：开着的工作室不需要会话就能改自己的名字；
+- 两份答案 `sameRecorded` 比，**同时**比盘上的 `profile.json` 与 `avatar` 字节（铁律 #28）；
+  `updated_at` 是写入时刻，先验**形状**（`\d{4}-…Z`）再归一化，不把形状一起 blank 掉；
+- 图片是**同一份字节**分别喂给两侧（边界在 body 里），`uploadBody` 只造一次；
+- `samePictureAnswer` 比 status + CT/CC/ETag/Accept-Ranges/Content-Range/nosniff/CSP + body，
+  **只在 200/206 比 Content-Length**——304/412/416 的 `Content-Length` 在 Go 的 recorder 里是被删掉的
+  （`httptest` 不会重新算），跨进程的 Rust 答案带着 hyper 写上的那个，这里没有可比的东西;
+- 语料覆盖：trim / 空 / `null` / `{}` / 五种邮箱 / 控制字符 / 64·65 字名字 / 未知键 / 两个文档；
+  四种图片 + SVG + 文本 + 错名 + 表单字段 + 非表单体 + 1 MiB + 1 字节 + 超整包的 body；
+  头像的 200/206/416×3/304×2/412×2/If-Range×2；DELETE 两次。
+
+**验证**：`kite-cli --bins` **182 passed**（170 + 12 个新单测：`multipart` 7 个、账号 5 个——邮箱语料、
+profile 落盘、图片按字节认、range 解析、ETag 列表）；clippy `-D warnings` 干净；
+`rustfmt --edition 2024` 只碰本轮六个文件（`serve.rs`/`sessions.rs`/`settings.rs` 的既有漂移按 #53 还原）；
+服务对拍 **81/81 全绿**（整包 157s，`-count=1` 一次过）；
+**e2e 17 passed / 1 failed**（唯一红仍是 `github.spec.ts`，Go 上也红）。
+**本轮 Go 侧只改了一处测试**：`impl_parity_test.go` 里拿 `PUT /account/profile` 当“未移植”的样例，
+现在它已实现，换成 `POST /api/v1/setup`（仍是 501）。`bin/kite.exe` 无需重建。
+
+**顺带记下的**：`api::read` 的 `null` 处理对它下面四条路都生效（`PUT /account/profile`、
+`PUT|DELETE /account/credentials`、`POST /auth/login`），与 Go 的 `decodeJSON` 一致（`null` → 零值），
+所以登录里一个 `null` 体也不再是 400 的“体形状不对”，而是“密码是必填的”。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2451,10 +2547,11 @@ clippy `-D warnings` 干净；`rustfmt --edition 2024 src/publish/remote.rs`（�
     先查名再查密码，落码是 `invalid_request` + `field: "user"|"password"`，文案不带 `auth: ` 前缀。
     `credentials_parity_test.go` 那条“双空 / 名字太短 / 密码太短”的格逐字节钉住了它；Rust 侧
     `auth::check_user`/`check_password` 与 Go 同序（名字先于密码、`required=false` 时空值放过）。
-68. **头像的传输面还没搬**（S30）：`PUT|DELETE /api/v1/account/avatar` 仍是 501，所以 Go `handleAvatar` 用
-    `http.ServeContent` 得到的那些行为（`Range` 分段、`If-None-Match`/`If-Modified-Since` 的 304、精确的
-    `Content-Length`）Rust 侧一行没有：今天的 `GET /account/avatar` 恒 200 直出整块字节。对拍只比 200 与 ETag，
-    所以两边一致；**一个断点续传的客户端或一个缓存过的浏览器会看出差别**。接上传面时一并搬，别只搬写。
+68. ~~头像的传输面还没搬~~（S33 销解）：`PUT|DELETE /api/v1/account/avatar` 与 `PUT /account/profile` 已搬，
+    `http.ServeContent` 的语义也一并搬（D133）：`If-Match` 不中 412、`If-None-Match` 命中 304（弱比较）、
+    `If-Range` 只认强 ETag、单 `Range` 206 + `Content-Range`、畸形 416 `invalid range`、
+    不重叠 416 `invalid range: failed to overlap` + `bytes */size`，且 **416 会删掉 ETag/Cache-Control
+    （与 Go 1.23 的 `serveError` 一致，铁律 #93）**。`account_write_parity_test.go` 十四条条件答案逐字节钉住了它。
 70. **对拍里“两侧各自 stamp 现在”会跨秒假红**（S31，铁律 #78 的另一面）：`TestTheRustApiEditsAFileSomebodyElseWrote`
     断言两侧写入后的 `updated_at` 相同，而每一侧都是在**自己那一步**取现在——两次写入正好落在同一秒的两侧时，
     断言的是一秒的差（`04:48:30` vs `04:48:29`）。它在本轮 69 条里红过一次、单独复跑即绿。
@@ -2491,6 +2588,14 @@ clippy `-D warnings` 干净；`rustfmt --edition 2024 src/publish/remote.rs`（�
     拒第二个发布（`operation_in_flight`），Rust `apply::Lock` 照抄。对拍从不并发，所以“第二个请求在两侧
     都拿到 `operation_in_flight`”没有语料；两个进程抢同一个 lock 时的行为、以及**陈旧的 lock 文件**
     （进程被杀在 lock 上）怎么收也没有语料。
+78. **多段 `Range` 是故意不同的**（S33）：一次问两段时 Go 答 206 + `multipart/byteranges`，边界是
+    `multipart.Writer` **随机**的——两个实现永远不可能字节相同（铁律 #97）。Rust 答 **200 整份**（`wanted`
+    见多段就 `Ok(None)`），对拍里把它单列为“已知不同”。浏览器与代理都不问候两段；哪天真的需要，
+    补的时候只能比**形状**（解析每段的头与字节），不能比字节。
+79. **`HEAD /api/v1/account/avatar` 没对拍**（S33）：Go 的 `mux` 给 `GET` 模式自动配 `HEAD`，`ServeContent`
+    在 HEAD 上会把 body 丢掉但**保留 `Content-Length`**；Rust 的 axum 也给 `get()` 配了 HEAD，但一层代理 + hyper
+    对 HEAD 的 `Content-Length` 是“照写”还是“重算”没实测。同样没测的还有 `If-Unmodified-Since`
+    （两侧的 `modtime` 都是零，该当没有）。浏览器发 GET，所以 e2e 不踩；一个 `curl -I` 或一个预检代理会看出差别。
 69. **`X-Forwarded-Proto` 的信任面**（S30, D120）：反代现在“来客给了就照传”。伪造它的代价只是“在一台 http
     服务器上拿到一枚 `Secure` cookie”（浏览器会拒存），所以选了最省事的写法。**但真部署时这条链上有几跳
     （负载均衡 → 反代 → API）决定了谁该覆盖它**：如果最前面那一跳会覆盖成自己的 `https`，这里的“照传”就是

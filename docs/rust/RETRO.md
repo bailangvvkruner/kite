@@ -1821,7 +1821,93 @@ HANDOFF 一路写“服务对拍 69 条”，这一轮开工时顺手 `git grep 
 - **`replay` 的失败路径比成功路径重要**：`restore` 失败必须回滚 ref，否则分支指向一个工作区对不上的树；
   这条今天只有代码里的一句注释与 `Scratch` 的 Drop，没有语料（造一个 `restore` 失败的最小反证是下一位的事）。
 
+## S33：账号的写面——一个自己写的 multipart，两个“Go 的库版本”陷阱，和一次差点把文档写坏
+
+**这一轮搬的是一条看起来最简单的路**：改名字、改邮箱、换头像。结果它是整份 API 里**唯一一条请求体不是 JSON**
+的路，也是**唯一一条答案不是全新生成**的路（Go 把头像交给 `http.ServeContent`）。两件事都不是写代码难，
+而是“你以为你记得”——一个记不住的库行为、一个藏在 `errors.go` 里的解码约定。
+
+**真 bug 只有一个，但它在“Go 的版本”里**
+
+第一次跑对拍，红在 `Cache-Control: go "", rust "private, max-age=…, immutable"`（416 那条）。
+根因：Go 1.23 起 `serveError` 会**删掉** `Cache-Control`/`Content-Encoding`/`Etag`/`Last-Modified`——
+而我脑子里记的是 1.22 之前的 `serveError`（只删 `Content-Length`、只加 `nosniff`）。
+更刺人的是 `412`/`304` **不**走那条路（`If-Match` 不中是直接 `WriteHeader(412)`），
+所以“同一个路由上不同状态码的头集合不同”才是真契约（铁律 #93）。
+
+教训不是“去读一遍 fs.go”（读了，但那是在红了之后），而是：**这里搬的不是一个功能，是一个标准库函数十年来的行为**。
+把它当“我知道它怎么答”来写，就等于拿记忆当 oracle。能查源码的时候先查源码。
+
+**第二个发现：`null` 是合法请求体，而且藏在 `errors.go`**
+
+写语料时想到“一个表单什么都不填会发什么”，才去翻 `decodeJSON`：`json.Decode` 把 `null` 读成零值，
+于是 `PUT /account/profile` 收 `null` 与 `{}` 等价。Rust 的 serde 会拒（`invalid type: null`）。
+修在 `api::read` **一处**（铁律 #94）——因为这是 `decodeJSON` 的语义，不是 profile 的；
+同一处顺带影响 `/account/credentials` 与 `POST /auth/login`。
+
+这一条**不是被红抓到的**，是“先想语料”想出来的。所以它不算“对拍抓到”，算“对拍逼着人去读那一层”。
+
+**自己写 parser 是对的，但难的地方不在解析**
+
+`multipart.rs` 手写（D132）：只认浏览器形状、整包先限界、part 必须有非空 `filename`。
+写它花了不到一小时，**真正花时间的是“太大”与“没文件”是两种拒法**（413 / 400），
+以及 Go 的 `FormFile` 把“表单字段”和“文件”分得很清（同名字段没有 filename → `ErrMissingFile`）。
+如果当时引了 `multer`，会把这两个错合成一个——省下的一小时要用“猜错一次文案”还回去。
+
+**第四个错是我自己的测试（铁律 #21 的第七次）**
+
+`sameProfileOnDisk` 先把 `updated_at` blank 成 `moment`，再拿正则验形状——于是它永远验不过，
+而报错是“the moment is not one: {… "updated_at": "moment"}”，看上去像实现写错了时刻。
+顺序反了：**先验形状，再归一化**（铁律 #95）。这和 #78（“形状是契约，值不是”）是同一句话的两头：
+#78 说别把值当契约，#95 说别把归一化搬到验形状前面。
+
+**一个必须承认“做不到”的地方：多段 Range**
+
+Go 对两段 Range 答 206 + `multipart/byteranges`，边界由 `multipart.Writer` **随机**生成。
+两个实现永远不可能给出相同字节——这不是“还没搬”，是**搬了也验不了**。
+所以 Rust 答 200 整份，对拍里单列“已知不同”（铁律 #97 / §7-78）。
+把它写下来比把它“补上”重要：后者会换来一个永远红或永远不验的对拍。
+
+**一次差点毁掉文档的事故（铁律 #20 的现场）**
+
+用 PowerShell 把 HANDOFF 里一个 `§7-80` 改成 `§7-78`：`Get-Content -Raw | Set-Content -Encoding utf8`。
+PowerShell 5.1 的 `Get-Content` **没有 BOM 时按 ANSI（GBK）读**，于是整份文档的中文被当 GBK 解码、
+再以 UTF-8 写回——4 千行全变乱码。幸好那种损坏是 cp1252 的双射，
+`ReadAllText(UTF8) → GetEncoding(1252).GetBytes → GetString(UTF8)` 把字节原样换回来了，
+`git diff --numstat` 从 2265/2166 回到 112/13。
+**教训**：铁律 #20（“仓库文本不要用 PowerShell 生产”）本来是为源码写的，文档同样适用；
+一次“只改一个词”的顺手操作，代价是整份文件的中文。
+
+**这一轮没验到的**
+
+- `HEAD /api/v1/account/avatar`（Go 的 mux 给 GET 自动配 HEAD，`ServeContent` 在 HEAD 上保留 `Content-Length`）；
+- `If-Unmodified-Since`/`If-Modified-Since`（两侧 `modtime` 都是零，都该当没有）；
+- 一个**真的** 1 MiB 图片（语料是 PNG 头 + 零字节，`DetectContentType` 与魔数表都在头四个字节就下结论）。
+
+**地雷**
+
+- **标准库的行为有版本**：`http.ServeContent` 在 1.23 改了错误面。搬“某函数的行为”之前，先看**当前**版本的源码，
+  不要凭记忆；尤其去查 `GODEBUG` 里那条“兼容开关”是不是存在。
+- **`null` 就是 `{}`**：只要后端是 Go + `encoding/json`，任何“结构体形”的请求体都能收 `null`。
+- **先验形状，再归一化**；反了的话，红的地方永远是测试自己。
+- **两段 Range 不可能字节相同**：对拍遇到“Go 侧答案里有随机量”（MP 边界、时间戳、短哈希），
+  要么单列“已知不同”，要么比形状不比字节。
+- **先造语料再写实现**：本轮两个“不是被红抓到”的坑（`null`、`?v=` 之后的形状）都是先想语料想出来的，
+  这条路比“写完等对拍”快。
+
+## 小结：到 S33 为止的形状
+
+Go 侧还剩的 API 面：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`/github`，以及整个站点渲染。
+**账号那一整条线（读、登录/登出、凭据、会话、资料、头像）到这一轮全部在 Rust 侧**，包括一张图片的条件答案。
+服务对拍 **81 条**全绿，e2e 仍是 17/1（唯一红 `github.spec.ts`，Go 上也红）。
+
+一句真话：**上一轮的真 bug 在“值在哪一层”，这一轮的真 bug 在“你记得的那个标准库是哪个版本”。**
+前者是看错了地方，后者是拿记忆当 oracle。剩下的东西里，`/preview` 与站点渲染是同一个“什么算页面”的题，
+`POST /setup` 是“谁拥有这台服务器”的题，`/github` 是真网络面的题——三题都比前面任何一轮大。
+
 ## 小结：到 S32 为止的形状
+
+
 
 Go 侧还剩的 API 面：`PUT /account/profile`、`PUT|DELETE /account/avatar`、`POST /setup`、
 `/preview`、`POST /site/pin`、`POST /export`、`/github`，以及整个站点渲染。

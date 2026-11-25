@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr as _;
 
 use kite_site::config::Any;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::Row;
@@ -272,7 +272,8 @@ pub struct AccountInfo {
 /// How the person using the studio is shown in it.
 ///
 /// Never published: the site's author is `site.author` in `kite.yaml`.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Profile {
     pub name: String,
     pub email: String,

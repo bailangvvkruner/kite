@@ -30,6 +30,8 @@ mod lock;
 // The files an item keeps beside it: the first read that looks at the content
 // directory rather than at the index.
 mod media;
+// A body of parts: the one shape an upload arrives in.
+mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
 mod plugin;
 // What a package says it needs of Kite, in the version ranges a theme or a

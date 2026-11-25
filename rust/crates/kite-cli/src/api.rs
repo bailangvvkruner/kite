@@ -224,7 +224,7 @@ async fn answer(
             return crate::account::get(&state, headers).await;
         }
         if path == "/account/avatar" {
-            return crate::account::avatar(&state).await;
+            return crate::account::avatar(&state, headers).await;
         }
         if path == "/content-types" {
             return crate::content_types::get(&state).await;
@@ -338,6 +338,15 @@ async fn answer(
     // that password signs. Both confirm the current password rather than trusting
     // the cookie alone, so that whoever finds a signed-in browser cannot lock its
     // owner out of it.
+    if method == Method::PUT && path == "/account/profile" {
+        return crate::account::put_profile(&state, headers, body).await;
+    }
+    if method == Method::PUT && path == "/account/avatar" {
+        return crate::account::upload_avatar(&state, headers, body).await;
+    }
+    if method == Method::DELETE && path == "/account/avatar" {
+        return crate::account::remove_avatar(&state, headers).await;
+    }
     if method == Method::PUT && path == "/account/credentials" {
         return crate::account::put_credentials(&state, headers, body).await;
     }
@@ -576,6 +585,14 @@ pub(crate) async fn read<T: serde::de::DeserializeOwned>(
             "the body is too large",
         ))
     })?;
+    // A document of `null` is a value Go's decoder reads as "nothing to
+    // change" rather than as a body of the wrong shape, and a client that has
+    // nothing to say sends exactly that.
+    let bytes = if bytes.trim_ascii() == b"null" {
+        axum::body::Bytes::from_static(b"{}")
+    } else {
+        bytes
+    };
     match serde_json::from_slice::<T>(&bytes) {
         Ok(value) => Ok(value),
         Err(err) => Err(Box::new(fail(
