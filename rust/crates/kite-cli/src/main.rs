@@ -7,6 +7,8 @@
 use clap::{CommandFactory, Parser, Subcommand};
 
 mod api;
+// Who is using the studio: the menu the editor draws once it has a session.
+mod account;
 mod auth;
 mod content_types;
 mod contents;
@@ -16,6 +18,9 @@ mod db;
 // A draft is the body every write takes, and the word count is the first route
 // that reads one.
 mod draft;
+// The files an item keeps beside it: the first read that looks at the content
+// directory rather than at the index.
+mod media;
 mod project;
 mod query;
 mod release;

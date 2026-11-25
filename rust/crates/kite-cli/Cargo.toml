@@ -38,4 +38,6 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 # Tests build a project from YAML, the way the Go tests do, rather than hand
-# filling a Config: the defaults are most of what a config test is about.
+# filling a Config: the defaults are most of what a config test is about. And a
+# test that reads a stored profile needs a directory to read it from.
+tempfile = { workspace = true }

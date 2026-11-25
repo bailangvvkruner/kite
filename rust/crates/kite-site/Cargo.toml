@@ -18,3 +18,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
 sha2 = "0.10"
+
+[dev-dependencies]
+# A test that lists a bundle needs a directory with files in it.
+tempfile = { workspace = true }

@@ -70,6 +70,15 @@ pub fn is_bundle(kind: &Kind, locator: &str) -> bool {
     kind.layout == Layout::Bundle && !is_markdown(locator)
 }
 
+/// The directory an item's own files live in, when it has one.
+///
+/// A single file has no folder, so the files an author drops on it go among
+/// the site's own rather than beside the page -- which is why the answer here
+/// is an option rather than an empty path.
+pub fn media_dir(kind: &Kind, locator: &str) -> Option<String> {
+    is_bundle(kind, locator).then(|| locator.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

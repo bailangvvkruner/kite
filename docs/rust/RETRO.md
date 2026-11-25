@@ -1359,5 +1359,95 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
   唯一能看见的粒度是“文件里那个时刻是不是此刻”。
 - **fixture 的文件名/ID 要去撞一遍 `newProject` 的内置段**（铁律 #60）：撞了就是 Go 500，而报错长得像 Rust 的错。
 
+---
+
+## S23：`GET /contents/{id}/media` —— 第一条看内容目录的读
+
+**做了什么**
+
+- `kite-site/src/bundle.rs`（新，~260 行/4 单测）：`File {name, path, size}`、`files(root, dir)` 的 WalkDir 镜像、
+  `type_of(name)` 的 24 条 MIME 表、`extension(name)`。`paths.rs::media_dir(kind, locator)` 镜像 `file.MediaDir` 的三元式。
+- `kite-cli/src/media.rs`（新）：`list(state, id)` + `join()`（6 断言）。`contents::row_of` 抽出来共用。
+- `wire.rs` 多 `Media`/`MediaList`（`size: u64`、`media_type` rename `"type"`、空则省）。
+- 对拍 `internal/serve/media_parity_test.go`（2 测试）：一份乱目录（隐藏文件、`.md`、别的条目的 bundle、
+  三粒度子目录、大小写扩展名）+ 一份单文件条目 + 一个不存在的 id + 带站点路径的 `url`。
+
+**哪里判断错了**
+
+1. **把 `mime.TypeByExtension` 当成纯函数**：它在 Windows 读注册表，`.woff`/`.woff2` **没有值**、`.csv` 是
+   `application/vnd.ms-excel`。我先写下“正确”的表，再去写探针——探针一跑就知道自己错了（铁律 #65）。
+2. **又用 PowerShell 改源码**：为了一次反证把 `|| is_markdown(&name)` 去掉，`Set-Content` 带进 BOM，
+   报错是 `expected one of :, got ''`（bytes 开头是 `EF BB BF`）。这是铁律 #59/#20 的**第三次复发**（#66）。
+3. **`tempfile` 是 dev-dep，但 crate 没声明**：`bundle.rs` 的单测用 `tempfile::TempDir` → E0433。
+   修法：workspace 钉 `tempfile = "3"`、`kite-site`/`kite-cli` 各加 `[dev-dependencies]`。
+   （工作区里 cargo 自己的 dev-dep 已在树上，所以缓存早就有 `tempfile-3.27.0.crate`，离线可用。）
+
+**对计划的修正**
+
+- **媒体上传（`POST`，32 MiB、`allowedMedia` 白名单）不在本刀里**：它要“接收部分、算摘要、失败时回到原状”，
+  与只读清单不是一个复杂度。今天编辑器一屏只给“已经有的文件”。
+- **`type` 依赖构建机器（§7-57）** 变成一条真待决：要么 CI 上接受这把红，要么两边都改成内建表。
+
+**未验证的假设**
+
+- 符号链接：Go 的 `WalkDir` 默认不跟，Rust 的 `metadata()` 跟。一个带“目录链接”的项目两边可能列不同数量。
+- `size` 的类型：Go 是 `int`，Rust 是 `u64`。两者写出同一串十进制，但负值在 Go 输出理上就不可能。
+
+**地雷**
+
+- **`row_of` 的两个调用方（`GET /contents/{id}` 与 `/media`）必须共用一个 404 句子**：分别写一次就会在
+  “不存在的 id”上分叉，而那正是客户端用来区分“没这篇”与“没这个文件”的。
+- **`bundle:false` 与 `items:[]` 是两件事**：一条非 bundle 的条目与一个空 bundle 目录都是“没文件”，
+  但前者说的是“这个 kind 没有媒体目录”，后者说的是“有面没货”。Go 的形状已经把它们分开（`bundle` 布尔）。
+
+---
+
+## S24：`GET /account` + `/account/avatar` —— 第一份“描述使用者”的答案，和它逼出来的门
+
+**做了什么**
+
+- `auth.rs`：`MIN_PASSWORD_LENGTH`、`Source` 枚举、`Account.source()`、`Session.remember`、
+  `Claims.r`（`#[serde(rename="r", default)]`，与 Go 的 `omitempty` 同义）。
+- `wire.rs`：`AccountInfo`（字段序 = Go 的）、`Profile`、`AccountSession`。
+- `kite-cli/src/account.rs`（新，~330 行/3 单测）：`get`/`avatar` 两个 handler、`describe`（四个布尔值都是**算**的）、
+  `load_profile`（version 必须 1）、`load_avatar` + `picture_type`（四种签名）、`version()`（sha256 前 6 字节 hex）。
+- `contents::State` 多一格 `may_open`（`serve` 算好传进来，与 Go `guard.Loopback` 同一规则）、`project::Live::root()`。
+- **`api::gate`**（D100）：会话门从 Go 的 `allow()` 搬到 Rust 侧。
+- 对拍 `internal/serve/account_parity_test.go`（2 测试）：开放 studio（两种 writable）、账号 + 名字 + 图片、
+  匿名 401、remember 会话、图片的头与字节、删图后的 404、环境账号的 `source` 与 `editable`。
+
+**哪里判断错了**
+
+1. **先写了一版“匿名应当 200 + `protected:true`”的断言**：一跑就红，而且**两边都是 401**。
+   那一刻学到的是：`/account` 是第一条只有签名者能读的路由，而 Rust 侧一行门都没有。
+2. **然后反门反不出来**：把 `gate` 改成恒放行，经前端的对拍**全绿**——因为前端（Go）自己先拦了。
+   只有 `askRust()` 直连子实现端口之后反证才红，而且它把账号名`admin`、名字`Ada` 一起漏了出来。
+   这是本轮最值钱的一条教训：**反门的对象是“那个端口自己”（铁律 #64）。**
+3. **又一次断言写在错的时机**：“直连取图片”被放到了 `RemoveAvatar` 之后，于是它期待 200 却拿到 404（70 字节的错体）。
+   断言的位置也是断言的一部分。
+
+**对计划的修正**
+
+- **“Rust 还没门”这条旧尾巴（§7-13）在本刀里闭了一半**：门有了，另一半（跨站检查，§7-59）没搬。
+  `--impl` 期间看不出来，但它是**写路径早就存在的不对称**，不只是 `/account` 的事。
+- **下一刀是 `/account` 的写面**（profile / avatar 上传 / credentials / sessions）：它要 argon2id 铸盐
+  与 session 轮换，是“写 + 认证”的第一次交会，比本刀的读贵一档。
+
+**未验证的假设**
+
+- 头像嗅探的四类边界（§7-58）：语料里只有一个真 PNG，其他三种与三种拒只在 Rust 单测里。
+- `remember` 的**铸造**仍未搬：本轮只是验证了“Go 签的 remember cookie，Rust 认得出 `r`”。
+- 没有任何一张屏幕验证过“环境账号下 studio 不绘改密码那一块”：`editable:false` 已被逐字节对拍，
+  但 admin（TS）是不是真的按它藏表单，只能在 e2e 里看（而 e2e 的 fixture 永远是 file 账号）。
+
+**地雷**
+
+- **`AccountInfo` 的四个布尔值全部是从两个事实推出来的**（`account.is_some()` 与 `writable`，加 `may_open`）：
+  四个 getter 各自读一点东西，就会出现“能改密码但不能改名字”这种自相矛盾的菜单。
+- **`avatar` 的地址里 12 个 hex 是缓存约定的全部**：少一个字节就是另一个 `?v=`，
+  一个 `immutable` 了一年的旧地址就永远不是新图——而浏览器不会报错，它只会显示旧头像。
+- **`askRust()` 这类直连工具是临时观察工具**：它只回答“子端口自己怎么说”，不参与两边的对拍；
+  一旦前端不再拥有某个东西（比如某天把门全搬到 Rust），这个方法就要重写而不是删。
+
 
 

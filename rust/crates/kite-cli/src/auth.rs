@@ -57,6 +57,24 @@ const HASH_THREADS: u32 = 2;
 const HASH_LENGTH: usize = 32;
 const SALT_LENGTH: usize = 16;
 
+/// The shortest password this will store, which the studio shows in its form.
+///
+/// Length is the only property worth enforcing: composition rules push people
+/// towards "Passw0rd!" and away from a passphrase.
+pub const MIN_PASSWORD_LENGTH: i32 = 8;
+
+/// Where an account was read from.
+///
+/// It decides what a studio can offer: an account from the environment cannot be
+/// changed through a running server, so the form that changes one is not drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Stored in the project, under [`FILE`].
+    File,
+    /// Set by `KITE_ADMIN_USER` and `KITE_ADMIN_PASSWORD`.
+    Environment,
+}
+
 /// One operator's credentials.
 ///
 /// The password is kept as the PHC string it is stored as, not as a password:
@@ -66,9 +84,20 @@ pub struct Account {
     user: String,
     password: String,
     secret: Vec<u8>,
+    source: Source,
 }
 
 impl Account {
+    /// The name that signs in.
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// Where this account came from.
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
     /// The key this account's sessions are signed with.
     ///
     /// Derived from the stored secret *and* the password hash, which is how a
@@ -105,6 +134,7 @@ impl Account {
         Some(Session {
             user: claims.user,
             expires: claims.expires,
+            remember: claims.remember,
         })
     }
 
@@ -118,6 +148,7 @@ impl Account {
         let payload = serde_json::to_vec(&Claims {
             user: self.user.clone(),
             expires,
+            remember: false,
         })
         .expect("a claim made of a string and a number serializes");
         let body = URL_SAFE_NO_PAD.encode(payload);
@@ -129,6 +160,10 @@ impl Account {
 pub struct Session {
     pub user: String,
     pub expires: i64,
+    /// Whether the browser was asked to keep it past the window it was opened
+    /// in. It travels with the token so that one issued again goes back into
+    /// the same kind of cookie.
+    pub remember: bool,
 }
 
 /// The signed payload, as briefly as the Go side spells it because it travels on
@@ -145,6 +180,10 @@ struct Claims {
     user: String,
     #[serde(rename = "x")]
     expires: i64,
+    /// Absent rather than `false` when the browser was not asked to keep it,
+    /// which is how Go's `omitempty` writes it and how a shorter token reads.
+    #[serde(rename = "r", default)]
+    remember: bool,
 }
 
 /// The on-disk shape of an account, versioned so that a later format can be
@@ -207,6 +246,7 @@ fn from_env() -> anyhow::Result<Option<Account>> {
         // deployment has nothing else that survives a restart, and changing the
         // password ends the sessions the same way a file-backed account does.
         secret: derive(hash.as_bytes(), "env secret").to_vec(),
+        source: Source::Environment,
     }))
 }
 
@@ -235,6 +275,7 @@ fn load(root: &Path) -> anyhow::Result<Option<Account>> {
         user: stored.user,
         password: stored.password,
         secret,
+        source: Source::File,
     }))
 }
 
@@ -271,7 +312,7 @@ pub async fn get(state: &State, headers: &HeaderMap) -> Response {
 /// A browser sends them in one `Cookie` header separated by `;`, but a proxy or
 /// a script may send several, which is why they are all read rather than the
 /// first one.
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     for value in headers.get_all(header::COOKIE) {
         let Ok(value) = value.to_str() else { continue };
         for part in value.split(';') {
@@ -289,7 +330,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// Now, as a unix second: the unit a token carries, so that a server and the
 /// browser it issued one to cannot disagree about the second they are in.
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)
@@ -393,6 +434,7 @@ mod tests {
             user: user.to_owned(),
             password: password.to_owned(),
             secret: vec![secret; 32],
+            source: Source::File,
         }
     }
 

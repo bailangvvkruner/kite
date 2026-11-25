@@ -124,6 +124,12 @@ pub struct Live {
 }
 
 impl Live {
+    /// The project's root folder, which is where everything stored beside the
+    /// project lives: `.kite/secrets` beside the derived index.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     /// Reads the project rooted at `root`.
     pub fn open(root: &Path) -> anyhow::Result<Self> {
         let project = Project::open(root)?;

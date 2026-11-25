@@ -236,6 +236,55 @@ pub struct SessionInfo {
     pub expires_at: Option<String>,
 }
 
+/// Who is using the studio, and how they sign in.
+///
+/// In the Go side's field order, because the two answers are compared as bytes:
+/// a field moved here is a field moved in every client's reading.
+#[derive(Debug, Serialize)]
+pub struct AccountInfo {
+    /// Whether the studio asks for a password.
+    pub protected: bool,
+    /// The name that signs in. Absent while nothing guards the studio.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    /// `file` for an account stored in the project, `environment` for one a
+    /// deployment sets, which is changed where it is set.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Whether the name and password can be set from here.
+    pub editable: bool,
+    /// Whether the password can be taken away from here, which only a server
+    /// nobody else can reach allows.
+    pub removable: bool,
+    /// Whether the name and picture can be changed.
+    pub profile_editable: bool,
+    pub min_password_length: i32,
+    pub profile: Profile,
+    /// Where the picture is, named by its content so that a browser never shows
+    /// an old one. Absent when there is none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub avatar: String,
+    /// The caller's own session, absent on a studio that needs none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<AccountSession>,
+}
+
+/// How the person using the studio is shown in it.
+///
+/// Never published: the site's author is `site.author` in `kite.yaml`.
+#[derive(Debug, Default, Serialize)]
+pub struct Profile {
+    pub name: String,
+    pub email: String,
+}
+
+/// The caller's session, as the menu that ends it reads it.
+#[derive(Debug, Serialize)]
+pub struct AccountSession {
+    pub expires_at: String,
+    pub remembered: bool,
+}
+
 /// One term, how many items carry it, and where its page lives.
 ///
 /// `variants` are the other ways the items wrote this term -- `go` beside `Go`
@@ -260,6 +309,35 @@ pub struct Taxonomy {
     pub name: String,
     pub terms: i64,
     pub url: String,
+}
+
+/// One file an item keeps beside it.
+///
+/// Three addresses, deliberately: `path` is where the bytes live in the
+/// repository, `url` is where the file appears on the site, and `link` is what
+/// belongs in the markdown. A bundle publishes its files beside the page, so
+/// the markdown links one by its name alone -- which is what keeps the source
+/// readable in an editor and on GitHub.
+#[derive(Debug, Serialize)]
+pub struct Media {
+    pub name: String,
+    pub path: String,
+    pub url: String,
+    pub link: String,
+    pub size: u64,
+    /// What a browser takes the file for, left out when the extension is one
+    /// nobody knows.
+    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
+    pub media_type: String,
+}
+
+/// The files an item keeps beside it.
+#[derive(Debug, Serialize)]
+pub struct MediaList {
+    /// Whether the item keeps files of its own at all. One kept as a single
+    /// file has none: what is dropped on it goes among the site's own.
+    pub bundle: bool,
+    pub items: Vec<Media>,
 }
 
 /// Everything a project lets a configuration form see and set.

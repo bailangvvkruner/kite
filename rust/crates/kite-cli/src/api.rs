@@ -9,8 +9,9 @@
 //! side forgot it publishes, and a 501 is the truth.
 //!
 //! Ported so far: `GET /setup`, `GET /site`, `GET /auth/session`, `GET
-//! /content-types`, `GET /settings`, `PUT /settings`, `GET /contents`, `POST
-//! /contents`, `GET /contents/{id}`, `GET /taxonomies`, `GET
+//! /account`, `GET /account/avatar`, `GET /content-types`, `GET /settings`,
+//! `PUT /settings`, `GET /contents`, `POST /contents`, `GET /contents/{id}`,
+//! `GET /contents/{id}/media`, `GET /taxonomies`, `GET
 //! /taxonomies/{taxonomy}/terms`, `POST /wordcount`.
 //! The order they were ported in is the order a
 //! browser meets them: a screen asks for the site, then whether setup is needed,
@@ -100,6 +101,56 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/previews/{token}/{*path}"),
 ];
 
+/// The endpoints that answer without a session.
+///
+/// The description of the API is here because it is the same document for every
+/// server of this version and carries nothing about this one; the rest are how a
+/// caller gets a session in the first place.
+const PUBLIC: &[&str] = &[
+    "/openapi.json",
+    "/setup",
+    "/auth/session",
+    "/auth/login",
+    "/auth/logout",
+];
+
+/// [PUBLIC], and every doc comment above says why.
+fn is_public(path: &str) -> bool {
+    PUBLIC.contains(&path)
+}
+
+/// Whether this server asks for a session, and whether the caller has one.
+///
+/// It runs before the route is decided rather than after, because a caller who
+/// may not call anything has no business learning which endpoints exist -- which
+/// is why an unknown path and a real one are answered the same way here.
+///
+/// What is not here yet is the other half of the Go side's check: where the
+/// request came from. A browser sends `Sec-Fetch-Site` and `Origin`, and a
+/// cross-site request carrying a valid cookie has to be refused even though it
+/// carries one. That is recorded as an unverified assumption rather than
+/// guessed at.
+fn gate(
+    state: &crate::contents::State,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let account = state.account.as_ref()?;
+    if is_public(path) {
+        return None;
+    }
+    let signed = crate::auth::cookie(headers, crate::auth::COOKIE_NAME)
+        .and_then(|token| account.session(token, crate::auth::now()));
+    if signed.is_some() {
+        return None;
+    }
+    Some(fail(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "sign in to continue",
+    ))
+}
+
 /// The router for everything under [PREFIX] is not a router at all: paths are
 /// matched against the table by hand so that "no such endpoint" and "not that
 /// verb" stay different answers, which a fallback alone cannot do.
@@ -122,16 +173,11 @@ pub async fn handle(
         return crate::web::not_found();
     };
     let path = path.to_owned();
+    if let Some(refusal) = gate(&state, &path, &parts.headers) {
+        return refusal;
+    }
     let query = parts.uri.query().unwrap_or_default().to_owned();
-    answer(
-        state,
-        parts.method,
-        &path,
-        &query,
-        &parts.headers,
-        body,
-    )
-    .await
+    answer(state, parts.method, &path, &query, &parts.headers, body).await
 }
 
 async fn answer(
@@ -174,6 +220,14 @@ async fn answer(
             // it answers about is the caller, and the caller is the cookie.
             return crate::auth::get(&state, headers).await;
         }
+        if path == "/account" {
+            // The first of the two account reads: who is signed in, and what
+            // the menu offers them.
+            return crate::account::get(&state, headers).await;
+        }
+        if path == "/account/avatar" {
+            return crate::account::avatar(&state).await;
+        }
         if path == "/content-types" {
             return crate::content_types::get(&state).await;
         }
@@ -191,6 +245,9 @@ async fn answer(
         }
         if let Some(id) = capture("/contents/{id}", path) {
             return crate::contents::get(&state, &id).await;
+        }
+        if let Some(id) = capture("/contents/{id}/media", path) {
+            return crate::media::list(&state, &id).await;
         }
     }
 

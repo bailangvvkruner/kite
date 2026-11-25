@@ -215,6 +215,17 @@ go test -count=1 -run Parity -v ./internal/cli/
 63. **[S22] yaml.v3 写“看着像时间的字符串”不加引号**：`keepTypes` 保住的 `time.Time`（`timev` 显式 PLAIN）
     与“没保住、退化成 string”的同一段文本**写出来一模一样**。所以 Go 的类型保真在文件里不可观测，
     Rust 的 `Value::Stamp` 与普通文本等价也无妨——类型只对读模型/渲染有意义。
+64. **[S24] 反门是观测不到门的**：`--impl` 期间，父进程拥有的东西（会话门、跨站检查、错误形状）
+    在父进程那一侧永远验不到——它先拦了。要验子端口自己的行为只能**直连子实现**（`askRust()`）。
+    证据：把 Rust 的门改成恒放行，经过前端的对拍**全绿**；直连那一条立刻红。
+65. **[S23] 依赖操作系统的量必须实测**：`mime.TypeByExtension` 读注册表（Windows）或 `/etc/mime.types`（Linux），
+    `path.Join`、`filepath.Ext` 的边角也一样。先写一个 Go 探针把本机输出打出来，再照抄进 Rust；
+    按 RFC 或记忆写表，就是给“换一台机器就红”埋一颗雷（§7-57）。
+66. **[S23] 不要用 PowerShell 改源码**：`Set-Content -Encoding utf8` 带 BOM，
+    `(Get-Content -Raw) -replace …` 一过手就中（#59 已在两个会话里复发三次）。
+    能用 `edit` 工具改的就用 `edit`；非用 PowerShell 不可时，写完立刻 `ReadAllBytes` 看前三字节。
+67. **[S24] `cargo fmt` 不要再传 `--edition`**（cargo 1.100 已把 `--edition` 转给 rustfmt，再传就是
+    `Option 'edition' given more than once`）→ 直接 `rustfmt --edition 2024 <files>`。
 
 ---
 
@@ -1406,6 +1417,119 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
 
 ---
 
+## 5.19 S23:`GET /api/v1/contents/{id}/media` —— 第一条看**内容目录**而不是索引的读
+
+**验收 oracle**：两侧各一份项目，bundle 目录里放上要的/不要的东西，比 **status + 头 + body**；
+再比一份单文件条目（`{"bundle":false,"items":[]}`）与一个不存在的 id。
+文件：`internal/serve/media_parity_test.go`（2 测试）。
+
+### 为何它便宜：整条链不需要主题，也不需要写
+
+Go 的链是 `Site.Bundle(owner)` → `file.MediaDir(kind, locator)` → `build.BundleFiles(root, dir)` →`fs.Stat` 补 `Size`。
+三份逻辑全部只是“文件名与大小”，所以这是第一片能完全脱离渲染与写盘的读（与 S21a 的 `skim` 同一个道理）。
+
+### 刀一：`kite-site/src/bundle.rs`（~260 行 / 4 单测）
+
+- `File { name, path, size }`；`files(root, dir)`：`metadata` 不是目录 → 空表（Go 的 `fs.Stat` gone 就 skip）。
+- `walk` 递归按名排序（`entries` 先排序再下降），跳过：隐藏目录/隐藏文件、`.md` 源（`EqualFold`，所以 `README.MD` 也跳）、
+  子目录里有 `index.md` 的（那是别的条目的 bundle，不是这一份的文件）。
+- `type_of(name)`：**24 条 MIME 表**，查表前 `to_ascii_lowercase`（Go 在调用侧 `strings.ToLower(filepath.Ext(name))`）。
+- `paths.rs::media_dir(kind, locator) -> Option<String>` = `LayoutBundle && !is_markdown(locator)` 的那个三元式。
+
+### 刀二：MIME 表按**本机 Go 实测**镜像（不是按 RFC 猜）
+
+`mime.TypeByExtension` 在 Windows 上读注册表，所以它是一个**操作系统相关的函数**。探针实测（`D:/aaa/tmp/mimeprobe`）：
+`.woff`/`.woff2` → **空**（Windows 没有这项），`.csv` → `application/vnd.ms-excel`（Linux 上会是 `text/csv`）。
+Rust 表照本机结果写，`type` 为空时 `skip_serializing_if` 整格省掉——与 Go 的 `omitempty` 同形。
+**这是本迁移里第一处「契约依赖构建机器」的地方**（§7-57）。
+
+### 刀三：`kite-cli/src/media.rs`
+
+`list(state, id)`：`row_of` 查索引 → 找不到 kind 时答空 `MediaList`（`bundle:false`）→ 有 kind 就 `bundle::files`。
+`join()` 镜像 `path.Join`（6 条断言：空段、重复斜杠、`..` 不折回）。
+`contents::row_of` 从 `GET /contents/{id}` 里抽出来共用——两条路由的 404 是同一句话。
+
+### 反证（两次）
+
+1. 去掉 `|| is_markdown(&name)`（PowerShell 改的，**又带进 BOM**）→ 红：列表里多出 `index.md`。
+2. `out.sort_by(|a, b| a.0.cmp(&b.0))` 翻成 `b.0.cmp(&a.0)` → 红：`logo.SVG` 打头、整个顺序倒过来。
+
+改源码被 BOM 咬是**本会话第二次**（铁律 #59 复发），修法照旧：`ReadAllBytes` 看前三字节 `239,187,191` →
+`WriteAllText(…, UTF8Encoding($false))`。结论写进纪律：**能让 edit 工具改的就别用 PowerShell 改源码**。
+
+### 验证
+
+Go 整包绿 43.4s；`kite-site --lib` **138 passed**（+4）；`kite-cli --bins` **94**；clippy `-D warnings` 干净。
+
+---
+
+## 5.20 S24:`GET /api/v1/account` 与 `/account/avatar` —— 第一份“描述使用者”的答案，以及被它逼出来的第一道门
+
+**验收 oracle**：`internal/serve/account_parity_test.go`（2 测试）：
+① 无账号（开放 studio，`--write` 两种）→ 逐字节；② 账号 + 名字 + 图片（`auth.SetPassword`/`SaveProfile`/`SaveAvatar` 写到项目里）→ 
+匿名 401、签名后逐字节、图片的头与字节、删图后的 404；③ 环境账号（`KITE_ADMIN_USER` + `_PASSWORD_HASH`）→ `source:"environment"` 与 `editable:false`。
+
+### 刀一：账户读侧的形状
+
+`AccountInfo` 的字段序 = Go 的字段序（逐字节比）：`protected, user, source, editable, removable, profile_editable,
+min_password_length, profile, avatar, session`。四格是**算**出来的，不是读出来的：
+
+- `protected = account.is_some()`
+- `editable = profile_editable`，且 `Source::Environment` 恒 `false`（部署给的密码不能从界面改）
+- `profile_editable = writable`（`--write`）
+- `removable = editable && may_open`（`may_open` = `!reachable_from_elsewhere(addr)`，与 Go `guard.Loopback` 同规则）
+
+`session` 只有**签名者本人**才看得到，且 `expires_at` 是从 token 里读回来的那一刻（不是“现在 + 1 小时”），`remembered` 来自 claims 的 `r`。
+
+### 刀二：图片——地址、类型、字节
+
+- 地址 `/api/v1/account/avatar?v={sha256 前 6 字节 = 12 hex}`：图换了地址才会换，所以能 `immutable` 缓存一年。
+- 类型**按字节嗅探**（PNG 签名 / JPEG 三字节 / GIF87a|GIF89a / RIFF+WEBP），不看文件名；SVG 不在四种之内。
+- 404 是 `not_found` / `no picture has been chosen`；200 带 `ETag`、`Cache-Control: private, max-age=31536000, immutable`、
+  `x-content-type-options: nosniff`、`content-security-policy: default-src 'none'`。
+
+### 刀三：**这道对拍抓到的是一个真缺口——Rust 端口没有门**
+
+第一版测试断言“匿名的 `/account` 是 200 + `protected:true`”，结果**两边都是 401**：Go 的 `allow()`（`api.go` 的中间件）
+在路由之前就把未签名的人挡掉了。也就是说，`/account` 是**第一条只有签名者能读**的路由，而 Rust 侧一行门都没有。
+
+于是补了 `api::gate`：`state.account` 存在且路径不在 `PUBLIC`（`/openapi.json`、`/setup`、`/auth/session`、`/auth/login`、`/auth/logout`）
+→ 无有效 cookie 就 401 `unauthorized` / `sign in to continue`。位置在**路由之前**（与 Go 的 `allow` 同），因为“不让进”不该先告诉对方哪个端点存在。
+
+**它逼出的第二个教训：反门是观测不到门的。**前端的 Go 自己会拦，所以“经前端比 401”只验了 Go 的门。
+反证（把 gate 改成恒 `None`）**第一次是绿的**——这正好证明前端的门挡住了。改成 `askRust()`（直连子实现端口）之后反证才红：
+
+```
+the port behind the front answered an anonymous caller 200 {"protected":true,"user":"admin",…}
+```
+
+> 纪律：`--impl` 期间，**父进程拥有的东西（会话门、跨站检查、错误形状）在父进程那一侧永远验不到**；
+> 要验子端口自己的行为，只能绕开前端直连。
+
+### 反证（两次，都在直连之后）
+
+1. `gate` 恒放行 → 直连 401 变 200（上面的输出）。
+2. `version()` 从 `sum[..6]` 改成 `sum[..5]` → `avatar` 地址 12 hex 变 10 hex，`sameAnswer` 红（`…?v=e94797aa98f3` vs `…?v=e94797aa98`）。
+
+### 顺手闭掉的旧尾巴
+
+§7-24 说“Rust 没验过 `remember`”：本轮用 `guard.SignIn(…, remember=true)` 真签一次，`remembered:true` 两侧逐字节相同，
+所以 `Claims.r` 的解析已经验过（**铸造**仍未搬：`POST /auth/login` 还在 Go）。
+
+### 验证
+
+- Go：`go test ./internal/serve/ -count=1` **整包绿 35.4s**；`go vet` 干净；新文件 `gofmt` 干净。
+- Rust：`kite-cli --bins` **97 passed**（+3）；`kite-site --lib` 138；clippy `-D warnings` 干净。
+- `rustfmt -- --edition 2024` 报 `Option 'edition' given more than once` → 继续用 `rustfmt --edition 2024 <files>`。
+
+### 仍未搬（下一片）
+
+`PUT /account/profile`、`GET|PUT|DELETE /account/avatar` 的写面、`PUT|DELETE /account/credentials`、
+`DELETE /account/sessions`——它们是**第一条要改密码的写路径**（argon2id 铸盐 + session 轮换），比 `/account` 读贵一档。
+再往后是 `DELETE /contents/{id}`（trash+restore）与 `POST /contents/{id}/media`（32 MiB 上传）。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1506,6 +1630,13 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
 | D94 | 11-25 | **`settle` 的 holder 排除自身 id**（Go `takenSlugs(located, item.ID)` 的直接镜像） | 不修则“改标题不搬家”的第二次整表单保存会漂 slug——而这是普通用户点击最多的路径 |
 | D95 | 11-25 | **`update_parity_test.go` 的 fixture id 用 `…YZF00`**（铁律 #60） | `newProject` 的内置 id 段占了 `…YZ900/901/950/951/000/B00`，撞了就是 Go 侧 500，报错长得像 Rust 的错 |
 | D96 | 11-25 | **drain 过的值要在“每侧对自己负责”那一层再钉一次**（`stampOf`） | drain 是为了容时间抖动，不是为了宽恕“没动”；不补这一钉，`updated_at` 不写也能绿（铁律 #62） |
+| D97 | 11-25 | **媒体清单的 MIME 表以本机 Go 实测为准**，不以 RFC 为准（`.woff`/`.woff2` 空、`.csv` 是 `application/vnd.ms-excel`） | `mime.TypeByExtension` 读的是操作系统的注册表：写一份“正确”的表就等于在两个 OS 上各自分叉一次（§7-57） |
+| D98 | 11-25 | **`bundle.rs` 只有“文件名 + 大小”，不读文件内容** | 清单是给上传/删除界面用的，不是给读者用的；把字节读进来会让一条列表请求变成整个目录的 IO |
+| D99 | 11-25 | **`contents::row_of` 抽出来共用**（`GET /contents/{id}` 与 `/media`），且返回 `Box<Response>`（铁律 #56 延伸） | 两条路由的 404 是同一句话；而 `Response` 进 `Err` 过不了 clippy `result_large_err` |
+| D100 | 11-25 | **会话门（`api::gate`）搬到 Rust 侧**，位置在路由之前，`PUBLIC` 之外一律 401 | 它是“谁能问”而不是“问什么”；子实现自己暴露端口那天（D29 的将来）不能靠前端代它值班 |
+| D101 | 11-25 | **`AccountInfo` 的四个布尔值是算的**（`protected`/`editable`/`profile_editable`/`removable`），且 `may_open` 由 `serve` 算好传进 `State::open` | 它们必须来自同一份“这个服务器是什么”，而不是三个函数各自回答一个；`may_open` 写在 `serve` 里才能与 Go 的 `guard.Loopback` 共用同一份地址规则 |
+| D102 | 11-25 | **图片地址 = `?v=` + sha256 前 6 字节的 hex（12 字符）**，类型按字节嗅探（四种），不按文件名 | 内容哈希是 `immutable` 缓存成立的前提；嗅探与 Go 的 `http.DetectContentType` 在四类边界上的差已记在 §7-58 |
+| D103 | 11-25 | **`Source` 是枚举**（`File` / `Environment`），不是 Go 那样的字符串 | 同一个概念只有两个值，枚举让“忘了一个分支”变成编译错；字符串形状只在 `wire` 边界上写一次 |
 
 ---
 
@@ -1516,9 +1647,10 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
    API 覆盖到「路由存在性」（S7）+ **十条读 + 两条写**逐字节（S12 `GET /contents/{id}`、S13 `GET /contents`、
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
    S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法、
-   S21b `POST /wordcount`、S21 `POST /contents`、S22 `PUT /contents/{id}`）。写路径的对拍比读多一层：
+   S21b `POST /wordcount`、S21 `POST /contents`、S22 `PUT /contents/{id}`、S23 `GET /contents/{id}/media`、
+   S24 `GET /account` 与 `GET /account/avatar`）。写路径的对拍比读多一层：
    比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。剩下的单位仍是屏幕：编辑器一屏
-   （`DELETE /contents`、`/contents/{id}/restore`、`/contents/{id}/media`）、`/account`、`/publish`，
+   （`DELETE /contents`、`/contents/{id}/restore`、`POST /contents/{id}/media`）、`/account` 的写面、`/publish`，
    然后是认证写面（`POST /auth/login`、`POST /setup`）、`/preview`、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -1542,10 +1674,11 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
    理由：读它的正确形状是「保注释的往返编辑」（`toml_edit`），而读只有一半的 TOML 会在写回时丢掉用户的注释。
    所以 TOML 与写一起做，不单独做读。**S21 补充：`POST /contents` 永远落在空 locator 上（`settle` 只挑没人占的名字），
    今天碰不到已存在的 TOML 文件；`PUT /contents/{id}` 一搬就会碰到——那是下一个必须先确认的事。**
-13. **Rust 的 `serve` 能验会话，但还签不出会话**（S12 提出，S14/S15 两次更新）：
+13. **Rust 的 `serve` 能验会话，但还签不出会话**（S12 提出，S14/S15/S24 三次更新）：
    S15 之后它认得 `.kite/secrets/account.json` 与 `KITE_ADMIN_*`，能验 cookie 的 HMAC、过期、账号绑定；
-   但 `POST /auth/login`、`POST /setup`、`kite auth set-password` 一行没搬，也还没有「未登录就拦住」的门
-   （`publicPaths` 中间件在 Go 手里）。所以 `--impl=rust` 时门是 Go 的，它的端口仍然**不能**直接暴露（D29 照旧）。
+   **S24 补了门**（`api::gate`，D100）：有账号时除 `/auth/*`、`/setup`、`/openapi.json` 之外一律要会话，答案是 401。
+   仍缺两样：`POST /auth/login`、`POST /setup`、`kite auth set-password` 一行没搬（验得了会话、**签不出**会话），
+   以及门的另一半——跨站检查（§7-59）。所以它的端口仍然**不能**直接暴露（D29 照旧）。
 14. ~~`GET /contents` 列表还没搬~~ → **已搬（S13）**。三问的答案：`Text` 是 **SQL LIKE** 不是 FTS5；
     term 匹配走 `TermSlug`（ASCII 折小写、空格/斜杠/制表符 → 一个 `-`）；游标**双向兼容**已由 `TestTheRustApiContinuesAGoCursor` 守着。
     下一片是 **`/site`**（浏览器套件的门），顺序与 D18 一致：它需要的计数/问题列表已经在 read model 里。
@@ -1556,6 +1689,8 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
     证据只能从 `test-results/*/trace.zip` 里的 `*.network` 读：过滤 `status >= 400`，那一行就是下一扇门。
     纪律：**红数不动不代表这一片没进展**；每次搬完先读那一个请求，再谈归因。
     → S15 后是 **16 红 / 2 绿**（第一次有屏幕转绿），且下一道不再是单条：一屏并行问五条读。
+    → S22 后是 **13 红 / 5 绿**，trace 里剩下三条 501 是 `GET /account`、`GET /publish`、`GET /contents/{id}/media`；
+    S23/S24 把其中两条答了（`/media`、`/account`），`/publish`（Publisher + git）是剩下那一扇门。
 17. **Rust 的 `/contents` 对 malformed `meta_json` 不报错**：Go 的 `metajson.Unmarshal` 失败会让整页 500，
     Rust 只是读不到 `pinned`。索引器写的一定是合法 JSON，所以今天不构成差异，但它是一条**已知的不对称**。
 18. **`/site` 的两格在 Rust 恒空**（D31）：`problems` 与 `latest`/`latest_url`/`container`。
@@ -1571,8 +1706,9 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
     CI（UTC）上会退化成 `Z`，那一路**没实测**。`chrono::Local` 与 Go 在 Windows 上读时区的方式只在一个偏移上比过。
 23. **`parse_phc` 比 Go 略严**：Go 用 `fmt.Sscanf`，`v=19x` / `m=65536x` 之类带尾巴的数它能过，Rust 的 `parse()` 不行。
     只会**多拒**一个我们自己写的文件，今天不可能发生；但若拿一个手改过的账号文件去试，两边会一个开机一个不开。
-24. **会话只验了「签名/过期/用户」，没验 `nonce` 与 `remember`**：Go 的 claims 里还有 `n`/`r`，`/auth/session` 不用它们，
-    所以 Rust 直接忽略。但搬 `/auth/login` 时必须把两个字段**铸造**出来（并且逐字节同形），否则 Go 的 `Parse` 在别的路线上就会对不上。
+24. **会话只验了「签名/过期/用户」，`nonce` 与 `remember` 未验** → **S24 把 `r` 验了**（`guard.SignIn(…, remember=true)`
+    真签一次，`remembered:true` 两侧逐字节相同）。仍未验的是 `n`（nonce）：搬 `/auth/login` 时必须把它也**铸造**出来
+    （逐字节同形），否则 Go 的 `Parse` 在别的路线上就对不上。
 25. ~~`content.types[].fields` 两边形状不一致~~ → **已销（S17）**：`schema::Schema` 建好，dump 升 v2 并把它渲染进去，
     两侧对拍绿。顺手解决了它下面那颗雷：空的 `default`、`required: false`、`showIf` 的形状现在都有对拍盯着。
 26. ~~`/wordcount` 与 `/taxonomies/{t}/terms` 以前不在清单里~~ → **`/terms` 已搬（S19）**；盯住的两条全链成立：
@@ -1690,3 +1826,15 @@ file 里该键是裸标量 (doc.bare)  且  yaml_timestamp(旧文本) == 送来�
     所以一个已经有 TOML front matter 的文件在 Rust 侧会变成 `scan::Problem`（被跳过、列表里不见），
     而 `PUT` 会 500；Go 两边都正常（`tomlFront`，但不能编辑嵌套键）。**Rust 独自开门之前必须补**：
     读用 `toml_edit`（保注释）、写只编辑顶层键，并逐字镜像 `nested keys in TOML are not edited`。
+57. **媒体清单的 `type` 依赖构建机器**（S23，D97）：`mime.TypeByExtension` 在 Windows 读注册表、在 Linux 读 `/etc/mime.types`，
+    所以同一份 `.csv` 在 CI（Linux）上会答 `text/csv`、在本机答 `application/vnd.ms-excel`；`.woff` 在本机为空（`type` 整格省掉）、
+    Linux 上有值。**这是本迁移第一处“契约取决于操作系统”**：要么两边都改成内建表（那就动了 Go 的契约），
+    要么接受对拍只在同一台机器上成立（写进 CI 前必须拍）。
+58. **头像嗅探与 Go 的 `http.DetectContentType` 只在四类边界上验过**（S24）：Rust 看 PNG 八字节签名、JPEG 三字节
+    `\xff\xd8\xff`、GIF `GIF87a`/`GIF89a`、RIFF 加第 8–11 字节 `WEBP`；Go 用的是标准库那张表。语料里只有一个真 PNG，
+    另三种图与三种拒（SVG、WAVE、截断）只在 Rust 单测里，**没有与 Go 对拍过**：一个只有两字节前缀的 `jpeg`、
+    或 `RIFF` 后长度不够的文件，两边可能一个 200 一个 415。接 `PUT /account/avatar`（上传面）时补。
+59. **跨站检查（CSRF）没搬**（S24）：Go 的 `guard.CheckOrigin` 跑在门之前，靠 `Sec-Fetch-Site`，没有时比 `Origin` 与 `Host`，
+    两者都无（curl）则放行。Rust 侧今天**什么都不查**：一个带 `Origin: https://evil.example` 的写请求，Go 回 403
+    `cross_origin`、Rust 会照做。`--impl` 期间前端挡着所以看不出来（与 D100 同一个道理），
+    **但 Rust 自己暴露端口之前必须补**；而且它是写路径（S20/S21/S22）已经存在的不对称，不只 `/account`。

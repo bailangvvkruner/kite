@@ -6,6 +6,7 @@
 //! renderer nor the index, and because every later slice is defined in terms of
 //! the values it resolves.
 
+pub mod bundle;
 pub mod codec;
 pub mod config;
 pub mod dump;

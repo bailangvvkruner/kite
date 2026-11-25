@@ -56,7 +56,8 @@ impl Serve {
         // The project is read before the handshake, not after: a parent that
         // was told "serving" should not then discover this binary cannot open
         // the very project it was started in.
-        let state = crate::contents::State::open(&std::env::current_dir()?, self.write).await?;
+        let may_open = !reachable_from_elsewhere(&self.addr);
+        let state = crate::contents::State::open(&std::env::current_dir()?, self.write, may_open).await?;
         // One line, and early: whatever starts this from a test or a script has
         // to be able to find the port that was picked.
         println!("serving http://{local}");

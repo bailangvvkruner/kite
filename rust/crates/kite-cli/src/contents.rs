@@ -36,11 +36,17 @@ pub struct State {
     /// every browser anyway, and a server that re-read the file per request
     /// would answer differently halfway through one session.
     pub account: Option<Account>,
+    /// Whether this server may be left with no password at all.
+    ///
+    /// It may only where nothing else can reach it, which is the same question
+    /// the Go side asks before it decides whether one is needed: the studio
+    /// either offers to take a password away or does not draw the button.
+    pub may_open: bool,
 }
 
 impl State {
     /// Opens the project this server was started in.
-    pub async fn open(root: &std::path::Path, writable: bool) -> anyhow::Result<Arc<Self>> {
+    pub async fn open(root: &std::path::Path, writable: bool, may_open: bool) -> anyhow::Result<Arc<Self>> {
         let project = Live::open(root)?;
         let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
         let account = crate::auth::open(root)?;
@@ -49,6 +55,7 @@ impl State {
             index,
             writable,
             account,
+            may_open,
         }))
     }
 
@@ -160,18 +167,9 @@ pub async fn list(state: &State, raw_query: &str) -> Response {
 
 /// `GET /api/v1/contents/{id}`.
 pub async fn get(state: &State, id: &str) -> Response {
-    let row = match state.index.get(id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            // The Go side wraps the sentinel with the id it looked for, and a
-            // client shows that sentence, so it travels as written.
-            return api::fail(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                &format!("content: not found: {id}"),
-            );
-        }
-        Err(err) => return internal(err),
+    let row = match row_of(state, id).await {
+        Ok(row) => row,
+        Err(refusal) => return *refusal,
     };
     let terms = match state.index.terms(id).await {
         Ok(terms) => terms,
@@ -191,6 +189,24 @@ pub async fn get(state: &State, id: &str) -> Response {
             Err(err) => internal(err.into()),
         },
         Err(err) => internal(err.into()),
+    }
+}
+
+/// The row an id names, or the answer that says there is none.
+///
+/// Two routes need this -- one item, and the files it keeps -- and both must
+/// refuse an unknown id in the same words, so the sentence lives once. The Go
+/// side wraps its sentinel with the id it looked for, and a client shows that
+/// sentence, so it travels as written.
+pub async fn row_of(state: &State, id: &str) -> Result<crate::db::Row, Box<Response>> {
+    match state.index.get(id).await {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(Box::new(api::fail(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("content: not found: {id}"),
+        ))),
+        Err(err) => Err(Box::new(internal(err))),
     }
 }
 
