@@ -99,7 +99,7 @@ pub async fn read(body: Body) -> Result<Draft, Refusal> {
 ///
 /// Go's messages name the field and the type and no position, because the
 /// position of the fault is not what a client can act on: the sentence is.
-fn without_position(err: &serde_json::Error) -> String {
+pub(crate) fn without_position(err: &serde_json::Error) -> String {
     let text = err.to_string();
     match text.find(" at line ") {
         Some(at) => text[..at].to_owned(),

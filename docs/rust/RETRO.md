@@ -1609,4 +1609,59 @@ Go 侧 `cmd.Stdin` 为 nil 时子进程拿到的是空设备，Rust 不给就是
 
 
 
+## S29：`POST /publish`——一个按钮两段路，和三处“测试自己错”
+
+**这一轮干了什么**：`POST /publish` 与 `POST /publish/preflight` 搬完（`publish/` 五文件），
+4 条对拍，`publish.spec.ts` **1/1**（hook 拒绕 → “Publish without the hooks” → Published），
+服务对拍 **63 条全绿**，`kite-cli --bins` **117 passed**。
+
+**真正花时间的不是 commit/push，是“一个端点两个 200”**：`preflight` 与 `publish` 都答 200，
+而它们的体不是同一张表。这一轮三次红全部出在测试对“200”的假设上，一次也不在实现里：
+
+1. 共享 helper 见到 200 就断言“体里有 40 位 commit” → preflight 红；
+2. 两个 fixture 的 commit 哈希永远不同（父提交不同）→ 同一套断言在 publish 上也红；
+3. `git status --porcelain` 除了作者的改动还看见 `.kite/`（服务器自己的锁与 secrets）→
+   “发布后工作树干净”在**两边都对**的情况下红。
+
+三次红长得一模一样（“Rust 与 Go 答得不一样”），而三次都不是实现的问题。**这就是铁律 #21 的第四次复发**：
+对拍红了先怀疑测试自己。有用的问法是“这条断言在 Go 侧自己身上成立吗”，而不是“Rust 哪里写错了”。
+
+**`skip_hooks` 的写法值得记一笔**：直觉是“加 `--no-verify`”，但那样仍然用真实 index，
+作者暂存的东西会被卷进这次提交。`escape.go` 用临时 index + `commit-tree` + CAS `update-ref`，
+拿到的是三件事：一个 hook 都不跑、clean filter/LFS 照跑、作者的 index 一格不动。
+搬的时候没有“简化”成 `--no-verify`——那正是铁律 #15 的反面：**Rust 可以换写法，但不能换语义**。
+
+**判断错的地方**：
+
+1. 先按“`/publish` 是高风险的，先把能对拍的部分做完”把 `apply` 放到最后，结果发现 `plan` 与 `apply`
+   共用同一份检查，分着写会得到两套拒绝文案。最后按 Go 包自己的接缝切（`state`/`plan`/`apply`/`wire`/`git`），
+   而不是按“读写”切。
+2. 以为 hook 拒绝的分支要自己拼 git 的 stderr。实际上 `hook_said` 只需要“第一条非空、且不以 `warning: `/`hint: ` 开头的行”，
+   而 Go 的 `commit` 失败文案里那一段就是它——照抄比重新分类简单也更准。
+3. 对拍第一版把 `"commit"` 也放进比较，理由是对的（“两边都该有一个哈希”），做法是错的（值不会相同）。
+   正确做法是**形状与值分开**：blank 掉值，单独正则 `[0-9a-f]{40}`。这条对任何“派生自时钟/历史的值”都适用。
+
+**未验证的假设**
+
+- **git 的 30s / 5min 超时仍然是 Go 的**：Rust 的 `run()` 自己轮询 `try_wait` 并 kill，
+  但“一个 10 万文件的仓库上 `git add` 要多久”没量过（§5.24 留的同一个坑）。
+- **`GIT_INDEX_FILE` 指向 `.git/kite-publish.index` 时，别人的 `git status` 会不会看见它**：
+  只看 `.idx` 文件名不在 `.git/` 根下的跟踪清单里，但“作者终端里正在跑 `git status`”这一瞬没实测过。
+- **非快进 push 的分类**：`non-fast-forward`/`fetch first`/`rejected` → `remote_moved` 只在一条 fixture 上验过；
+  GitHub 的 `protected branch hook declined` 之类没验（§7-66 的 `remoteChange` 也没搬）。
+- **hook 拒绝时 stderr 的语言**：靠 `LANGUAGE=en` 与文本匹配取那一行；一个自己输出多行的 hook（带 `hint:` 字样）
+  可能会被切错——对拍里只有一行。
+
+**地雷**
+
+- **同一个端点两种 200，测试必须先分辨形状再断言**（铁律 #79）：`"pushed"` 是“做完了”的标记，不是状态码。
+- **commit 哈希不能跨仓库比**（铁律 #80）：它包含父提交与时刻，两个 fixture 永远不同。
+- **`git status` 会看见服务器自己的目录**（铁律 #81）：断言限定路径，否则验的是 harness。
+- **`update-ref` 的 CAS 不是可选项**：没它，作者在终端里提交一次就会被这次发布静默覆盖。
+- **scratch index 的清理必须在 `Drop` 里**：早退路径（hook 拒、write-tree 失败）不删 `.idx`，
+  下一次发布会读到上一个仓库的树。
+
+
+
+
 

@@ -262,6 +262,15 @@ async fn answer(
         return crate::wordcount::post(&state, body).await;
     }
 
+    // A publish is a write in two halves: what it would do, and doing it. Both
+    // are asked in one request each, and both look before they act.
+    if method == Method::POST && path == "/publish/preflight" {
+        return crate::publish::preflight(&state, body).await;
+    }
+    if method == Method::POST && path == "/publish" {
+        return crate::publish::post(&state, body).await;
+    }
+
     // The first write, and the shape every write that follows keeps: the same
     // `If-Match` requirement and the same refusal for a deployment started
     // without `--write`.

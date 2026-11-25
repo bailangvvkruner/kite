@@ -20,13 +20,14 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.24（S28）与 §7。
-> 一句话现状（S28 结束）：`--impl=rust` 下 API 已逐字节搬到“除了认证/发布写面/插件之外的绝大部分”：
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.25（S29）与 §7。
+> 一句话现状（S29 结束）：`--impl=rust` 下 API 已逐字节搬到“除了认证、`/apps`、`/publish/push` 与插件之外的绝大部分”：
 > 十三条读（`/setup` `/site` `/auth/session` `/account` `/account/avatar` `/content-types` `/publish` `/settings` `/taxonomies*`
-> `/contents` `/contents/{id}` `/contents/{id}/media`）+ 六条写（`POST /contents` `PUT /settings` `PUT /contents/{id}`
-> `DELETE /contents/{id}` `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media`）+ `POST /wordcount`；
-> 服务对拍 59 条全绿（`go test ./internal/serve/ -run TestTheRust`），e2e（`--workers=1`）：`list.spec.ts` 2/2、`editor.spec.ts` 9/9。
-> 下一步就是 `POST /publish`（解锁 `publish.spec.ts` 与“Publish without the hooks”），然后 `/apps` ×2、`PUT /account/credentials`。
+> `/contents` `/contents/{id}` `/contents/{id}/media`）+ 十条写（`POST /contents` `PUT /settings` `PUT /contents/{id}`
+> `DELETE /contents/{id}` `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
+> `POST /publish/preflight` `POST /publish`）；服务对拍 63 条全绿（`go test ./internal/serve/ -run TestTheRust`），
+> e2e（`--workers=1`）：`list.spec.ts` 2/2、`editor.spec.ts` 9/9、`publish.spec.ts` 1/1。
+> 下一步：`/apps` ×2、`PUT /account/credentials`，然后 `POST /publish/push`（§7-66）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -262,6 +263,15 @@ go test -count=1 -run Parity -v ./internal/cli/
     带 7 位小数（`…T02:26:15.9695947Z`），而 `drained` 里的 `instantText` 只认整秒、且替换后长度不同——
     塞进去会让**所有**既有对拍跟着改。在 publish 的测试里单独 `regexp` 把 `"checked_at":"…"` 换掉，
     再单独断言它是个 `time.RFC3339Nano` 能解析的时刻（“形状是契约，值不是”）。
+79. **[S29] 一条路由有两种 200 时，对拍 helper 要按形状分辨**：`POST /publish/preflight` 与 `POST /publish`
+    都是 200，但只有后者体里有 `"commit"`。共享 helper 若见 200 就断言“有 40 位哈希”，preflight 会红得像实现错。
+    分辨靠体里那个只属于“做完了”的键（`"pushed"`），不靠状态码。
+80. **[S29] 两个仓库永远不会有同一个 commit 哈希**：父提交、树、消息、时刻都参与哈希，而两个 fixture 是先后建的。
+    对拍里 `"commit"` 要与 `"at"` 一样整字段 blank，再单独断言形状是 `[0-9a-f]{40}`。
+    推广：**凡是从 git 自己的时钟/历史算出来的值，都不能跨两个仓库比。**
+81. **[S29] `git status --porcelain` 会看见服务器自己建的目录**（`.kite/` 里的锁与 secrets 是未跟踪项）：
+    于是“发布后工作树干净”在**两侧都对**的情况下红。断言要限定路径（`status --porcelain -- content`），
+    否则验的是 harness 不是功能。
 
 ---
 
@@ -287,7 +297,7 @@ rust/
       src/wordcount.rs       `POST /wordcount`：一份未落盘的草稿有多少词（skim 数正文，D66/§7-48）
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
       src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
-      src/publish.rs         `GET /publish`：跑 git 二进制问仓库（脏列表 / 分支 / upstream / ahead-behind），deployed 恒 not_applicable（§7-65）
+      src/publish/           publish/ 目录模块：`state`（六步递进）/ `plan`（看）/ `apply`（做）/ `wire`（请求体与三种 409）/ `git`（runner）；`GET /publish` 与 `POST /publish`（`/publish/push` 未搬，§7-66；`deployed` 恒 not_applicable，§7-65）
       src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind / count_terms、where/order/cursor 子句
       src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
       src/release.rs         这个站点用哪个 Kite 构建：kite.lock 的 pin、kitew 脚本、deploy.yml、版本号规则
@@ -1744,6 +1754,77 @@ Rust:`kite-cli --bins` 103 passed,clippy `-D warnings` 干净;服务对拍 59 �
 
 ---
 
+## 5.25 S29:`POST /publish`——"看"和"做"在同一个请求里,409 有三种
+
+**为什么是它**:`publish.spec.ts` 是 e2e 清单里最后一条"用户按下一个按钮、仓库真的动了"的屏幕。
+S28 搬完 `GET /publish` 之后 `canPublish` 亮了、Ship button 在,按下去打的却是 501。
+
+**它不是两个端点,是一个端点的两段**(与 `POST /publish/preflight` 共用同一份 `plan()`):
+
+1. `available()` 假 → `git_missing`;`rev-parse --git-dir` 失败 → `not_a_repository`;
+2. `--show-superproject-working-tree` 有输出 → `submodule`;`symbolic-ref -q HEAD` 失败 → `detached_head`;
+3. `IN_FLIGHT` 五个标记(`MERGE_HEAD`/`REBASE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`/`BISECT_LOG`)→ `operation_in_flight`;
+4. `check_paths`:路径必须在项目里(`../`、绝对路径 → `git_failed`,"refusing to publish a path outside the project: …"),
+   再按 porcelain 算**要提交的路径**;一个都没有 → `nothing_to_publish`;
+5. `diff --name-only --cached` 非空 → **warn** `staged_elsewhere`(作者暂存的东西会跟着这次提交走,他得先知道);
+6. `check_lfs`(属性表里有 `filter=lfs` 而 `lfs version` 不认识 → `lfs_missing`)、
+   `check_sizes`(>100MB 拒、>50MB warn)、`check_remote`(没有 remote → warn `no_remote` 且不 push;
+   behind>0 → warn `remote_moved`,**不 fetch**,看的只是本地那份 remote-tracking 分支)。
+
+**三种 409 是三种不同的话**(D112):`publish_refused`(problems,`message` = 第一条的 `detail`)、
+`publish_needs_confirmation`(有 warnings 且没 `force`)、`publish_failed`(`apply` 回来时带着 plan + 那一刻的
+`done` + `problem`)。体形是 `{error:{code,message},plan?,done?,problem?}`,**不是** `api::fail` 的
+`{error:{code,message,field?}}`——所以走 `api::succeed_with(CONFLICT, Refused)`;共用的是 `go_escape` 与尾换行,不共用形状。
+
+**`skip_hooks` 不是 `--no-verify`**(D111):`git commit --no-verify` 只跳过 `pre-commit`/`commit-msg`,
+它仍然用**真实 index**——作者暂存的东西会被卷进这次提交,而这次提交的语义是"只提交我点名的那些路径"。
+所以照 `escape.go`:`GIT_INDEX_FILE=<gitdir>/kite-publish.index`(`Scratch` 的 Drop 删 index 与 `.lock`)→
+`read-tree <old>`|`read-tree --empty`(unborn 分支)→ `add -- <paths>`(clean filter 与 LFS 照跑)→ `write-tree` →
+`commit-tree <tree> -F - -p <old>`(**消息走 stdin**,不落临时文件)→ `update-ref -m "kite: publish" <ref> <made> <old>`
+(**CAS**:失败 = 期间有人在终端里提交过 → `git_failed` "{branch} moved while the publish was being committed")→
+最后才把真实 index 里那几个路径 `update-index --add --remove --` 跟上(失败回滚 ref)。
+一个 hook 都不跑,而作者的 index 一格不动。
+
+**锁与重试**:`.kite/publish.lock`(O_EXCL,写 pid + 时刻,`Drop` 删);陈旧锁**只报不删**
+(`locked`,fix "wait for it to finish. If nothing is running, remove .kite/publish.lock yourself.")。
+`commit` 那条路还要和作者终端里的 git 抢 index 锁:5 次、50ms 起步的抖动退避,判定看 `<gitdir>/index.lock`
+在不在,**不看 git 的措辞**(它不保证稳定)。失败时把 `add --intent-to-add` 留下的条目 `forget` 回去。
+
+**hook 拒绝的文案是拼出来的**:`commit` 失败后若 `<gitdir>/hooks/<name>` 存在(三个会拒绝一次提交的 hook:
+`pre-commit`/`prepare-commit-msg`/`commit-msg`;Windows 上没有可执行位,存在就算;多个用 " or " 连),答案是 `hook_refused`,
+"the repository's pre-commit hook refused: <hook 自己说的那一行>"——那一行走 stderr 里取**第一条非空、
+且不以 `warning: `/`hint: ` 开头**的行(git 自己的行尾/换行提示会先于 hook 的输出)。这句话会原样出现在
+studio 的对话框里(下一格的按钮是 "Publish without the hooks"),所以它是契约,不是日志。
+
+**Rust 写法**(铁律 #15):`Git` 是 `Clone` + `with(env)` 的组合(Go 那边是 `literal()` 派生一个新 runner);
+`saying(args, stdin)` 单独一条"要读 stdout 的命令"(read-tree / write-tree / commit-tree);
+`commit_without_hooks` 的清理交给 `Scratch` 的 `Drop`;`Plan.paths: Option<Vec<String>>`——
+`null`(没点名)与 `[]`(点了零个)是两种答案,`carried()` 统一消费。
+
+**这一轮判断错的三处,全在测试里**:
+
+1. **plan 与 finished publish 都是 200**:共享 helper 见到 200 就断言"有 40 位 commit",于是 preflight 红得
+   像实现错。helper 得**按形状分辨**(体里有 `"pushed"` 才是做完的那一种)——铁律 #79。
+2. **两个仓库永远不会有同一个 commit 哈希**:父提交、树、消息、时刻都参与哈希,而两个 fixture 是先后建的。
+   `"commit"` 与 `"at"` 一样要 blank,再单独断言形状是 `[0-9a-f]{40}`——铁律 #80。
+3. **`git status --porcelain` 会看见 `.kite/`**:服务器自己建的目录(锁、secrets)是未跟踪项,
+   于是"发布后工作树干净"这条断言在**两侧都对**的情况下红。断言要限定路径(`-- content`),
+   否则验的是 harness 不是功能——铁律 #81。
+
+**验证**:`publish_write_parity_test.go` 四条——计划(整份 body,`push` 两种)/ 提交并推送(HEAD 动了、
+`log -1 --format=%s` == `publish: post-00`、`show HEAD:<file>` == 磁盘上的正文、porcelain 干净、
+`remoteHead == HEAD`)/ hook 拒绝(409 逐字节,含 `hook_refused` 与 hook 自己那句话;HEAD 不动、脏仍在;
+随后 `force`+`skip_hooks` 成功且两侧文件相同)/ 暂存警告(409 `staged_elsewhere` → 确认后提交、`pushed:false`)。
+`kite-cli --bins` **117 passed**,clippy `-D warnings` 干净;服务对拍 **63 条全绿**;e2e `publish.spec.ts` **1/1**
+(hook 对话框 → "Publish without the hooks" → Published)。全量 e2e 里**由 Rust 归因**的红从 4 条降到 3 条
+(`/apps` ×2、`PUT /account/credentials` ×1);`github.spec.ts` 那条在 Go 上也红(点击目标反复重挂),与本迁移无关。
+
+**已知缺口(§7-66)**:`POST /publish/push` 一行没搬——`remote.go::Push` 的 `NothingToPush` 判定、
+`remoteChange`(把 remote 这次进出的提交与 diff 报给作者,`shownCommits=20`、`diffLimit=64<<10`)、
+`rebase` 的 `replay()`(scratch index 重建树)是独立一片。`deployed` 仍恒 `not_applicable`(§7-65)。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1857,6 +1938,10 @@ Rust:`kite-cli --bins` 103 passed,clippy `-D warnings` 干净;服务对拍 59 �
 | D107 | 11-26 | **上传只落盘，元数据清除先立字段**（`location_removed` 恒 false） | `img.WithoutLocation`（JPEG/PNG/WEBP/HEIF 的 EXIF/XMP 定位清除）是 941 行独立逻辑；塞进这一刀会让“存储”与“隐私处理”两个失败模式绑在一起。缺口进 §7-63，独自开门前补 |
 | D108 | 11-26 | **`GET /publish` 只做仓库半边，`deployed` 恒 `not_applicable`** | 部署那半边要 GitHub API（额度、缓存、暂停）+ 站点 build stamp（10s 超时、绕缓存、按 head 包含关系判定）= 自带状态机的独立切片；先让 `canPublish` 与 Ship button 亮起来，缺口进 §7-65。前端文案 `publish.deployedUnknown` 正好是“your host does not report this”，留白不撒谎 |
 | D109 | 11-26 | **对拍里的 git 仓库一律用 `git -c user.name/email/commit.gpgsign=false` 建** | 跑测试那台机器的全局 git 配置不是被测对象：一个 `commit.gpgsign` 会让 `git commit` 等钥匙，一个 `init.defaultBranch` 会让分支名随机器变。全部写在命令行上，两侧与作者环境都无关 |
+| D110 | 11-26 | **`publish.rs` 拆成目录模块** `publish/{git,state,plan,apply,wire}.rs`，按 Go 包自己的接缝切 | 五件事的失败模式互不相干（问仓库 / 看 / 做 / 说 / 跑 git）；一个两千行的文件会让“改一句拒绕文案”与“改 CAS”落在同一个 diff 里。`Git` 用 `Clone` + `with(env)`，不照搬 Go 的 `literal()` 派生 |
+| D111 | 11-26 | **`skip_hooks` = scratch index + `commit-tree` + CAS `update-ref`**，不是 `--no-verify` | `--no-verify` 仍然用真实 index：作者暂存的东西会被卷进来，而这次提交的语义是“只提交点名的路径”。scratch index 让 clean filter/LFS 照跑、一个 hook 都不跑、作者的 index 一格不动（Go `escape.go` 的语义） |
+| D112 | 11-26 | **409 的体形是 `{error,plan?,done?,problem?}`**，走 `api::succeed_with(CONFLICT, Refused)`，不走 `api::fail` | 三种拒绕（`publish_refused` / `needs_confirmation` / `failed`）带的东西不一样，而 `fail` 的体只能装一句话。共用 `go_escape` 与尾换行，不共用形状 |
+| D113 | 11-26 | **`asked()` 的检查序 = Go**：publisher 非 git → 501 `read_only`；`!writable` → 405；解码；ids 解析（404 由 `contents::row_of` 出）；paths 空 → 400 field `ids` | 顺序决定“一个只读服务器收到坏 body”答什么，而这些都是作者能看见的：501 说“这个站没有发布器”，405 说“这台服务器只读”，400 说“你没说要发什么” |
 
 ---
 
@@ -1868,10 +1953,12 @@ Rust:`kite-cli --bins` 103 passed,clippy `-D warnings` 干净;服务对拍 59 �
    S14 `GET /site` 与 `GET /setup`、S15 `GET /auth/session`、S16 `GET /taxonomies`、S17 `GET /content-types`、
    S18 `GET /settings`、S19 `GET /taxonomies/{taxonomy}/terms`、S20 `PUT /settings`、S21a `markdown.Skim` 的读法、
    S21b `POST /wordcount`、S21 `POST /contents`、S22 `PUT /contents/{id}`、S23 `GET /contents/{id}/media`、
-   S24 `GET /account` 与 `GET /account/avatar`）。写路径的对拍比读多一层：
-   比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。剩下的单位仍是屏幕：编辑器一屏
-   （`DELETE /contents`、`/contents/{id}/restore`、`POST /contents/{id}/media`）、`/account` 的写面、`/publish`，
-   然后是认证写面（`POST /auth/login`、`POST /setup`）、`/preview`、站点渲染与 CLI。
+   S24 `GET /account` 与 `GET /account/avatar`、S26 `DELETE /contents/{id}` 与 `POST /contents/{id}/restore`、
+   S27 `POST /contents/{id}/media` 与 `POST /media`、S28 `GET /publish`、S29 `POST /publish` 与 `POST /publish/preflight`）。
+   写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
+   剩下的单位仍是屏幕：`/apps`、`/account` 的写面（`PUT /account/credentials`、`PUT /account/profile`、
+   `PUT /account/avatar`）、`POST /publish/push`，然后是认证写面（`POST /auth/login`、`POST /setup`）、
+   `/preview`、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -2071,9 +2158,10 @@ Rust:`kite-cli --bins` 103 passed,clippy `-D warnings` 干净;服务对拍 59 �
     `POST …/media` ×2、`DELETE /contents/{id}` ×1、`/apps` ×2、`PUT /account/credentials` ×1。
     这意味着“反代写后读”这条链已经全绿，而 e2e 从现在起可以直接当“下一刀搬什么”的清单用：
     **每搬一片，红数就该降**；某一刀搬完红数不降，就是那一刀没接上（而不是“还差得远”）。
-    （S26/S27/S28 验过三次：trash → `list.spec.ts` 2 passed；media → `editor.spec.ts` 6 passed / 3 failed，
-    剩下那 3 条全是 `/publish`；`GET /publish` → `editor.spec.ts` 9/9。此刻剩下的红：`/apps` ×2、
-    `PUT /account/credentials` ×1、`POST /publish` ×1（`publish.spec.ts` 要 hook 拒绝与 `--no-verify` 重发）。）
+    （S26/S27/S28/S29 验过四次：trash → `list.spec.ts` 2 passed；media → `editor.spec.ts` 6 passed / 3 failed，
+    剩下那 3 条全是 `/publish`；`GET /publish` → `editor.spec.ts` 9/9；`POST /publish` → `publish.spec.ts` 1/1。
+    此刻剩下的红：`/apps` ×2、`PUT /account/credentials` ×1——都是未移植端点。
+    另有一条与迁移无关的假红：`github.spec.ts` 在 Go 实现上也超时（`Connect` 按钮反复重挂），归因时先排除它。）
 63. **手机照片里的 GPS 还没抹掉**（S27, D107）：Go 在 `handleUpload` 里调 `img.WithoutLocation`
     （JPEG 的 `FFD8`、PNG 的 `\x89PNG`、`RIFF….WEBP`、HEIF 按签名分派，`internal/render/img/location.go` 941 行），
     **Rust 侧没搬**：`Received.located` 恒 `false`，`wire::Media.location_removed` 永远省掉，上传的字节原样落盘。
@@ -2092,3 +2180,10 @@ Rust:`kite-cli --bins` 103 passed,clippy `-D warnings` 干净;服务对拍 59 �
     e2e 与对拍的 fixture 都是 `https://example.com`（`publicAddress` 的保留名单里），所以两侧恰好一致；
     真站点换成 Rust 时会显示“your host does not report this”，不是错报成“未部署”。
     **Rust 独自开门之前补**，顺序：先 `internal/stamp` 解码 + 站点自报（无状态、可单测），再 GitHub（要缓存与额度）。
+66. **`POST /publish/push` 没搬**（S29）：`POST /publish` 会推（`apply()` 里那一段已经搬了，对拍验了 `pushed:true`
+    与 `remoteHead == HEAD`），但“已经提交、只差推”的站没法用重发 `/publish` 补救（`plan()` 会说 `nothing_to_publish` 或又走一遍提交）。
+    `handlePush` 就是补这个洞：`remote.go::Push` 的 `NothingToPush` 判定、把 remote 这次进出的提交与 diff 报给作者
+    （`remoteChange`、`shownCommits=20`、`diffLimit=64<<10`）、以及 `rebase:true` 时的 `replay()`
+    （scratch index：`read-tree upstream` + `ls-tree -r <commit> -- <mine>` + `update-index --index-info` 重建树）。
+    另外它成功后还要让父进程的读模型跟上（`result.Rebased` → `Refresh`，同 D104 的理由）。
+    **搬它时不要顺手改 `/publish`**：它多出来的两个失败面是网络与凭据，而 rebase 多出来的一个是“重建的树能不能应用”。
