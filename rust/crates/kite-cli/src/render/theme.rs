@@ -77,11 +77,59 @@ impl Theme {
         &self.words
     }
 
-    /// Renders one template with `context`.
-    pub fn render<S: Serialize>(&self, name: &str, context: &S) -> anyhow::Result<String> {
-        let template = self.env.get_template(name)?;
+    /// Draws a page of this kind, in the shape the most specific template the
+    /// theme has gives it.
+    ///
+    /// A theme draws a kind of content in a file named for the kind, or in a
+    /// directory named for it, and a layout the item's front matter names comes
+    /// before either: that is how one theme gives a page a shape of its own.
+    pub fn draw<S: Serialize>(
+        &self,
+        kind: &str,
+        type_name: &str,
+        layout: &str,
+        context: &S,
+    ) -> anyhow::Result<String> {
+        let name = self.template(kind, type_name, layout)?;
+        let template = self.env.get_template(&name)?;
         let value = Value::from_serialize(context);
         Ok(template.render(value)?)
+    }
+
+    /// The template a kind is drawn with, most specific first.
+    ///
+    /// A home, taxonomy and term are listings one and all, and a theme that
+    /// draws no page of its own for one of them still has the listing's.
+    pub fn template(&self, kind: &str, type_name: &str, layout: &str) -> anyhow::Result<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        let bases: Vec<&str> = [layout, kind]
+            .into_iter()
+            .filter(|b| !b.is_empty())
+            .collect();
+        let prefixes: Vec<String> = match type_name.is_empty() {
+            true => vec![String::new()],
+            false => vec![format!("{type_name}/"), String::new()],
+        };
+        for prefix in &prefixes {
+            for base in &bases {
+                candidates.push(format!("{prefix}{base}.html"));
+            }
+        }
+        if matches!(kind, "home" | "taxonomy" | "term") {
+            candidates.push("list.html".to_owned());
+        }
+        for name in candidates {
+            if self.env.get_template(&name).is_ok() {
+                return Ok(name);
+            }
+        }
+        anyhow::bail!(
+            "the theme has no template for a {kind} page{}",
+            match type_name.is_empty() {
+                true => String::new(),
+                false => format!(" of {type_name}"),
+            }
+        )
     }
 }
 

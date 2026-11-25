@@ -133,6 +133,12 @@ impl Site {
         })
     }
 
+    /// Whether the project has a kind by this name, which is what a preview
+    /// asks before it can know which template a draft is drawn with.
+    pub fn knows(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|known| known.kind == kind)
+    }
+
     /// The site's own pages, by the path a browser asks for.
     ///
     /// A path the site does not have is its 404 page rather than nothing: the
@@ -192,7 +198,7 @@ impl Site {
             nav_links: self.nav_links(&base),
             description: None,
         };
-        self.render("home.html", &ctx)
+        self.theme.draw("home", "post", "", &ctx)
     }
 
     fn list(&self, kind_name: &str, page: i64) -> anyhow::Result<String> {
@@ -215,7 +221,7 @@ impl Site {
             nav_links: self.nav_links(&base),
             description: None,
         };
-        self.render("list.html", &ctx)
+        self.theme.draw("list", kind_name, "", &ctx)
     }
 
     fn taxonomy(&self, name: &str) -> anyhow::Result<String> {
@@ -267,7 +273,7 @@ impl Site {
             nav_links: self.nav_links(&base),
             description: None,
         };
-        self.render("taxonomy.html", &ctx)
+        self.theme.draw("taxonomy", name, "", &ctx)
     }
 
     fn term(&self, taxonomy: &str, term: &str, page: i64) -> anyhow::Result<String> {
@@ -295,12 +301,51 @@ impl Site {
             nav_links: self.nav_links(&base),
             description: None,
         };
-        self.render("term.html", &ctx)
+        self.theme.draw("term", taxonomy, "", &ctx)
     }
 
     fn single(&self, at: usize) -> anyhow::Result<String> {
-        let page = &self.pages[at];
-        let neighbors = self.neighbors(at);
+        self.drawn(&self.pages[at], self.neighbors(at))
+    }
+
+    /// Draws one item as its own page, on disk or not.
+    ///
+    /// This is what the studio shows an author while they type: the same
+    /// template, words and neighbours the build would give the item, applied to
+    /// an item that is not in the project yet. A draft is dated as it will be
+    /// published, because a page drawn without a date would be a page nobody
+    /// ever gets.
+    pub fn preview(&self, mut item: Item) -> anyhow::Result<String> {
+        if item.status == "draft" && item.published_at.is_none() {
+            item.published_at = Some(now());
+        }
+        let page = page(
+            &self.config,
+            &self.kinds,
+            &self.prefix,
+            self.theme.words(),
+            self.build_year,
+            item,
+        );
+        // A saved item keeps the neighbours its place among the others gave it;
+        // they come from where it sits, which editing its text does not move.
+        let neighbors = match self
+            .pages
+            .iter()
+            .position(|known| known.item.id == page.item.id)
+        {
+            Some(at) if !page.item.id.is_empty() => self.neighbors(at),
+            _ => (None, None),
+        };
+        self.drawn(&page, neighbors)
+    }
+
+    /// One item's page, in the shape its layout and kind decide.
+    fn drawn(
+        &self,
+        page: &Page,
+        neighbors: (Option<LinkCtx>, Option<LinkCtx>),
+    ) -> anyhow::Result<String> {
         let ctx = Ctx {
             site: self.site(),
             page: Some(PageCtx {
@@ -354,12 +399,8 @@ impl Site {
                 }
             }),
         };
-        let template = if page.kind.kind == "page" {
-            "page.html"
-        } else {
-            "single.html"
-        };
-        self.render(template, &ctx)
+        self.theme
+            .draw("single", &page.item.kind, &layout_of(&page.item), &ctx)
     }
 
     fn not_found(&self, path: &str) -> String {
@@ -378,12 +419,9 @@ impl Site {
             nav_links: self.nav_links(path),
             description: None,
         };
-        self.render("404.html", &ctx).unwrap_or_default()
+        self.theme.draw("404", "", "", &ctx).unwrap_or_default()
     }
 
-    fn render(&self, name: &str, ctx: &Ctx) -> anyhow::Result<String> {
-        self.theme.render(name, ctx)
-    }
     fn site(&self) -> SiteCtx {
         let settings = &self.config.theme.settings;
         SiteCtx {
@@ -619,13 +657,19 @@ impl Site {
 
     /// A page's neighbors: the one before it and the one after it among the
     /// items of its own kind, where the one before is the older one.
+    /// The nearest items of the same kind and locale, which is the run a page
+    /// lists its neighbours from: a translation next to a post in another
+    /// language is no neighbour of it, as on the Go side, where a run is keyed
+    /// by both.
     fn neighbors(&self, at: usize) -> (Option<LinkCtx>, Option<LinkCtx>) {
         let page = &self.pages[at];
         let of_kind: Vec<usize> = self
             .pages
             .iter()
             .enumerate()
-            .filter(|(_, other)| other.kind.kind == page.kind.kind)
+            .filter(|(_, other)| {
+                other.kind.kind == page.kind.kind && other.item.locale == page.item.locale
+            })
             .map(|(at, _)| at)
             .collect();
         let Some(position) = of_kind.iter().position(|index| *index == at) else {
@@ -742,6 +786,33 @@ fn layout(words: &Words, key: &str, fallback: &str) -> String {
     }
 }
 
+/// The template an item names for itself, when it names one the theme may have.
+///
+/// The name is a template's file name and never a path, which is what keeps
+/// front matter from pointing a page at a file outside the layouts it was meant
+/// to choose from.
+fn layout_of(item: &Item) -> String {
+    let named = item
+        .meta
+        .iter()
+        .find_map(|(key, value)| match (key.as_str(), value) {
+            ("layout", serde_yaml::Value::String(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let valid = named
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && named
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-');
+    match valid {
+        true => named,
+        false => String::new(),
+    }
+}
+
 /// A page's own description: what its front matter says, and nothing else.
 fn described(item: &Item) -> Option<String> {
     ["description", "summary"].iter().find_map(|key| {
@@ -763,7 +834,7 @@ fn described(item: &Item) -> Option<String> {
 ///
 /// A page that names a generator itself keeps its own: the tag is the site's
 /// statement about itself, and a theme that makes one has made it.
-fn generated(page: String) -> String {
+pub(crate) fn generated(page: String) -> String {
     if page.contains("name=\"generator\"") {
         return page;
     }

@@ -20,18 +20,16 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.30（S34）与 §7。
-> 一句话现状（S34 结束）：`--impl=rust` 下 API 已逐字节搬到“除了 `/setup` 的写面、
-> `/preview` 与站点渲染之外的绝大部分”：十六条读（`/setup` `/site` `/auth/session` `/account`
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.33（S37）与 §7。
+> 一句话现状（S37 结束）：`--impl=rust` 下 **API 与站点渲染都已逐字节对齐**，除了一小撮：
+> `/previews` 的 CRUD、`POST /site/pin`、`POST /export`、`PUT /github`（connect，真网络面），
+> 以及 `PUT /github` 之外唯一的那扇"真网络"门。读取面十六条（`/setup` `/site` `/auth/session` `/account`
 > `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
 > `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 十八条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
-> `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
-> `POST /publish/preflight` `POST /publish` `POST /publish/push` `PUT /account/profile`
-> `PUT|DELETE /account/avatar` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
-> `DELETE /github` `POST /auth/login|logout` `POST /apps/{kind}/{id}/install|update`）。
-> 服务对拍 88 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`PUT /github`（connect）与站点渲染。
+> + 写面十九条（上面十八条 + **`POST /preview`**）。
+> 服务对拍 **90 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
+> e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
+> 下一步：`/previews` CRUD 与 `kite build` 本身。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -343,6 +341,13 @@ go test -count=1 -run Parity -v ./internal/cli/
     **类名词表**、以及“不认识的语言就是纯文本”。逐行对齐止步于此（§7-84），不要再往 `RegexLexer` 里钻。
 107. **[S36] PowerShell 5.1 里 `Invoke-WebRequest` 没有 `-SkipHttpErrorCheck`**：比非 2xx 的正文用
     `curl.exe -s -o 文件 -w "%{http_code}"`；`node -e` 内联在 PS 里必碎，写 `.mjs` 再跑。
+108. **[S37] 对拍开关指向哪个 artifact，就必须重建哪个 artifact**：`KITE_RUST_BIN` 是 `kite.exe`，
+    `KITE_RUST_SITE_BIN` 是 **`kite-site.exe`**，`KITE_RUST_INDEX_BIN` 是 `kite-index.exe`。
+    改了 `kite-site` 的库代码只跑 `cargo build -p kite-cli`，`kite-site.exe` 还是旧的——对拍会把旧答案当成新答案。
+109. **[S37] `kite serve` 的地址是两个参数**（`--addr 主机 --port 端口`）：把 `127.0.0.1:1731` 写进 `--addr`
+    会被当成一个非 loopback 主机，S35 那道门会拒绝监听，而 `cmp.ps1` 看到的只是“每页都是 404”。
+110. **[S37] 新端点是对旧读者的一次遍历**：`/preview` 的红全在 `skim` 与 markdown 里，一行不在 handler 里。
+    搬任何“读一份编辑器里的东西”的端点前，先问它会重读哪几层（摘要/字数/裸 HTML/分隔线）。
 
 ---
 
@@ -366,6 +371,7 @@ rust/
       src/draft.rs           写路径的请求体：Go 键序的 `Draft` 解码器（逐字拒绝句式）+ `published_at` 自己的 RFC3339 读法
       src/create.rs          `POST /contents`：settle（typed slug/重名后缀）→ ULID → `codec::encode_new` → 原子写 → 读回文件 → 201
       src/wordcount.rs       `POST /wordcount`：一份未落盘的草稿有多少词（skim 数正文，D66/§7-48）
+      src/preview.rs         `POST /preview`：把草稿当一页画出来（`Site::preview` + `Theme::draw` 的候选链，D174–D176）
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
       src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
       src/publish/           publish/ 目录模块：`state`（六步递进）/ `plan`（看）/ `apply`（做）/ `remote`（推与重放）/ `wire`（请求体与三种 409）/ `git`（runner）；`GET /publish`、`POST /publish`、`/publish/push`（`deployed` 恒 not_applicable，§7-65）
@@ -384,7 +390,7 @@ rust/
       src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
       src/content_types.rs   `GET /content-types`：注册表 + 主题 layouts + 站点自己的“未分类”词
       src/render/            站点渲染（S36）：`site`（页面形状与路由）/ `markdown`（comrak + 改写回 Go 的形态）/ `theme`（minijinja 环境 + Go 的转义表）/ `i18n`（词表合并）/ `time`（Go 布局）/ `highlight`（syntect → chroma 类名）
-      themes/default/        内嵌默认主题：base/home/list/page/single/taxonomy/term/404 + partials + i18n/*.yaml + style.css（build.rs 生成文件表、include_str!）
+      themes/default/        内嵌默认主题：base/home/list/taxonomy/term/404 + `page/{single,links}.html` + partials + i18n/*.yaml + style.css（build.rs 生成文件表、include_str!）
       src/theme.rs           读一个主题的描述符（`theme.yaml`）：内嵌默认主题共用仓库那一份，别的不回落
       src/settings.rs        `GET /settings`：站点自己的设置、主题声明的表单、解析后的取值、菜单、可写路径、ETag
       tests/version.rs       把输出形状钉死
@@ -2374,6 +2380,75 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
 
 ---
 
+## 5.33 S37：`POST /api/v1/preview` —— “作者眼前那一页”，逐字节
+
+**为什么是它**：`/preview` 是工作室对作者的一句承诺——“你现在看到的就是发布后的那页”。它把一份
+**还没落盘**的草稿送进跟 `kite build` 同一条渲染链：同一个主题、同一份词包、同一个 URL 解析器。
+所以它既是屏幕上最后一块空白（写博客的人一天按几百次），也是 `kite build` 能否整块搬走的前置：
+`Site::preview` 与 `Site::single` 现在是同一段代码的两种入口。
+
+**Go 的约定**（`internal/api/preview.go` + `server.go:545` + `build/planner.go`）：
+草稿 `kind` 空或不是本项目的 kind → 400 `failField("kind", "a preview needs a known kind to choose a template")`；
+`slug` 空则写 `"preview"`；`?id=` 指的那条如果还在站里，**保留它在计划里的 Prev/Next**；草稿没有日期
+就补 `now().UTC()`；`Target{KindSingle, Type: item.Kind, URL: Resolver.For(item), Layout: LayoutOf(item)}`；
+200 三个头 `text/html; charset=utf-8` / `no-store` / 自算 `Content-Length`。
+
+**搬了什么**（`rust/crates/kite-cli/src/preview.rs` 新增 + `render/{theme,site}.rs` 重构）：
+
+- `preview::post`——`draft::read` → `Site::open` → `Site::knows(kind)` → `item_of(&draft)`（服务端字段留空，
+  与 `create.rs` 同形）→ slug 补 `"preview"` → `api::parameter(query,"id")` → `Site::preview(item)` →
+  `generated(html)` 注入 generator meta → 200；
+- **`Theme::render` 拆成 `Theme::draw(kind, type_name, layout, ctx)` + `Theme::template(...)`**：复刻 Go
+  `theme/lookup.go::Candidates` 的整条候选链——bases = `[layout, kind]`（都空则 `["single"]`）、
+  prefixes = `[type+"/", ""]`（type 空则 `[""]`）、每个 base 先试 `{base}.{lang}.html` 再试 `{base}.html`，
+  home/taxonomy/term 追加 `list.html`，全无则 `bail!("the theme has no template for a {kind} page of {type_name}")`
+  （**文案逐字**，因为它是 500 的正文）；
+- **主题布局改成 `page/single.html` + `page/links.html`**，与 Go 的 `layouts/page/` 对齐，删掉 Rust 的 `page.html`；
+  这同时解决了一个没被发现的偏差：`type+"/"` 前缀在 Rust 侧的前一版根本无处可落；
+- `site.rs`：`single(at)` 拆成 `single()` + `drawn(&page, neighbours)`，新增 `pub fn preview(&self, item)`；
+  `layout_of(&Item)` 校验 Go 的 `ValidLayoutName`（`^[a-z0-9][a-z0-9_-]*$`，不合规即空串——`../base` 就是这么被拒的）；
+  `Site::knows(kind)`；
+- `api.rs`：`parameter(query,name)` + `unescape`（百分号解码、`+`→空格、非法序列原样），
+  因为父进程反代下来的 query 是编码过的，而 Go 的 handler 看到的是解码后的值；`generated` 改 `pub(crate)`。
+
+**三个真发现（每个都只差一行，而每个都不是“预览写错了”）**
+
+1. **skim 把“行首是行内标签”当成了 HTML 块**（D174）。语料 `<b>raw html</b>` 的第一段：Go 的摘要
+   `"raw html"`、字数 2；Rust 摘要空、字数 0——于是列表卡片回退到站点 description，阅读时长也不对。
+   根因不在 preview，在 `kite_site::skim`：S21a 手写的扫描器只要行首是 `<名字` 就 `skip_html()`，
+   而 CommonMark 只有**62 个块级标签**、或**整行只有一个标签**才算 HTML 块；`<b>raw html</b>` 两者都不是，
+   它是段落，`raw html` 是段落里的文本节点。同一个坑在**行内**也有一份：`<a title="a>b">x</a>`——
+   标签在引号里的 `>` 处断开，于是“文本”变成 `b">x`（`closing_angle()` 才把它读对）。两处都修完，
+   `skim_parity_test.go` 补 8 条语料（行首行内标签、整行只有一个标签、行尾行内标签、`<https://…>` 自链接、
+   无自闭合的 `<section>`、`<x-note>`、引号里的尖角×2）。
+2. **`<!--more-->` 被画到了页上**（D175）。Go 把它在**树上**换成一个“什么都不画”的节点；comrak 走
+   `unsafe_=false` 就会输出 `<!-- raw HTML omitted -->`。修法是 `undivided()`：顶层 `HtmlBlock` 节点的
+   字面量（大小写无关、`<!-- more -->` 也算）匹配就 `detach()`。**这一条同样是站点渲染的 bug**，
+   只是上一轮两套语料里都没有作者写过分隔线。
+3. **`neighbors()` 少了 locale 维度**（D176）。Go 的 run 是 `{kind, locale}`：一篇英文 post 的
+   Prev/Next 不该是它的中文译本。
+
+**对拍（5 条，全绿）**：`internal/serve/preview_parity_test.go`——①正文语料 10 条（纯段/标题/表格/
+   tasklist/脚注/裸 HTML/两种不染色 fence/分隔线）；②模板选择（`post`、`page`、`links` 布局、未知 kind、
+   `../base` 这种路径名当 layout）；③`?id=` 的 Prev/Next；④无日期草稿（只把日期本身排除：`<time>` 整段重写）；
+   ⑤13 种坏请求（`{}`、`null`、空 body、`[]`、`5`、双文档、`{"kind":1}`、`{"body":{}}`、未知字段、
+   `2026-02-30`…）。页面比较前 `\r\n`→`\n`（D172），头只比 `Content-Type`/`Cache-Control`，
+   `Content-Length` 各自对本体重算（D177）。**高亮语言的 fence 不在语料里**：那是 §7-84 已接受的差异，
+   写进来只会让它变成一条永久红。
+
+**验证**：`go test ./internal/serve/ -count=1` **ok，169.9s**（90 条对拍全绿）；`kite-cli --bins` **214 passed**；
+`kite-site --lib` **140 passed**；`go test ./internal/render/markdown/ -run Skim` **ok 2.8s**；clippy `-D warnings` 干净；
+site1 **12/12**、site2 **54/55**（改 skim 与 markdown 后复跑，仍只是 §7-84 那一页）；`rustfmt --edition 2024` 只碰本轮文件；`gofmt -l` 空。
+
+**Go 侧改动：只有对拍文件**（`preview_parity_test.go` 新增、`skim_parity_test.go` 加 6 条语料），
+实现零改动；探针 `preview_probe_test.go` 用完已删。这是铁律 #13 的第二条例外：**S37 Go 侧零实现改动**。
+
+**下一位注意两件事**（都是本轮踩到的）：`kite-site.exe` 是**另一个二进制**，改了 `kite-site` 只重建
+`kite-cli`，skim 对拍会拿旧读者去比（红一次，答案对不上）；`kite serve` 的地址是 **`--addr 主机 --port 端口`**
+两个参数——把 `127.0.0.1:1731` 塞进 `--addr`，“本机能到外面”的那道门会把它当成非 loopback 主机而拒绝监听。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2551,6 +2626,10 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
 | D171 | 12-01 | **裸 HTML 的省略注释两侧一致**（`<!-- raw HTML omitted -->`） | 先读了两边的渲染器源码（`goldmark/html.go`、`comrak/html.rs`）再下的结论；错的是我们旧的断言 |
 | D172 | 12-01 | **行尾不是契约**：比较渲染字节前 `\r\n`→`\n` | Go 写的是主题文件的原字节，而主题文件的字节由 `core.autocrlf` 决定（§5.32、铁律 #105） |
 | D173 | 12-01 | **高亮分词不追 chroma**，止步于“结构 / 类词汇 / 未知语言即纯文本”三条 | 移植 279 份 .NET 正则词法就是写一 个 regexp2；而词法差异在页面上是 3 处颜色（§7-84），不是“看得见的错” |
+| D174 | 12-02 | **行首的行内标签开的是段落，不是 HTML 块**：`is_html` 只认 CommonMark 那 62 个块级标签，或“整行就是一个标签” | Go 的 skim 用真解析器，`<b>raw html</b>` 是一个段落，`raw html` 是文本；手写扫描器把它当块，就会让摘要空、字数 0（§5.33） |
+| D175 | 12-02 | **`<!--more-->` 在 AST 上摘掉**（`undivided()`，大小写无关，允许 `<!-- more -->`），不在输出文本上做替换 | Go 是 `ReplaceChild` 成一个不画的节点；在渲染后的文本上删会误伤代码块里的同名行，而 AST 只认真正的顶层块 |
+| D176 | 12-02 | **Prev/Next 的 run 按 `{kind, locale}` 分组** | 一篇 post 的邻居不该是它的译文；Go 的 `planner.neighbors` 就是这么分组的 |
+| D177 | 12-02 | 对拍页面时 **`Content-Length` 各自对本体重算**，不与对方比；头只比 `Content-Type` 与 `Cache-Control` | 行尾不是契约（D172），所以两个长度本来就可以相差；但“声明值与自己的正文不符”永远是一个 bug |
 
 
 ---
@@ -2568,9 +2647,10 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
    S30 账号写面（`PUT|DELETE /account/credentials`、`DELETE /account/sessions`、`POST /auth/login|logout`）、
    S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级）、
    S32 `POST /publish/push`、S33 账号写面（`PUT /account/profile`、`PUT|DELETE /account/avatar`）、
-   S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门、S36 站点渲染（逐字节，两站 67 页）。
+   S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门、S36 站点渲染（逐字节，两站 67 页）、
+   S37 `POST /preview`。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
-   剩下的单位仍是屏幕：`/preview`、`PUT /github`（connect，真网络面）、`POST /site/pin`、
+   剩下的单位仍是屏幕：`/previews` 的 CRUD、`PUT /github`（connect，真网络面）、`POST /site/pin`、
    `POST /export`、空文件夹首跑（§7-81）、CLI（~20 条命令）、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -2886,3 +2966,11 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
 87. **主题文件的行尾随仓库 checkout**（S36, D172）：“用户在主题里写的行尾”与“页面字节”在 Go 侧是同一件事，
     所以同一份代码在 LF 与 CRLF 两个 checkout 上产出不同字节。已用 D172 归一化对拍；若哪天要求
     “在任何 checkout 上字节一致”，那就必须在 `build.rs` 里把行尾固定下来（并且 Go 侧也要改）。
+88. **`order: weight` 的 kind 没建模**（S37）：Go 的 `content.Type.Order` 可以是 `date` 或 `weight`，
+    `weight` 的 kind 列表页与 Prev/Next 都按 weight（无 weight 的排在后面，同 weight 按标题）。
+    Rust 的 `kite_site::types::Kind` 没有这一个字段，站点与预览一律按日期。语料里没有 weight 站点，
+    所以 S36 的 67 页没撞上；补它要同时改 `kite.yaml` 的校验（未知 order 值要拒，`config_parity_test.go:164` 已有语料）。
+89. **预览的“地址”只看 id 与 slug**（S37）：`?id=` 找不到（草稿还没存过、或已被删）就等于没有 id，
+    Go 也一样（`planned` 返回 nil）。但**数据同一个库、两个进程**的问题仍在（§7-61）：预览读的是 Rust 侧
+    自己打开的项目，草稿若刚被 Go 侧的索引器写进库，两边看到的 Prev/Next 可能差一拍。对拍里两个实现各自
+    读同一份磁盘，所以这条只在“真双跑”时才可见。

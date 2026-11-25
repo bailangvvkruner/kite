@@ -333,7 +333,9 @@ fn truncate(text: &str, limit: usize) -> String {
             cut.truncate(at);
         }
     }
-    let cut = cut.trim_end_matches([' ', ',', '.', ';', ':', '\u{ff0c}', '\u{3001}', '\u{ff1b}', '\u{ff1a}']);
+    let cut = cut.trim_end_matches([
+        ' ', ',', '.', ';', ':', '\u{ff0c}', '\u{3001}', '\u{ff1b}', '\u{ff1a}',
+    ]);
     format!("{cut}\u{2026}")
 }
 
@@ -504,7 +506,9 @@ impl<'a> Scan<'a> {
         self.at += 1;
         while let Some(line) = self.peek() {
             self.at += 1;
-            if fence(line).is_some_and(|close| close.len() >= open.len() && close.starts_with(&open[..1])) {
+            if fence(line)
+                .is_some_and(|close| close.len() >= open.len() && close.starts_with(&open[..1]))
+            {
                 return;
             }
         }
@@ -664,10 +668,7 @@ impl<'a> Scan<'a> {
                 self.at += 1;
                 let mut description = vec![text];
                 while let Some(line) = self.peek() {
-                    if line.trim().is_empty()
-                        || starts_block(line)
-                        || definition(line).is_some()
-                    {
+                    if line.trim().is_empty() || starts_block(line) || definition(line).is_some() {
                         break;
                     }
                     description.push(line.trim().to_owned());
@@ -755,6 +756,79 @@ fn quote(line: &str) -> Option<String> {
         .map(|rest| rest.strip_prefix(' ').unwrap_or(rest).to_owned())
 }
 
+/// The tags CommonMark reads as block markup: opening one of these starts an
+/// html block whatever else the line says.
+const BLOCK_TAGS: [&str; 62] = [
+    "address",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
+
+/// Whether this line opens an html block.
+///
+/// A tag can be block markup for two reasons and no more: it is one of the tags
+/// CommonMark lists, or the tag is the whole line. `<b>raw html</b>` is neither
+/// -- `b` is an inline tag and the line says more than the tag -- so it is a
+/// paragraph with markup in it, and its words are read like any others.
 fn is_html(line: &str) -> bool {
     let trimmed = line.trim_start();
     if line.len() - trimmed.len() > 3 {
@@ -773,10 +847,39 @@ fn is_html(line: &str) -> bool {
                 .chars()
                 .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
                 .count();
-            matches!(rest[name..].chars().next(), Some(ch) if ch.is_whitespace() || ch == '>' || ch == '/')
+            let (name, after) = rest.split_at(name);
+            match after.chars().next() {
+                Some(ch) if ch.is_whitespace() || ch == '>' || ch == '/' => {
+                    BLOCK_TAGS.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+                        || whole_line_tag(rest)
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
+}
+
+/// Whether the line is one tag and nothing else.
+fn whole_line_tag(tag: &str) -> bool {
+    // The tag ends at a `>` outside quotes: an attribute may spell one.
+    let mut quote = None;
+    for (at, ch) in tag.char_indices() {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '<' => return false,
+                '>' => return tag[at + 1..].trim().is_empty(),
+                _ => {}
+            },
+        }
+    }
+    false
 }
 
 /// Whether this line of markup carries its own closing.
@@ -842,7 +945,10 @@ fn cells(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
-    trimmed.split('|').map(|cell| cell.trim().to_owned()).collect()
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect()
 }
 
 /// Whether a table starts here: a row with a cell in it, then a delimiter row.
@@ -1017,9 +1123,8 @@ fn read_inline(text: &str, images: &mut Vec<String>, refs: &HashMap<String, Stri
                 }
             }
             // A link written without its scheme is still shown with one.
-            'w'
-                if chars[at..].starts_with(&['w', 'w', 'w', '.'])
-                    && (at == 0 || !is_word_char(chars[at - 1])) =>
+            'w' if chars[at..].starts_with(&['w', 'w', 'w', '.'])
+                && (at == 0 || !is_word_char(chars[at - 1])) =>
             {
                 out.push_str("http://www.");
                 at += 4;
@@ -1232,7 +1337,7 @@ fn code_span(chars: &[char]) -> Option<(String, usize)> {
 
 /// An autolink's address, kept; an inline tag is markup, and dropped.
 fn angle(chars: &[char]) -> Option<(String, usize)> {
-    let close = chars.iter().position(|ch| *ch == '>')?;
+    let close = closing_angle(chars)?;
     if close == 0 {
         return None;
     }
@@ -1254,6 +1359,27 @@ fn angle(chars: &[char]) -> Option<(String, usize)> {
         Some(address) => Some((address, close + 1)),
         None => Some((String::new(), close + 1)),
     }
+}
+
+/// Where the tag opens at `chars[0] == '<'` ends: a `>` outside quotes.
+fn closing_angle(chars: &[char]) -> Option<usize> {
+    let mut quote = None;
+    for (at, ch) in chars.iter().enumerate().skip(1) {
+        match quote {
+            Some(open) => {
+                if *ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(*ch),
+                '>' => return Some(at),
+                '<' => return None,
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 /// How wide the shortcode tag at the start of `chars` is.
@@ -1287,7 +1413,10 @@ fn escaped_tag(chars: &[char]) -> Option<(String, usize)> {
     let rest: String = chars[5..].iter().collect();
     let (inner, tail) = rest.split_once("*/")?;
     tail.strip_prefix(shut)?;
-    Some((format!("{open}{inner}{shut}"), 5 + inner.chars().count() + 2 + 3))
+    Some((
+        format!("{open}{inner}{shut}"),
+        5 + inner.chars().count() + 2 + 3,
+    ))
 }
 
 /// Whether a character is part of a word, which says where a link written
@@ -1330,8 +1459,14 @@ mod tests {
 
     #[test]
     fn a_list_is_read_and_cited() {
-        assert_eq!(read("- one two\n- three\n"), ("one two three".to_owned(), 3, 0));
-        assert_eq!(read("- one two\n\n- three\n"), ("one two three".to_owned(), 3, 0));
+        assert_eq!(
+            read("- one two\n- three\n"),
+            ("one two three".to_owned(), 3, 0)
+        );
+        assert_eq!(
+            read("- one two\n\n- three\n"),
+            ("one two three".to_owned(), 3, 0)
+        );
         assert_eq!(
             read("- outer\n  - inner one\n  - inner two\n- outer two\n"),
             ("outer inner one inner two outer two".to_owned(), 7, 0)
@@ -1349,7 +1484,10 @@ mod tests {
             read("# Not in the excerpt\n\nOnly this, in it.\n"),
             ("Only this, in it.".to_owned(), 8, 0)
         );
-        assert_eq!(read("Setext\n======\n\nBody.\n"), ("Body.".to_owned(), 2, 0));
+        assert_eq!(
+            read("Setext\n======\n\nBody.\n"),
+            ("Body.".to_owned(), 2, 0)
+        );
     }
 
     #[test]
@@ -1359,7 +1497,10 @@ mod tests {
             (String::new(), 5, 0)
         );
         assert_eq!(read("> quoted words here\n"), (String::new(), 3, 0));
-        assert_eq!(read("Text[^1].\n\n[^1]: A note.\n"), ("Text.".to_owned(), 3, 0));
+        assert_eq!(
+            read("Text[^1].\n\n[^1]: A note.\n"),
+            ("Text.".to_owned(), 3, 0)
+        );
         assert_eq!(
             read("Term\n: Its description\n"),
             ("Its description".to_owned(), 3, 0)
@@ -1381,6 +1522,27 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_opens_with_an_inline_tag_is_a_paragraph() {
+        assert_eq!(read("<b>raw html</b>\n"), ("raw html".to_owned(), 2, 0));
+        assert_eq!(read("<span>inline</span>\n"), ("inline".to_owned(), 1, 0));
+        assert_eq!(
+            read("Text\n<b>raw</b> more\n"),
+            ("Text raw more".to_owned(), 3, 0)
+        );
+    }
+
+    #[test]
+    fn a_line_of_one_tag_is_markup_even_with_an_angle_in_a_value() {
+        // `>` inside a quoted attribute does not end the tag.
+        assert_eq!(
+            read("<a title=\"a>b\">\n\nText.\n"),
+            ("Text.".to_owned(), 1, 0)
+        );
+        // …but a tag followed by text is a paragraph again.
+        assert_eq!(read("<a title=\"a>b\">x</a>\n"), ("x".to_owned(), 1, 0));
+    }
+
+    #[test]
     fn a_picture_is_listed_as_written() {
         let skim = skim("![one](a.png) and ![two](b.png \"title\")\n\nText.\n");
         assert_eq!(skim.images, ["a.png", "b.png"]);
@@ -1394,7 +1556,10 @@ mod tests {
             read("1\\. Not a list, a\\_b \\*c\\* &amp; &#169; \\&amp; `a\\_b`\n");
         assert_eq!(excerpt, "1. Not a list, a_b *c* & \u{a9} &amp; a\\_b");
         assert_eq!(words, 8);
-        assert_eq!(read("&mdash; &aacute; &nope;\n").0, "\u{2014} \u{e1} &nope;");
+        assert_eq!(
+            read("&mdash; &aacute; &nope;\n").0,
+            "\u{2014} \u{e1} &nope;"
+        );
     }
 
     #[test]
@@ -1442,12 +1607,18 @@ mod tests {
         let skim = skim("![alt][ref]\n\n[ref]: pic.png\n");
         assert_eq!(skim.images, ["pic.png"]);
         // Brackets that name nothing are the text they are written as.
-        assert_eq!(read("[nothing] here\n"), ("[nothing] here".to_owned(), 2, 0));
+        assert_eq!(
+            read("[nothing] here\n"),
+            ("[nothing] here".to_owned(), 2, 0)
+        );
     }
 
     #[test]
     fn a_task_box_is_a_control_not_a_word() {
-        assert_eq!(read("- [ ] todo\n- [x] done\n"), ("todo done".to_owned(), 2, 0));
+        assert_eq!(
+            read("- [ ] todo\n- [x] done\n"),
+            ("todo done".to_owned(), 2, 0)
+        );
     }
 
     #[test]
@@ -1466,7 +1637,11 @@ mod tests {
         );
         assert_eq!(
             read("Don't count the apostrophe, or the dash - at all."),
-            ("Don't count the apostrophe, or the dash - at all.".to_owned(), 9, 0)
+            (
+                "Don't count the apostrophe, or the dash - at all.".to_owned(),
+                9,
+                0
+            )
         );
     }
 

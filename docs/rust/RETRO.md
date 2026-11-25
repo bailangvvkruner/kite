@@ -2139,6 +2139,77 @@ Go 侧还剩的 API 面：`PUT /account/profile`、`PUT|DELETE /account/avatar`�
 一句真话：**越到后面，“还没搬的功能”与“两个进程把同一件事各记了一半”的边界越难分**。
 S30 整天都在搬前者，却发现了一个后者（D118）——这比新功能重要得多。
 
+## S37 · 2026-12-02 · `POST /preview`：新端点，旧读者
+
+### 做了什么
+
+| 文件 | 内容 |
+|---|---|
+| `rust/crates/kite-cli/src/preview.rs` | 新：`post()`（draft → `Site::preview` → 200 三头）、`item_of(&Draft)` |
+| `rust/crates/kite-cli/src/render/theme.rs` | `render` → `draw(kind, type_name, layout, ctx)` + `template()`：Go `Candidates` 的整条候选链 |
+| `rust/crates/kite-cli/src/render/site.rs` | `single()`/`drawn()` 拆分、`Site::preview(item)`、`Site::knows`、`layout_of(&Item)`、`neighbors` 加 locale |
+| `rust/crates/kite-cli/src/render/markdown.rs` | `undivided()`：顶层 `<!--more-->` 从 AST 上摘掉 |
+| `rust/crates/kite-site/src/skim.rs` | `is_html` 按 CommonMark：62 个块级标签，或“整行就是一个标签” |
+| `rust/crates/kite-cli/src/api.rs` | `parameter`/`unescape`（query 的百分号解码）、`POST /preview` 路由 |
+| `rust/crates/kite-cli/themes/default/page/{single,links}.html` | 新：与 Go `layouts/page/` 对齐；删 `page.html` |
+| `internal/serve/preview_parity_test.go` | 新：5 条对拍（正文语料 10 / 模板链 / 邻居 / 无日期 / 13 种坏请求） |
+| `internal/render/markdown/skim_parity_test.go` | 加 8 条语料（行首行内标签、整行一个标签、引号里的尖角…） |
+
+### 哪里判断错了
+
+**S37-1 · 我以为“预览”只是“用主题画一页”，新端点没有新规则。**
+错。新端点是对**所有旧读者**的一次遍历：`/preview` 第一轮跑完，红的地方是 `kite_site::skim`
+（S21a 写的摘要/字数）和 markdown 的裸 HTML（S36 写的），一行也不在 `preview.rs` 里。
+摘要空的直接后果是列表卡片回退到站点 description、阅读时长变成 1 分钟——**屏幕上看得见的错，
+而它跟预览没关系**。教训：搬一个端点前，先问“它会把哪几个旧读者再读一遍”，那才是红会出现的地方。
+同一层里还有第二处：行内标签在**引号里的 `>`** 处断开（`<a title="a>b">x</a>` 读成 `b">x`），
+而 CommonMark 的标签到“引号外的 `>`”才结束——块级与行内是两个扫描器，同一条规则要修两次。
+
+**S37-2 · 我信了“67 页逐字节”这句话。**
+它只证明那 67 页覆盖的东西一样。语料里没有人写过 `<!--more-->`，也没有人让正文以 `<b>` 开头——
+于是两处早就存在的差异在 S36 全绿。**语料不是“覆盖面”，是“我想到会出错的东西”的清单**；
+清单短，绿就是假的。这轮把这两条补进了 skim 对拍的语料，而不是只补进 preview 的。
+
+**S37-3 · 我重建了错的那个二进制。**
+`skim_parity_test.go` 的开关是 `KITE_RUST_SITE_BIN`，指向 `kite-site.exe`；我改了 `kite-site/src/skim.rs`
+却只跑了 `cargo build -p kite-cli`（它会把库编进去，但**不会**重写 `kite-site.exe`），于是对拍读的是旧读者，
+红得像“修错了”。**对拍开关指向哪个 artifact，就必须重建哪个 artifact。**
+
+**S37-4 · 一个 PowerShell 坑。**
+`kite serve` 的地址是两个参数（`--addr 主机 --port 端口`）；把 `127.0.0.1:1731` 塞进 `--addr` 会被当成
+一个非 loopback 主机，于是 S35 那道“本机能到外面 + 没账号”的门拒绝监听，site1 对拍变成“每页都是 404”。
+
+### 对计划的修正
+
+1. “下一个是 `/previews` 的 CRUD”依然成立，而且现在很便宜：四个 handler 在 Rust 侧都是 501（文案已钉），
+   真做起来只是 token + 临时目录 + 过期。
+2. **但 `kite build` 之前必须先补 `order: weight`**（§7-88）：Go 的 `Type.Order` 决定列表顺序与 Prev/Next，
+   Rust 的 `Kind` 根本没有这个字段。S36 的 67 页没撞上只是因为语料都是日期序。这是“把站点渲染搬完”
+   与“把 `kite build` 搬走”之间唯一还张着的口子。
+3. 语料要进仓库（§7-85 仍未解决）。S37 又加了一个证据：手搓语料漏掉的两条差异，恰好都在“作者真会写的东西”里。
+
+### 未验证的假设
+
+- **localized 站点**：`neighbors` 现在按 `{kind, locale}` 分组（D176），但**没有一条对拍**跑过多语言站；
+  Go 的 `Resolver` 在 locale 前缀上的行为（`/zh/posts/x/`）也没验。
+- **`order: weight` 的页面**：列表顺序、Prev/Next、`weight` 缺省与 0 的先后、同 weight 按标题——全部未测（§7-88）。
+- **`?id=` 指向一条草稿**（不在 `self.pages` 里）：两个实现都当“没有邻居”，但对拍里只测了“已发布的 id”。
+- **预览的 UI 路径**：e2e 的 `editor.spec.ts` 走的是 `/previews` 那扇门（Rust 501），所以“作者在编辑器里
+  看见的预览”仍然只有 Go 那一条；`/preview` 的字节对拍是直接打 API 的。
+- **`undivided()` 只认顶层块**：一条 `<!--more-->` 写在引用或列表里，Go 的 `ReplaceChild` 也只认顶层，
+  两侧应当一致；但没写对拍（只有 skim 那边有 `<!--more-->` 在段落之间的用例）。
+
+## 小结：到 S37 为止的形状
+
+Go 侧还剩的 API 面：`/previews` CRUD、`POST /site/pin`、`POST /export`、`PUT /github`（connect），
+再加上整条 CLI（`kite build` 本身）。**屏幕上的 API 面已经全部对齐**：读十六条、写十九条，
+服务对拍 **90 条**全绿；站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）。
+实测：`serve` ok **169.9s**、`kite-cli --bins` **214 passed**、`kite-site --lib` **140 passed**、
+skim 对拍 ok **2.8s**、site1 **12/12**、site2 **54/55**、clippy `-D warnings` 干净。
+
+一句真话：**这一轮的红全在我“以为已经读对了”的地方——摘要、分隔线、二进制。**
+新端点不是新代码，是新的一次阅读。
+
 
 
 

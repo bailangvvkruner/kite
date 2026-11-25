@@ -4,11 +4,11 @@
 //! will be made here: a client counting the markdown itself is a second reading
 //! of it, and would show a number the site does not.
 //!
-//! Only the count has moved so far. A preview is a whole themed page, and the
-//! theme is not here yet; a count is [`kite_site::skim`], which is. That is also
-//! the one place the two can part: the Go side counts a rendered page, so a body
-//! whose shortcodes the theme turns into words would count differently. Every
-//! body without one counts the same, which is what the parity test pins.
+//! Only the count lives here. A preview is a whole themed page, drawn by
+//! `preview`, and a count is [`kite_site::skim`]. Both take the body as the
+//! renderer reads it, so the two agree: a shortcode that draws words, a summary
+//! divider, raw html in a paragraph -- the count and the page read them the same
+//! way, which is what the parity tests pin.
 
 use axum::body::Body;
 use axum::response::Response;

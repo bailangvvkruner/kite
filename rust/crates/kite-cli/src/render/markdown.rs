@@ -27,11 +27,41 @@ pub struct Heading {
     pub id: String,
 }
 
+/// Strips a summary divider: an author who ends the summary with `<!--more-->`
+/// has said where it ends, and the divider is markup about the body, not part
+/// of it, so the page shows nothing where it stood. The Go renderer swaps the
+/// node for one that draws nothing, which is this, on the tree.
+fn undivided<'a>(root: &'a AstNode<'a>) -> &'a AstNode<'a> {
+    let mut at = root.first_child();
+    while let Some(node) = at {
+        at = node.next_sibling();
+        if let NodeValue::HtmlBlock(block) = &node.data.borrow().value
+            && divider(&block.literal)
+        {
+            node.detach();
+        }
+    }
+    root
+}
+
+/// Whether a block of markup is the divider: `<!--more-->`, spaced or not, in
+/// any case.
+fn divider(literal: &str) -> bool {
+    let Some(rest) = literal.trim().strip_prefix("<!--") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix("-->") else {
+        return false;
+    };
+    rest.trim().eq_ignore_ascii_case("more")
+}
+
 /// Renders `body` under the site's markdown settings.
 pub fn render(body: &str, markdown: &kite_site::config::Markdown) -> Rendered {
     let options = options(markdown);
     let arena = Arena::new();
     let root = parse_document(&arena, body, &options);
+    let root = undivided(root);
 
     let toc = headings(root);
 

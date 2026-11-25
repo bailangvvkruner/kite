@@ -124,12 +124,7 @@ pub async fn post(state: &State, headers: &HeaderMap, body: Body) -> Response {
     let values = match described_values(&request.site) {
         Ok(values) => values,
         Err((path, problem)) => {
-            return api::fail_field(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                &path,
-                &problem,
-            );
+            return api::fail_field(StatusCode::BAD_REQUEST, "invalid_request", &path, &problem);
         }
     };
     let user = match request.user.trim() {

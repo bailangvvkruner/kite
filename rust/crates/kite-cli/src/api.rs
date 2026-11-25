@@ -317,9 +317,13 @@ async fn answer(
     }
 
     // A read that arrives as a request body: a count is about the draft the
-    // editor is holding, which is not on disk anywhere yet.
+    // editor is holding, which is not on disk anywhere yet, and so is the page
+    // a preview draws of it.
     if method == Method::POST && path == "/wordcount" {
         return crate::wordcount::post(&state, body).await;
+    }
+    if method == Method::POST && path == "/preview" {
+        return crate::preview::post(&state, query, body).await;
     }
 
     // A publish is a write in two halves: what it would do, and doing it. Both
@@ -593,6 +597,53 @@ fn failing(status: StatusCode, code: &'static str, message: &str, field: &str) -
         body,
     )
         .into_response()
+}
+
+/// One query parameter, percent-decoded.
+///
+/// A parameter is read the way a browser's query string is written: `+` is a
+/// space and `%` names a byte, which is what Go's `URL.Query` does before a
+/// handler ever sees a value.
+pub(crate) fn parameter(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == name {
+            return Some(unescape(value));
+        }
+    }
+    None
+}
+
+fn unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'+' => {
+                out.push(b' ');
+                at += 1;
+            }
+            b'%' if at + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => {
+                        out.push(byte);
+                        at += 3;
+                    }
+                    None => {
+                        out.push(bytes[at]);
+                        at += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Reads a request's JSON as the Go side's decoder does.

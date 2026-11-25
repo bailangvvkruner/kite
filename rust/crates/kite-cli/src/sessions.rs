@@ -66,7 +66,8 @@ pub async fn login(state: &State, headers: &HeaderMap, body: Body) -> Response {
 /// has already expired is not an error a client can do anything with.
 pub async fn logout(headers: &HeaderMap) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Ok(value) = axum::http::HeaderValue::from_str(&auth::cleared_cookie(auth::secure(headers)))
+    if let Ok(value) =
+        axum::http::HeaderValue::from_str(&auth::cleared_cookie(auth::secure(headers)))
     {
         response
             .headers_mut()

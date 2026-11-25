@@ -34,6 +34,8 @@ mod media;
 mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
 mod plugin;
+// What a draft will look like, drawn by the same renderer a build uses.
+mod preview;
 // What a package says it needs of Kite, in the version ranges a theme or a
 // plugin writes.
 mod project;
