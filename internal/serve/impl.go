@@ -36,13 +36,25 @@ const implStartTimeout = 30 * time.Second
 // because a route moved would hide the editor from an author who is allowed to
 // use it.
 func StartImpl(ctx context.Context, bin, dir string, writable bool, log *slog.Logger) (*url.URL, func(), error) {
+	return StartImplOn(ctx, bin, dir, "127.0.0.1", writable, log)
+}
+
+// StartImplOn is [StartImpl] with the address the child is asked to listen on.
+//
+// An implementation is answerable for the address it was given as well as for
+// the project in it: whether the studio needs an account, and whether it may
+// answer at all, are decided from where it can be reached. A test of that has
+// to be able to start the child somewhere other than the loopback, and to know
+// where to connect: the child says so, and an unspecified listening address is
+// not a place to connect to.
+func StartImplOn(ctx context.Context, bin, dir, addr string, writable bool, log *slog.Logger) (*url.URL, func(), error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 
-	cmd := exec.CommandContext(ctx, bin, "serve", "--addr", "127.0.0.1", "--port", "0", "--exit-with-stdin")
+	cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0", "--exit-with-stdin")
 	if writable {
 		cmd.Args = append(cmd.Args, "--write")
 	}

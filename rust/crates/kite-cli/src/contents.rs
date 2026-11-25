@@ -52,6 +52,13 @@ pub struct State {
     /// publishes, and the client keeps what it fetches under `.kite/cache` so
     /// that reading a studio page does not need the network twice.
     pub apps: Apps,
+    /// The first run of a server nobody has claimed yet, when this is one.
+    ///
+    /// It is decided by [crate::serve] from the address the server was asked
+    /// for and the account it found: a studio that other machines can reach and
+    /// nobody owns answers the form that claims it, and nothing else. A server
+    /// on this machine alone has no flow, which is the ordinary case.
+    pub setup: Option<Arc<crate::setup::Setup>>,
 }
 
 impl State {
@@ -60,6 +67,7 @@ impl State {
         root: &std::path::Path,
         writable: bool,
         may_open: bool,
+        setup: Option<Arc<crate::setup::Setup>>,
     ) -> anyhow::Result<Arc<Self>> {
         let project = Live::open(root)?;
         let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
@@ -71,6 +79,7 @@ impl State {
             guard,
             may_open,
             apps: Apps::new(root),
+            setup,
         }))
     }
 

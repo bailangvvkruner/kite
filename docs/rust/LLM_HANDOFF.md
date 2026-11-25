@@ -321,6 +321,10 @@ go test -count=1 -run Parity -v ./internal/cli/
     推论：**任何“发布者存在吗”的题，先问“这服务器能写吗”**。
 99. **[S34] `strings.TrimSpace` 在拼接之后**：`name=TrimSpace("Kite "+repo)` 在没仓库时是 `Kite`（无尾空格），
     写成 `format!("Kite {repo}")` 会变成 `name=Kite+`——URL 编码把那个空格变成加号，误差一字节也不隐藏。
+100. **[S35] 前置服务器先答自己的门，转发在后**：`--impl=rust` 时前置 Go 在**转发之前**按
+    `opts.Auth.Required()` / setup gate 判一次。所以“被代理的那一侧到底怎么答”**只能直连子进程端口**：
+    等待中的服务器（`setup_required`）与已认领的服务器（会话只在造它的一侧有效）都是这样。
+    推论：凡是“门”的题，对拍必须有一半走直连，否则比的是前置的两份拷贝。
 
 ---
 
@@ -2223,6 +2227,71 @@ Go 答 **501 `this project does not publish with git`**，而我答 200 加完�
 
 ---
 
+## 5.31 S35：`POST /setup` ——“谁拥有这台服务器”，和一道只能直连才能问的门
+
+**为什么是它**：从容器里第一次打开工作室的人，看到的就是这个表单。它是剩下的单位里**唯一一条
+未登录调用者能写的路**，也是 Rust 侧最后一条“直接拒绝”（原来 `serve.rs` 遇到非 loopback +
+无账号直接退出）。
+
+**搬了什么**：
+
+- `rust/crates/kite-cli/src/setup.rs`（全量重写，~300 行/3 单测）——`Setup { done: AtomicBool }`
+  （`new`/`pending`/`finish`，只向一个方向走）、`PATHS`、`get`（pending 时答全形状，否则 `nothing()`）、
+  `post`（409 `already_set_up` → 读体 → 405 `read_only` → 逐条 `check_setting` → 密码长度 → 写 settings →
+  写账号 → `adopt` → `finish` → `start` → `SessionInfo` + cookie）；
+- `settings.rs`：`check_setting` 升 `pub(crate)`；新增 **`write_setup(root, values)`**——复用
+  `write_settings(root, "", &stored)`（空 revision，即“没有人在编辑”），`PutError` 映射与写设置一样；
+- `wire.rs`：`SetupState` 长成全形状（`required` + `site` + `user` + `min_password_length` + `new_site`，
+  各字段按 Go 的 `omitempty` 省）；`SiteSettings` 加 `Deserialize`（表单要读回它）；
+- `contents.rs`：`State` 加 `setup: Option<Arc<Setup>>`，`open` 变四参；
+- `api.rs`：`POST /setup` 进写区（在 gate 之后，所以这是唯一一条未验证调用者能走的写）、
+  `gate()` 开头加 setup 门；
+- `serve.rs`：放开非 loopback——`waiting = elsewhere && !claimed`，`waiting && !writ` 报 Go 那三行，
+  否则把 flow 交给 `State`；握手行用 `told_where` 把 `0.0.0.0` 说成 `localhost`；
+- `internal/serve/impl.go`：新增 **`StartImplOn(ctx, bin, dir, addr, writable, log)`**，`StartImpl` 变一行封装。
+
+**本轮的真发现：正在等待的服务器，只有它自己的端口能问**（D144、铁律 #100）
+
+第一版对拍把“等待期间读草稿被拒”写成 `sameAnswer(fromGo, fromRust)`。它绿了，而且是**假绿**：
+`--impl=rust` 时前置 Go 在**转发之前**跑自己的 gate，所以从前面问到的 403 是 Go 的 403，两侧都一样——
+比的是同一份代码。要问“Rust 也拒吗”，只能 `http.DefaultClient` 直连子进程端口（`tellRust`）。
+同样的原因让“认领之后会话能用”那条在第一版硬红：前置还是 pending，它把 `/account` 拦下了。
+**门在前、转发在后**，这条对以后每一条与“门”相关的搬动都成立。
+
+**第二个发现：setup 有两条路，只有一条是“服务器的形状”**
+
+Go 侧 `internal/setup` 里有两个入口：`setup.New(root, guard)`（服务器首跑向导——就是本轮这条）
+和 `setup.NewSite(root)`（CLI 在**空文件夹**里建站，`first_run.go`）。后者才设 `new_site:true`。
+serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍存在于形状里**；Rust 侧照这样做，
+不造假分支（§7-81 记账：空文件夹首跑未搬）。
+
+**第三个（编译期）教训**：`#[serde(default)]` 标在结构体上要求该结构体**实现 `Default`**——
+`Form` 忘了 derive，`api::read<T: DeserializeOwned>` 直接不满足约束。
+
+**对拍的写法**（`internal/serve/setup_write_parity_test.go`，2 条 + `rustImplOn`）：
+
+- `waiting(root, write)` 把两侧按这种部署的方式起起来：`Addr: "0.0.0.0:1717"`、`Admin`、`Write`，
+  Rust 侧用 `rustImplOn(…, "0.0.0.0", …)`；
+- “等待中”一条：`GET /setup` 比整份字节（title 从项目来、`min_password_length:8`、**没有** `new_site`）；
+  `contents`/`settings`/`site`/`account` 四条**直连**比 403 `setup_required` 整份答案；
+  `setup`/`auth/session` 两条放行且两侧一致；
+- “认领”一条：空标题的表单两侧都 400 **字节相同**，且两侧都**没有** `account.json`；填好的表单两侧
+  都 200，答案去掉 `expires_at`（两侧启动时刻不同）后相等，cookie 只比属性（`Path`/`Max-Age`/`HttpOnly`/
+  `SameSite`）不比 token（密钥各自生成）；`kite.yaml` **逐字节相同**且确实写进了新标题；`account.json`
+  去掉 `password`/`secret`/`updated_at` 后相等；第二次 POST 409；各自签发的 cookie 在自己那一侧能读 `/account`。
+- `TestTheRustApiSaysWhichRequestItCannotAnswerYet` 的第一个样本从 `POST /setup` 换成 `POST /site/pin`
+  （它还必须 501，且是“一个自己有话要说的写”的形状）。
+
+**验证**：`kite-cli --bins` **191 passed**（S34 的 187 + setup 3 + serve 2，减掉旧 setup 里那条
+“没有账号就不等待”——它测的是一个不再存在的布尔值）；clippy `-D warnings` 干净
+（红过一次 `result_large_err` → D145）；`rustfmt --edition 2024` 只碰本轮七个文件；服务对拍 **90/90 全绿**
+（88 + 2，整包 170.1s，`-count=1` 一次过）；**e2e 17 passed / 1 failed**（仍是 `github.spec.ts`，Go 上也红）。
+
+**Go 侧唯一改动**：`internal/serve/impl.go` 加 `StartImplOn`（净增）。这是**测试地基**而不是实现：
+没有它就无法在非 loopback 上起一个子进程并知道去哪连。铁律 #13 的例外表里记一笔。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2366,6 +2435,12 @@ Go 答 **501 `this project does not publish with git`**，而我答 200 加完�
 | D137 | 11-29 | **`GET|DELETE /github` 只答本机可答的两问**（token 来源、remote 指向），`PUT` 没搬 | connect 要建仓库、写 workflow、开 Pages、push，全是真网络面；那两个答案**零网络**、不会转圈，先让发布面板第一屏有真数据（§7-80） |
 | D138 | 11-29 | **非 git 发布者 → 501 `read_only` “this project does not publish with git”**，且先于写门 | 照 Go 的 `githubOf` 先于 `writable` 的顺序；**离线结论**：这条在只读服务器上也成立——“没有发布者”与“不能写”在 Go 侧是同一个 nil（§5.30） |
 | D139 | 11-29 | **`published_here = state.writable && publisher ∈ {"", "git"}`**，`DELETE /github` 不再单设写门 | Go 没有 writer 就不建 publisher（铁律 #98），所以“只读”这一支在 `/github` 上不可达；写一个永远不跑的分支就是骗自己 |
+| D140 | 11-30 | **setup flow 只在 `elsewhere && !claimed` 时存在，且 `--write` 是前提** | 与 Go `server.go` 的三个条件一一对应；只读 + 非 loopback + 无账号仍报错，那三行文案逐字对齐（§5.31）。flow 的“有没有”决定 gate，而不是“该不该” |
+| D141 | 11-30 | **`POST /setup` 的顺序：settings → account → adopt → finish → start**（与 Go `Setup.Post` 一致） | 写账号成功才关 flow：任何一步失败，留下的都是一个可以重试的表单，而不是一个进不去的服务器。`finish` 在 `adopt` 之后、`start` 之前——先承认“这台服务器已被认领”，再把会话发出去 |
+| D142 | 11-30 | **gate 白名单 `PATHS = ["/openapi.json", "/setup", "/auth/session"]`**，其余（含读）403 `setup_required` | 先到先得的窗口只够认领空工作室，不够读草稿；三个例外都是“认领它的人必须先看见”的东西 |
+| D143 | 11-30 | **`SetupState` 的"没有"用 `nothing()` 构造；`site` 复用 `wire::SiteSettings`** | `GET /setup` 与 `GET /settings` 描述同一个站，形状必须由同一个类型给（skip-if-empty 一致）；`nothing()` 是一个构造器而不是零值，让“不是 setup 服务器”写出来就是 `{"required":false}` |
+| D144 | 11-30 | **`StartImplOn(ctx, bin, dir, addr, writable, log)`；“听地址”与“连地址”分开** | 子实现要对“被给的地址”负责（Go 侧同一条：`StartImpl` 现在只是 `StartImplOn(…, "127.0.0.1", …)` 的一行封装）。`told_where` 把 `""`/`0.0.0.0`/`::` 映射成 `localhost`（对齐 Go `displayURL`），带冒号的 host 方括号化——测试靠这个找到它 |
+| D145 | 11-30 | **`described_values` 的拒绝是 `(field, problem)`，不是 `Response`** | clippy `result_large_err`：把一个 128 字节的答案背在**成功**返回值上，代价由每次调用付；答案的形状是调用者的事（铁律 #15：Rust 写法） |
 
 
 ---
@@ -2383,10 +2458,10 @@ Go 答 **501 `this project does not publish with git`**，而我答 200 加完�
    S30 账号写面（`PUT|DELETE /account/credentials`、`DELETE /account/sessions`、`POST /auth/login|logout`）、
    S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级）、
    S32 `POST /publish/push`、S33 账号写面（`PUT /account/profile`、`PUT|DELETE /account/avatar`）、
-   S34 `GET|DELETE /github`）。
+   S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门）。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
-   剩下的单位仍是屏幕：`POST /setup`、`/preview`、`PUT /github`（connect，真网络面）、`POST /site/pin`、
-   `POST /export`、站点渲染与 CLI。
+   剩下的单位仍是屏幕：`/preview`、`PUT /github`（connect，真网络面）、`POST /site/pin`、
+   `POST /export`、空文件夹首跑（§7-81）、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -2676,3 +2751,14 @@ Go 答 **501 `this project does not publish with git`**，而我答 200 加完�
     所以那三个键现在是“永远不出现”而不是“答成空”。同样没搬的还有它写的 `.kite/secrets/github.json` 的
     **创建**（对拍里是测试直接写这个文件，形状按 `githubAccount`）。哪天搬它，需要一套能“假装成 GitHub”的
     本地服务（或录制的响应），否则对拍只能比“拒绝的那一支”。
+81. **空文件夹首跑未搬**（S35）：Go 有两条首跑路——服务器的 flow（`setup.New`，S35 已搬）与
+    CLI 在**空文件夹**里建站（`setup.NewSite`，`internal/cli/first_run.go`）。后者才设 `new_site:true`。
+    Rust 的 `serve.rs` 只会在“非 loopback + 无账号”时建 flow，所以 `new_site` 在 serve 上**恒假**
+    （字段保留、分支不造假）。搬它时要比的是“空文件夹 + `kite new`”整套落盘字节。
+82. **setup 的白名单里 `openapi.json` 没对拍**（S35）：gate 放行它（与 Go 的 `setupPaths` 一致），
+    但 Rust 侧根本没有这份文档的生成器（它是 Go 的 spec 派生出来的）。现在直连 Rust 问
+    `/api/v1/openapi.json` 拿到的是 404/501，而 Go 是 200。**任何一个客户端都不在等待期间读它**，
+    所以对拍没把它列进两边都能答的那一组；哪天搬 spec 生成，这条自动到期。
+83. **setup flow 的两条启动文案只有 stderr**（S35）：只读 + 非 loopback + 无账号时 Go 报三行、
+    `waiting && !write` 报同样的三行，都是 `bail!`。对拍拿不到它（子进程退出才说），只能靠人手比。
+    实际上这一轮也没跑过只读非 loopback 的 e2e：`--admin --write` 才是面板的常态。

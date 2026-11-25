@@ -82,7 +82,7 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 		// One for each shape of "not there yet": a write with an answer of its
 		// own to make, a read whose whole body is a rendering, and a route that
 		// is a surface rather than a document.
-		{http.MethodPost, "/api/v1/setup"},
+		{http.MethodPost, "/api/v1/site/pin"},
 		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
 		{http.MethodPost, "/api/v1/themes"},
 	} {
@@ -183,13 +183,23 @@ func rustImpl(t *testing.T, dir string) *url.URL {
 // which is a fact `/site` reports and a client acts on.
 func rustImplWriting(t *testing.T, dir string, writable bool) *url.URL {
 	t.Helper()
+	return rustImplOn(t, dir, "127.0.0.1", writable)
+}
+
+// rustImplOn is rustImplWriting on an address of the caller's choosing: whether
+// a studio needs an account, and whether it may answer at all, are decided from
+// where it can be reached, so a comparison of that has to be able to start the
+// two implementations somewhere other than the loopback. The child says where
+// to connect, which is not the address it was asked to listen on.
+func rustImplOn(t *testing.T, dir, addr string, writable bool) *url.URL {
+	t.Helper()
 	bin := os.Getenv("KITE_RUST_BIN")
 	if bin == "" {
 		t.Skip("set KITE_RUST_BIN=rust/target/debug/kite to compare implementations")
 	}
 	// Started in the project, not in a scratch directory: it reads the project
 	// it is asked about, so a child that cannot open one cannot answer either.
-	base, stop, err := serve.StartImpl(context.Background(), bin, dir, writable, quietLog())
+	base, stop, err := serve.StartImplOn(context.Background(), bin, dir, addr, writable, quietLog())
 	if err != nil {
 		t.Fatalf("start the rust implementation: %v", err)
 	}

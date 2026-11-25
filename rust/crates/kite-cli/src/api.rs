@@ -135,6 +135,20 @@ fn gate(
     path: &str,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
+    // A server nobody has claimed has no account, so the check below would pass
+    // everything through. The flow that claims it is the one open door, and it
+    // is deliberately open, so nothing else may answer: an unconfigured server
+    // is one anyone can reach, and its drafts are not a welcome message.
+    if let Some(setup) = state.setup.as_ref()
+        && setup.pending()
+        && !crate::setup::PATHS.contains(&path)
+    {
+        return Some(fail(
+            StatusCode::FORBIDDEN,
+            "setup_required",
+            "this server has not been set up yet",
+        ));
+    }
     let guard = &state.guard;
     if is_public(path) || !guard.required() {
         return None;
@@ -208,7 +222,7 @@ async fn answer(
     // way: it is the API's surface, not this implementation's progress.
     if method == Method::GET {
         if path == "/setup" {
-            return crate::setup::get().await;
+            return crate::setup::get(&state).await;
         }
         if path == "/site" {
             return crate::site::get(&state).await;
@@ -322,6 +336,11 @@ async fn answer(
         return crate::publish::push(&state, body).await;
     }
 
+    if method == Method::POST && path == "/setup" {
+        // Claiming the server: the only write that answers to a caller nobody
+        // has ever checked, because there is nothing yet to check them against.
+        return crate::setup::post(&state, headers, body).await;
+    }
     // Signing in is how a session is minted, and it is one of the two questions a
     // caller without one may ask. Signing out is the other, and it answers even
     // when there was no session to end.

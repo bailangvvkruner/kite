@@ -1061,7 +1061,7 @@ pub(crate) fn refused_sign_in(why: SignIn) -> Response {
 }
 
 /// Why a change was not made, in the API's words.
-fn refused_account(refused: Refused) -> Response {
+pub(crate) fn refused_account(refused: Refused) -> Response {
     match refused {
         Refused::Field { field, message } => {
             api::fail_field(StatusCode::BAD_REQUEST, "invalid_request", field, &message)

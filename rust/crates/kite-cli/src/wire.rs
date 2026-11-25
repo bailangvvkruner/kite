@@ -107,6 +107,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero(value: &i32) -> bool {
+    *value == 0
+}
+
 /// The name Go's decoder gives a value in its refusal to read it as another.
 pub(crate) fn json_kind(value: &Value) -> &'static str {
     match value {
@@ -209,13 +213,25 @@ pub struct SiteInfo {
 
 /// What a server says about its first run.
 ///
-/// `required` is the whole answer this implementation can give: the rest of the
-/// Go side's `SetupState` describes a form -- the site as configured now, an
-/// account name to suggest, the shortest password that would be kept -- and
-/// none of it is asked for by a server that has no accounts to create.
+/// Everything but `required` is absent once there is nothing left to do, and the
+/// rest is what the form starts from: the project's own description, the name to
+/// suggest, and the shortest password that would be kept. A client needs the
+/// last one to refuse a short password before asking a server that anyone can
+/// reach at this point to do it.
 #[derive(Debug, Serialize)]
 pub struct SetupState {
     pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<SiteSettings>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub min_password_length: i32,
+    /// A folder with no site in it yet, where the form describes the site and
+    /// asks for no account. Not a state this server can be in, and kept in the
+    /// shape so that a client reading it needs no special case.
+    #[serde(skip_serializing_if = "is_false")]
+    pub new_site: bool,
 }
 
 /// What a client is told about signing in.
@@ -378,7 +394,13 @@ pub struct MenuEntry {
 }
 
 /// The site's own description.
-#[derive(Debug, Serialize)]
+///
+/// Read as well as written, because the first-run form sends back what it was
+/// given plus the two answers the project cannot supply. An unknown field is
+/// refused here for the same reason it is refused in the body it travels in:
+/// dropping it silently would let a client believe it had described itself.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SiteSettings {
     pub title: String,
     #[serde(skip_serializing_if = "String::is_empty")]

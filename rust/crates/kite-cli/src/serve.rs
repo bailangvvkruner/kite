@@ -35,17 +35,27 @@ pub struct Serve {
 
 impl Serve {
     pub async fn run(self) -> anyhow::Result<()> {
-        // A studio with no account is open to whoever can reach it. The Go side
-        // answers that address by guiding the first visitor through setup;
-        // this binary can read an account but cannot yet create one, nor sign
-        // anybody in, so a studio on a public address would have no way back in.
-        // Refusing is the honest version of the same rule, and it is re-decided
-        // in the slice that ports signing in.
-        if reachable_from_elsewhere(&self.addr) {
+        // A studio with no account on an address other machines can reach has to
+        // be answered by something, and refusing was not that answer: a container
+        // has no terminal to run `kite auth set-password` in, so refusing left
+        // whoever deployed it with a restart loop and a log line to read. It comes
+        // up in setup instead -- the form that claims it, and nothing else until
+        // it has an owner (see [crate::setup]). The window that leaves open is
+        // the cost of being able to install a server from a browser at all, and
+        // it is closed before it is reachable by an account from the environment
+        // or from a file. A read-only server cannot use the flow, which writes
+        // both an account and the site's description, so it is still refused.
+        let root = std::env::current_dir()?;
+        let elsewhere = reachable_from_elsewhere(&self.addr);
+        let claimed = crate::auth::open(&root)?.is_some();
+        let waiting = elsewhere && !claimed;
+        if waiting && !self.write {
             anyhow::bail!(
-                "serve: {addr} can be reached from other machines and this implementation cannot \
-                 yet sign anyone in, so the studio would be open to anyone;\n       bind 127.0.0.1 (or ::1) for now",
-                addr = self.addr
+                "serve: {addr} can be reached from outside this machine and this project has no \
+                 account, so the studio would be open to anyone;\n       set one with `kite \
+                 auth set-password`, with KITE_ADMIN_USER and KITE_ADMIN_PASSWORD,\n       or add \
+                 --write to be guided through setup in a browser",
+                addr = told_address(&self.addr, self.port),
             );
         }
         if self.exit_with_stdin {
@@ -56,11 +66,18 @@ impl Serve {
         // The project is read before the handshake, not after: a parent that
         // was told "serving" should not then discover this binary cannot open
         // the very project it was started in.
-        let may_open = !reachable_from_elsewhere(&self.addr);
-        let state = crate::contents::State::open(&std::env::current_dir()?, self.write, may_open).await?;
+        let state = crate::contents::State::open(
+            &root,
+            self.write,
+            !elsewhere,
+            waiting.then(crate::setup::Setup::new),
+        )
+        .await?;
         // One line, and early: whatever starts this from a test or a script has
-        // to be able to find the port that was picked.
-        println!("serving http://{local}");
+        // to be able to find the port that was picked. The address in it is one
+        // that can be dialled, not just the one that was asked to listen: an
+        // unspecified host is a direction to listen in, not a place to go.
+        println!("serving http://{}", told_where(&self.addr, local.port()));
         if !crate::web::built() {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
@@ -74,6 +91,25 @@ impl Serve {
         };
         axum::serve(listener, crate::web::router().fallback(api)).await?;
         Ok(())
+    }
+}
+
+/// The address as an operator would say it: a host and a port, with a host that
+/// holds colons bracketed so that the result can be read back.
+fn told_address(addr: &str, port: u16) -> String {
+    if addr.contains(':') {
+        format!("[{addr}]:{port}")
+    } else {
+        format!("{addr}:{port}")
+    }
+}
+
+/// Where a client of this server should go, given what it was asked to listen
+/// on and the port the operating system handed out.
+fn told_where(addr: &str, port: u16) -> String {
+    match addr {
+        "" | "0.0.0.0" | "::" => told_address("localhost", port),
+        elsewhere => told_address(elsewhere, port),
     }
 }
 
@@ -117,7 +153,22 @@ fn watch_owner() {
 
 #[cfg(test)]
 mod tests {
-    use super::reachable_from_elsewhere;
+    use super::{reachable_from_elsewhere, told_address, told_where};
+
+    #[test]
+    fn an_address_is_spelled_the_way_it_can_be_read_back() {
+        assert_eq!(told_address("0.0.0.0", 1717), "0.0.0.0:1717");
+        assert_eq!(told_address("::", 1717), "[::]:1717");
+        assert_eq!(told_address("127.0.0.1", 0), "127.0.0.1:0");
+    }
+
+    #[test]
+    fn a_listening_address_is_not_where_a_client_goes() {
+        assert_eq!(told_where("0.0.0.0", 1717), "localhost:1717");
+        assert_eq!(told_where("::", 1717), "localhost:1717");
+        assert_eq!(told_where("127.0.0.1", 1717), "127.0.0.1:1717");
+        assert_eq!(told_where("::1", 1717), "[::1]:1717");
+    }
 
     #[test]
     fn this_machine_is_not_elsewhere() {

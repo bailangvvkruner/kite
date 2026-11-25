@@ -292,15 +292,13 @@ pub async fn update(state: &State, headers: &HeaderMap, body: Body) -> Response 
             }
         }
         if !problem.is_empty() {
-            return api::fail_field(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                path,
-                &problem,
-            );
+            return api::fail_field(StatusCode::BAD_REQUEST, "invalid_request", path, &problem);
         }
         // A null takes the key out, which puts the default back.
-        stored.insert(path.clone(), (!value.is_null()).then(|| Value::from_json(&value)));
+        stored.insert(
+            path.clone(),
+            (!value.is_null()).then(|| Value::from_json(&value)),
+        );
     }
 
     match write_settings(&project.root, &if_revision, &stored) {
@@ -336,9 +334,12 @@ pub async fn update(state: &State, headers: &HeaderMap, body: Body) -> Response 
 /// stays cheap for the caller that does answer with one.
 async fn read_values(body: Body) -> Result<Map<String, Json>, (StatusCode, String)> {
     let malformed = |message: String| (StatusCode::BAD_REQUEST, message);
-    let bytes = axum::body::to_bytes(body, MAX_BODY)
-        .await
-        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "the body is too large".to_owned()))?;
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the body is too large".to_owned(),
+        )
+    })?;
     match serde_json::from_slice::<Json>(&bytes) {
         // A body of `null` decodes into a nil map on the Go side, which is a map
         // with nothing in it rather than a refusal.
@@ -373,7 +374,7 @@ use crate::wire::json_kind;
 /// The admin offers a list rather than a text box for most of these, but the
 /// admin is not the only client: the whole point of it going through the public
 /// API is that something else can too.
-fn check_setting(path: &str, value: &Json) -> String {
+pub(crate) fn check_setting(path: &str, value: &Json) -> String {
     // The Go side reads a value as text with a type assertion that can fail,
     // which reads as the empty text: a number where text belongs is caught by
     // the kind check below rather than here.
@@ -809,6 +810,28 @@ fn write_settings(
         .map_err(|err| PutError::Broken(format!("file store: write {}: {err}", config::NAME)))
 }
 
+/// Writes the values a first run describes the site with.
+///
+/// There is no revision to compare against, because there was no form drawn
+/// from one: the first-run form is filled in from the project a moment before
+/// it is opened, and the person answering it is the only one who has ever
+/// looked at it. The values are the ones the settings endpoint would write, and
+/// they are written by the same code, so a site claimed through a browser is
+/// configured exactly like one whose settings were saved afterwards.
+pub(crate) fn write_setup(root: &Path, values: &[(String, String)]) -> Result<(), String> {
+    let mut stored: BTreeMap<String, Option<Value>> = BTreeMap::new();
+    for (path, text) in values {
+        stored.insert(
+            path.clone(),
+            Some(Value::from_json(&Json::String(text.clone()))),
+        );
+    }
+    write_settings(root, "", &stored).map_err(|err| match err {
+        PutError::Conflict { .. } => "settings changed since they were loaded".to_owned(),
+        PutError::Invalid(message) | PutError::Broken(message) => message,
+    })
+}
+
 /// Stores bytes at a project relative path atomically: the bytes land in a
 /// temporary file on the same filesystem, are flushed, and only then replace the
 /// target. A crash therefore leaves either the old file or the new one, never a
@@ -821,9 +844,7 @@ pub(crate) fn write_atomically(root: &Path, rel: &str, data: &[u8]) -> std::io::
     let staging = root.join(".kite/tmp");
     std::fs::create_dir_all(&staging)?;
     let (temporary, mut file) = create_temporary(&staging)?;
-    let written = file
-        .write_all(data)
-        .and_then(|()| file.sync_all());
+    let written = file.write_all(data).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {
         let _ = std::fs::remove_file(&temporary);
