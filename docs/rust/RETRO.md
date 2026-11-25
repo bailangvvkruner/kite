@@ -1895,6 +1895,63 @@ PowerShell 5.1 的 `Get-Content` **没有 BOM 时按 ANSI（GBK）读**，于是
 - **先造语料再写实现**：本轮两个“不是被红抓到”的坑（`null`、`?v=` 之后的形状）都是先想语料想出来的，
   这条路比“写完等对拍”快。
 
+## S34：到 GitHub 的链接——一个“没建出来的对象”，和一句 `TrimSpace`
+
+这一轮搬的是发布面板的第一屏：`GET /api/v1/github`（这个站连着哪个仓库、token 从哪来）
+与 `DELETE /api/v1/github`（忘掉工作室保存的那个）。都是本机可答的题：token 是一个文件或一个环境变量，
+仓库是远端地址自己说的。`PUT`（建仓库、开 Pages、推）没碰（§7-80）。
+
+**先说代码里最不“像 Go”的地方**（D136）：`kite-cli` 没有 `url` crate，也故意不加，所以
+`github_repo` 是手写的三个分支：`scp` 形的 `git@github.com:owner/name`、`scheme://[user[:pass]@]host[:port]/path`、
+其他一律“没有仓库”。写完才发现有一处必须复刻：Go 的 `u.Path` 是**解码过**的，所以 `%2Egit`/`%20` 要解。
+这类“库顺手做的事”在 Rust 里都是手写，每写一个都得问一句“Go 那边是哪一步做的”。
+
+**然后是对拍抓到的两件真事。**
+
+第一件大（D139、铁律 #98）：**只读服务器上的 `GET /github` 是 501，不是 200。**
+我把“这个项目怎么发布”当成一个配置事实（`publisher: git|none`），在 Rust 里写成
+`matches!(publisher, "" | "git")`；Go 的答案是 `view.Publisher.(publish.GitHub)` 的**类型断言**，
+而 `view.Publisher` 只在服务器有 writer 时才被建出来。于是“不能写”与“不发布”在 Go 里是**同一个 nil**，
+连“this server is read only”那句都轮不到。
+写这段时我还认认真真排了序（“501 先于 405，因为 Go 的 `githubOf` 先于 `writable`”），
+**结果 405 这个分支根本不可达**——序列里有一支是死代码，而我没意识到。现在它被删了，`published_here` 一个函数说明两件事。
+
+这件事的形状很像 S31 那次“谁记得”：**同一个名字（publisher）在两个实现里指的东西不同**——
+我这边是一段配置，Go 那边是一个可能不存在的对象。只要搬的是“对象的有无”，就不能用“值的比较”去对。
+
+第二件小（铁律 #99）：`new_token_url` 里 `name` 是 `TrimSpace("Kite "+repo)`。没仓库时 Go 给 `Kite`，
+我写成 `format!("Kite {repo}")` 就变成 `Kite ` → URL 编码 `Kite+`。
+**差一个空格，在一个 URL 里长成一个 `+`**——对拍里一眼看见，因为两侧的 `new_token_url` 整串都在比。
+
+**另外一件不是“新知识”但值得记的**：对拍里十一条远端地址那一桌，前五条（https/无 `.git`/带端口/scp/ssh）
+全部一次绿，后六条（GitLab、本地裸目录、`github.com/owner` 无仓库名、多一层路径）也是。
+这说明 `github_repo` 这一小块是我这几轮写对的少数东西之一——因为**它没有状态**，
+输入一个字符串，输出一个字符串，没有谁记得什么。反过来，凡是“要问另一个人（git、文件、环境）”的函数，
+这一轮都至少红一次。
+
+**这一轮没验到的**：`PUT /github` 那条整支（真网络，§7-80）；`GitHubState` 里 `done`/`pages_url`/`warnings`
+三个键永远是“不出现”而不是“空”；`token` 文件是测试直接写的，不是 connect 写的（形状按 `githubAccount` 抄的）。
+
+**地雷（新的）**
+
+- **“配置”与“对象”不是一回事**：Go 里很多东西是“有没有被建出来”（`Publisher`、`Writer`、`Reader`），
+  而不是“配置里写了什么”。搬到 Rust 时先问“Go 那个值什么时候是 nil”。
+- **`strings.TrimSpace` 在拼接之后**：`TrimSpace("a "+b)` ≠ `TrimSpace("a ")+b`，而 URL 编码会把两种差别
+  变成一个 `+` 或没有——**最隐蔽的一字节**。
+- **不可达的分支要删，不要留**：它看上去在“兼顾顺序”，实际上在骗下一个读者（也骗自己以为已经想过顺序）。
+
+
+## 小结：到 S34 为止的形状
+
+Go 侧还剩的 API 面：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`PUT /github`（connect），
+以及整个站点渲染。**发布面板的“读”这一半（`/publish` 与 `/github`）在 Rust 侧**，包括“token 从哪来”
+与十二种远端地址。服务对拍 **88 条**全绿，e2e 仍是 17/1（唯一红 `github.spec.ts`，Go 上也红）。
+
+一句真话：**这一轮的红不在我搬的那一行，而在我以为“不用问”的那一行。**
+只读服务器上 `GET /github` 答 501，这不是 `/github` 的规矩，而是“没有 writer 就没有 publisher”的后果；
+我把它当成配置，Go 把它当成对象的有无（D139）。剩下的里，`/preview` 与渲染是同一个“什么算页面”的题，
+`POST /setup` 是“谁拥有这台服务器”的题，`PUT /github` 是真网络面的题——三题都比前面任何一轮大。
+
 ## 小结：到 S33 为止的形状
 
 Go 侧还剩的 API 面：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`/github`，以及整个站点渲染。

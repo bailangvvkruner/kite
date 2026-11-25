@@ -229,6 +229,28 @@ struct Answer {
     message: String,
 }
 
+/// The link between this project and GitHub: where its token comes from -- never
+/// the token -- and the repository its remote points to.
+///
+/// A connect also records what it did, and where Pages serves the site; neither
+/// is ever known here, so neither is written. An omitted field and an empty one
+/// are the same answer to a client, and only one of them is what the Go side
+/// sends.
+#[derive(Debug, Default, Serialize)]
+pub struct GitHubState {
+    /// `saved`, `environment`, or empty when there is no token at all.
+    pub token: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub remote: String,
+    /// GitHub's form for a fine-grained token, prefilled with what connecting
+    /// needs. Always present, repository or not.
+    pub new_token_url: String,
+}
+
 /// A refusal, which is a conflict with the state of the repository rather than a
 /// fault in the request.
 fn refused<'a>(

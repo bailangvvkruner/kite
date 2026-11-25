@@ -20,18 +20,18 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.29（S33）与 §7。
-> 一句话现状（S33 结束）：`--impl=rust` 下 API 已逐字节搬到“除了 `/setup` 的写面、
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.30（S34）与 §7。
+> 一句话现状（S34 结束）：`--impl=rust` 下 API 已逐字节搬到“除了 `/setup` 的写面、
 > `/preview` 与站点渲染之外的绝大部分”：十六条读（`/setup` `/site` `/auth/session` `/account`
-> `/account/avatar` `/content-types` `/publish` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
+> `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
 > `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 十七条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
+> + 十八条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
 > `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
 > `POST /publish/preflight` `POST /publish` `POST /publish/push` `PUT /account/profile`
 > `PUT|DELETE /account/avatar` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
-> `POST /auth/login|logout` `POST /apps/{kind}/{id}/install|update`）。
-> 服务对拍 81 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`/github` 与站点渲染。
+> `DELETE /github` `POST /auth/login|logout` `POST /apps/{kind}/{id}/install|update`）。
+> 服务对拍 88 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
+> 下一步：`POST /setup`、`/preview`、`POST /site/pin`、`POST /export`、`PUT /github`（connect）与站点渲染。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -314,6 +314,13 @@ go test -count=1 -run Parity -v ./internal/cli/
     要测“前面的 part 被跳过”，必须手拼两段（中间用 `--x` 而不是 `--x--`）。
 97. **[S33] 多段 Range 两侧永远不可能字节相同**：Go 用 `multipart.Writer` 拼，**边界随机**。
     对拍里这类“已知不同”要**单列**并写清各自的答案，不混进“必须相等”的比较（§7-78）。
+98. **[S34] 只读服务器没有发布者**：Go 的 `view.Publisher` 只在有 writer 时才有值，所以
+    `--admin` 不带 `--write` 时 `/github` 答 **501 `this project does not publish with git`**，
+    而不是 405 “this server is read only”——“没发布者”与“不发布”在 Go 侧是同一个 nil。
+    于是 `DELETE /github` 的写门在 Go 侧**不可达**；Rust 侧也把这个门删了（写进 `published_here`）。
+    推论：**任何“发布者存在吗”的题，先问“这服务器能写吗”**。
+99. **[S34] `strings.TrimSpace` 在拼接之后**：`name=TrimSpace("Kite "+repo)` 在没仓库时是 `Kite`（无尾空格），
+    写成 `format!("Kite {repo}")` 会变成 `name=Kite+`——URL 编码把那个空格变成加号，误差一字节也不隐藏。
 
 ---
 
@@ -384,6 +391,8 @@ internal/render/markdown/entities_generate_test.go  生成 `kite-site/src/entiti
 internal/render/markdown/skim_parity_test.go        KITE_RUST_SITE_BIN：59 条语料逐格对拍 Skim
 internal/serve/wordcount_parity_test.go          KITE_RUST_BIN：/wordcount 的整份回答（正文语料 + 拒绝）
 internal/serve/create_parity_test.go             KITE_RUST_BIN：16 条创建 + 7 条拒绝 + 只读，比答案也比落盘文件（§5.17）
+internal/serve/account_write_parity_test.go      KITE_RUST_BIN：资料与头像的写面，比答案也比落盘文件（§5.29）
+internal/serve/github_parity_test.go             KITE_RUST_BIN：`/github` 的读与忘，含十二种远端地址（§5.30）
 internal/cli/impl_e2e_test.go       真进程比：两个 `kite serve` 各占一个端口
 docs/rust/                   本文 + RETRO.md + reference/
 docs/design/rust-port.md     计划（v2）
@@ -2162,6 +2171,58 @@ profile 落盘、图片按字节认、range 解析、ETag 列表）；clippy `-D
 
 ---
 
+## 5.30 S34：`GET|DELETE /github` ——“有没有发布者”不是配置，是服务器
+
+**为什么是它**：发布面板第一屏要说“这个站跟哪个仓库连着、token 从哪里来”。这一题不需要联网：
+token 是一个文件或一个环境变量，仓库是远端地址自己说的。真正网络面的 `PUT /github`（建仓库、
+开 Pages、推）留给以后（§7-80）。
+
+**搬了什么**：
+
+- `rust/crates/kite-cli/src/publish/github.rs`（新，~380 行/5 单测）——`linked`/`forget` 两条路、
+  `described`（一次读文件 + 一次问 git）、`token`（环境变量胜过文件）、`github_repo`（手写的地址解析：
+  `git@github.com:` 与 `scheme://[user[:pass]@]host[:port]/path`，host 大小写不敏感、host 只认
+  `github.com`/`ssh.github.com`、路径做 `%XX` 解码——Go 的 `url.Path` 是解码过的）、`new_token_url`
+  （Go `url.Values.Encode()` 的**按键排序 + `+` 转义**）；
+- `publish/wire.rs`：`GitHubState` 五个字段（`token` 恒有、`new_token_url` 恒有，其余空者省），
+  `done`/`pages_url`/`warnings` 只有 connect 会写，本轮不出现；
+- `api.rs`：`GET /github` 进读区、`DELETE /github` 进写区；`PUT /github` 仍是 501。
+
+**本轮的真发现：“只读服务器没有发布者”**（D139、铁律 #98）
+
+第一次跑对拍，红在一条我以为不用说的用例上：**只读服务器**（`--admin` 不带 `--write`）上 `GET /github`
+Go 答 **501 `this project does not publish with git`**，而我答 200 加完整链接。
+根因不在 `/github`：Go 的 `view.Publisher` 来自 `current.Publisher()`，而**没有 writer 时 Go 根本不建发布者**：
+“服务器不是用来写的”与“项目不发布”在 Go 侧是**同一个 nil**，于是 `githubOf` 的类型断言失败，
+连“this server is read only”那句都轮不到。所以 `DELETE /github` 的写门在 Go 侧**永远不可达**：
+只读 ⇒ 先 501。（我原以为顺序是 501→405，写完发现 405 是死代码，于是把它删了。）
+
+**第二个小坑：`TrimSpace("Kite "+repo)`**
+
+没有仓库时 Go 的 `name` 是 `Kite` 而不是 `Kite `（`strings.TrimSpace` 在拼接**之后**），
+我写成 `format!("Kite {repo}")` 就直接变成 `name=Kite+`——对拍一分钟内抓到（铁律 #99）。
+
+**对拍的写法**（`internal/serve/github_parity_test.go`，7 条）：
+
+- `linking(remote)` 种子 = `committed` + `git remote set-url origin <url>`；十一条地址一桌：https（.git / 无 .git /
+  带端口）、`git@github.com:`、`ssh://`、`ssh.github.com:443`、没有仓库名、多一层路径、GitLab（https/ssh）、
+  本地裸目录——后六条都该答“没有仓库”，但 `new_token_url` 仍然要给；
+- 有 token 的一条：文件带 `login`/`id`/`name`/`updated_at`（connect 写的真实形状）→ `token:"saved"`、`login:"ada"`；
+  `DELETE` 两次都 200，且**盘上的文件不见了**、`repo` 不变；答案里自始至终不出现 token 本身；
+- 环境变量一条：`t.Setenv` 在**起服务器之前**（Rust 是子进程，只认启动时的环境）→ `token:"environment"`，
+  `DELETE` 也不掉它（环境给的不能从工作室拿走）；
+- 读不懂的 token 文件（`{"token": 12}`）：两侧都当“没 token”，不是 500（Go 把 unmarshal 错误吞了）；
+- `publisher: none`：两侧都 501 `this project does not publish with git`，且文件不动；
+- 只读服务器：两侧都 501（就是上面那条发现）。
+
+**验证**：`kite-cli --bins` **187 passed**（182 + 5）；clippy `-D warnings` 干净；
+`rustfmt --edition 2024` 只碰本轮四个文件（这次没有别处的漂移要还原）；
+服务对拍 **88/88 全绿**（整包 188.8s，`-count=1` 一次过）；**e2e 17 passed / 1 failed**
+（仍是 `github.spec.ts`——注意它是**面板的 e2e**，`GET /github` 已经能答，但那条 spec 走的还是
+“连不上就报错”的路径，Go 实现上同样红）。本轮 **Go 侧一行未改**，只新增一个对拍文件。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2297,6 +2358,15 @@ profile 落盘、图片按字节认、range 解析、ETag 列表）；clippy `-D
 | D129 | 11-28 | **`Stopper` 两形照 Go 的两形**：`Problem`（带码）/ `Said`（只有 git 说的话） | 答案 JSON 的差别恰好就是 `problem` 这个字段在不在。把它合成一个“总是有码”的枚举，就得在 Go 没有码的地方造一个码——那是新增契约 |
 | D130 | 11-28 | **`remote_change` 把 fetch 到的远端 commit 一并交回**（`Result<(RemoteChange, String)>`）；`replay` 拿它当父，不用 `git rebase` | 要重建的那棵树必须建在**刚刚量过的那一个提交**上（而不是 `origin/main` 这些可能被并发的 fetch 改掉的 ref）；`git rebase` 会碰作者的工作区与 reflog，`--autostash` 也做不到“只 restore 远端改过的文件” |
 | D131 | 11-28 | **push 成功后 Rust 不调 `Refresh`**（Go 在 `result.Rebased` 后调 `view.Refresh`） | Rust 的页面每次按需读盘，而 `replay` 已经把树、ref 与工作区写成了要答的样子；“刷新”在 Go 里是因为它手上有一个索引快照，在 Rust 里没有可刷的东西（§7-76 记账：哪天加了缓存在这里补） |
+| D132 | 11-29 | **multipart 手写解析器**（`multipart.rs`），不用 `multer` | 要复刻的是 `r.ParseMultipartForm` 的**拒绝形状**（离包限制、缺 part、filename 为空、跳过的 part），而 `multer` 的自定义错误面比解析本身还大；浏览器只发它自己的那一种，手写两百行就够（§5.29） |
+| D133 | 11-29 | **avatar 的 GET 自实现 `http.ServeContent` 语义**，不走 `tower-http` | 要逐字节对齐的是**头集合**（`If-Match`→412、弱比较 `If-None-Match`→304、`If-Range` 只认强 ETag、416 还删头，铁律 #93）；现成中间件每一处差一点，拼起来就不是一个答案 |
+| D134 | 11-29 | **`well_formed_email` 只收裸 addr-spec**（oracle = `net/mail` 语料） | “合法”在 Go 那里是一句库语义（铁律 #92）：只收“解析后再写出来一模一样”的地址，引号 local part 会被重写，所以不算 |
+| D135 | 11-29 | **两个 `Refused` → 本地那个改名 `Refusal`** | 同一个文件里两个同名错误类，读的时候分不清谁是谁；名字相同不是复用 |
+| D136 | 11-29 | **`github_repo` 手写 URL 解析 + `percent_decoded`**（`kite-cli` 不加 `url` crate） | `url` 会带一整套依赖，而这里要的只有“scheme、host、path 三样”；离线 cache 里也没有它（铁律：不顺手加依赖） |
+| D137 | 11-29 | **`GET|DELETE /github` 只答本机可答的两问**（token 来源、remote 指向），`PUT` 没搬 | connect 要建仓库、写 workflow、开 Pages、push，全是真网络面；那两个答案**零网络**、不会转圈，先让发布面板第一屏有真数据（§7-80） |
+| D138 | 11-29 | **非 git 发布者 → 501 `read_only` “this project does not publish with git”**，且先于写门 | 照 Go 的 `githubOf` 先于 `writable` 的顺序；**离线结论**：这条在只读服务器上也成立——“没有发布者”与“不能写”在 Go 侧是同一个 nil（§5.30） |
+| D139 | 11-29 | **`published_here = state.writable && publisher ∈ {"", "git"}`**，`DELETE /github` 不再单设写门 | Go 没有 writer 就不建 publisher（铁律 #98），所以“只读”这一支在 `/github` 上不可达；写一个永远不跑的分支就是骗自己 |
+
 
 ---
 
@@ -2311,11 +2381,12 @@ profile 落盘、图片按字节认、range 解析、ETag 列表）；clippy `-D
    S24 `GET /account` 与 `GET /account/avatar`、S26 `DELETE /contents/{id}` 与 `POST /contents/{id}/restore`、
    S27 `POST /contents/{id}/media` 与 `POST /media`、S28 `GET /publish`、S29 `POST /publish` 与 `POST /publish/preflight`、
    S30 账号写面（`PUT|DELETE /account/credentials`、`DELETE /account/sessions`、`POST /auth/login|logout`）、
-   S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级））。
+   S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级）、
+   S32 `POST /publish/push`、S33 账号写面（`PUT /account/profile`、`PUT|DELETE /account/avatar`）、
+   S34 `GET|DELETE /github`）。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
-   剩下的单位仍是屏幕：`/apps`、`/account` 的写面（`PUT /account/credentials`、`PUT /account/profile`、
-   `PUT /account/avatar`）、`POST /publish/push`，然后是认证写面（`POST /auth/login`、`POST /setup`）、
-   `/preview`、站点渲染与 CLI。
+   剩下的单位仍是屏幕：`POST /setup`、`/preview`、`PUT /github`（connect，真网络面）、`POST /site/pin`、
+   `POST /export`、站点渲染与 CLI。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -2600,3 +2671,8 @@ profile 落盘、图片按字节认、range 解析、ETag 列表）；clippy `-D
     服务器上拿到一枚 `Secure` cookie”（浏览器会拒存），所以选了最省事的写法。**但真部署时这条链上有几跳
     （负载均衡 → 反代 → API）决定了谁该覆盖它**：如果最前面那一跳会覆盖成自己的 `https`，这里的“照传”就是
     多余的；如果不会，`http` 的来客就可能自己声明 `https`。上线前要看一眼部署图的头处理。
+80. **`PUT /api/v1/github`（connect）未搬**（S34, D137）：它建仓库、写 workflow、开 Pages、装 deploy key，
+    每一步都是 GitHub API 与真网络的组合；`GitHubState` 里的 `done`/`pages_url`/`warnings` 三个字段只有它会写，
+    所以那三个键现在是“永远不出现”而不是“答成空”。同样没搬的还有它写的 `.kite/secrets/github.json` 的
+    **创建**（对拍里是测试直接写这个文件，形状按 `githubAccount`）。哪天搬它，需要一套能“假装成 GitHub”的
+    本地服务（或录制的响应），否则对拍只能比“拒绝的那一支”。

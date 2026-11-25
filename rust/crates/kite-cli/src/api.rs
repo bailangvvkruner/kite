@@ -237,6 +237,11 @@ async fn answer(
             // site is served from, not about the site itself.
             return crate::publish::delivery(&state).await;
         }
+        if path == "/github" {
+            // How this project is linked to GitHub, which is a question about
+            // this computer -- a file and a remote -- rather than about GitHub.
+            return crate::publish::linked(&state).await;
+        }
         if path == "/settings" {
             return crate::settings::get(&state).await;
         }
@@ -355,6 +360,11 @@ async fn answer(
     }
     if method == Method::DELETE && path == "/account/sessions" {
         return crate::account::end_sessions(&state, headers).await;
+    }
+    // Forgetting the token a connect saved. The answer is the link as it now
+    // stands, because a token the environment gave cannot be taken away here.
+    if method == Method::DELETE && path == "/github" {
+        return crate::publish::forget(&state).await;
     }
     // The first write of an item: everything the store owns -- the id, the
     // address, the timestamps -- is decided here rather than by the client.
