@@ -30,6 +30,7 @@ mod setup;
 mod site;
 mod taxonomies;
 mod theme;
+mod trash;
 mod update;
 mod url;
 mod version;

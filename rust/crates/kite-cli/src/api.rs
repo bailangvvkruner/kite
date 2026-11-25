@@ -276,6 +276,30 @@ async fn answer(
     {
         return crate::update::put(&state, headers, &id, body).await;
     }
+    // The trash: a delete keeps the file and marks it, a restore takes the mark
+    // out again, and both are addressed by identity and guarded by revision.
+    if method == Method::DELETE
+        && let Some(id) = capture("/contents/{id}", path)
+    {
+        return crate::trash::delete(&state, headers, &id).await;
+    }
+    if method == Method::POST
+        && let Some(id) = capture("/contents/{id}/restore", path)
+    {
+        return crate::trash::restore(&state, headers, &id).await;
+    }
+
+    // The first upload: a file is stored beside the item it was dropped on, and
+    // the answer says where the bytes went and what belongs in the markdown.
+    if method == Method::POST
+        && let Some(id) = capture("/contents/{id}/media", path)
+    {
+        return crate::media::upload(&state, headers, &id, body).await;
+    }
+    // And the same for the site itself, for a file that belongs to no one item.
+    if method == Method::POST && path == "/media" {
+        return crate::media::upload_site(&state, headers, body).await;
+    }
 
     // Ported, or not. Until one is, the honest answer is that this
     // implementation does not answer it, rather than an empty success.
@@ -453,10 +477,19 @@ fn failing(status: StatusCode, code: &'static str, message: &str, field: &str) -
 /// line of JSON and a newline, escaped so that the two can be compared byte for
 /// byte, and never cacheable because what it describes changes under the browser.
 pub(crate) fn succeed<T: Serialize>(value: &T) -> Result<Response, serde_json::Error> {
+    succeed_with(StatusCode::OK, value)
+}
+
+/// [`succeed`] for an answer that is not a plain OK -- a file was created, so a
+/// 201, and the body is written the same way.
+pub(crate) fn succeed_with<T: Serialize>(
+    status: StatusCode,
+    value: &T,
+) -> Result<Response, serde_json::Error> {
     let mut body = serde_json::to_vec(value)?;
     body.push(b'\n');
     Ok((
-        StatusCode::OK,
+        status,
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),

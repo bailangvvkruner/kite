@@ -329,6 +329,10 @@ pub struct Media {
     /// nobody knows.
     #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
     pub media_type: String,
+    /// Whether the photo named where it was taken, and that was taken out
+    /// before it was stored.
+    #[serde(skip_serializing_if = "is_false")]
+    pub location_removed: bool,
 }
 
 /// The files an item keeps beside it.

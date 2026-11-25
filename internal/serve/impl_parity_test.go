@@ -79,7 +79,10 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
 	for _, ask := range []struct{ method, path string }{
-		{http.MethodDelete, "/api/v1/contents/post-00"},
+		// One for each shape of "not there yet": a write with an answer of its
+		// own to make, a read whose whole body is a rendering, and a route that
+		// is a surface rather than a document.
+		{http.MethodPut, "/api/v1/account/credentials"},
 		{http.MethodGet, "/api/v1/previews/tok/en/deep/path"},
 		{http.MethodPost, "/api/v1/themes"},
 	} {

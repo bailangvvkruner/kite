@@ -16,7 +16,7 @@ turso = "=0.9.0-pre.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 
 # The admin and the API are one program serving one port, in Rust as in Go.
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 
 # Shared by every crate that has a command line, so the two binaries cannot end
 # up with two different ideas of what a usage error looks like.

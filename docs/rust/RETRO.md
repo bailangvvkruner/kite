@@ -1499,5 +1499,61 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
 - **`bin/kite.exe` 的陈旧比代码陈旧更难发现**：e2e 用的是它，不是 `go run`。
   一次“改完了却还红”里至少有一半时间是它（铁律 #69）。
 
+---
+
+## S26/S27：回收站与上传——两次“搬完就绿”的验证，和一次被静默忽略的层
+
+**这一轮干了什么**：把编辑器的最后两个非发布写入端点搬完——`DELETE /contents/{id}`、`POST /contents/{id}/restore`（S26），
+`POST /contents/{id}/media`、`POST /media`（S27）。共 5 个路由、2 个新文件（`trash.rs`、`media_upload_parity_test.go`）。
+
+**先验证一个推断，而不是先写代码**：S25 结束时留下了“e2e 剩下的红全是未移植端点”这个**推断**（§7-62），
+并说“下一刀搬完红数不降就是没接上”。这一轮拿它当实验做：
+
+- trash 搬完 → `list.spec.ts` **2 passed**（其中一条是之前红的批量删除冲突文案）。
+- media 搬完 → `editor.spec.ts` **6 passed / 3 failed**，剩下的 3 条全部是 `GET /publish` 同一个原因。
+
+两次都对上了。“e2e 红数当待搬清单”从现在起是可以用的工具，不是猜想。
+
+**判断错了一次，形状很典型**：33 MiB 的上传对拍第一轮是 `go 413 / rust 500`。
+我的第一反应是“父进程的 `ReverseProxy` 把提前作答搞坏了”（因为子进程读完 `maxUpload+1` 就答，剩下一 MiB 不读）。
+去读 axum 才发现：`DefaultBodyLimit` 是个 **Layer**，它写进 request 扩展的键是 `DefaultBodyLimitKind`；
+我往 `extensions_mut()` 里插 `DefaultBodyLimit` 本身既不报错也不生效——2 MB 的默认上限一直在，
+multipart 读到 2 MB 就在流里报错，而我的“读到错误就 500”把它吞成了 `internal`。
+**两个错误叠在一起才让症状变成 500**：一个没生效的限制 + 一个不区分错误的映射。
+正解 `DefaultBodyLimit::disable().apply(&mut request)`；改完 33 MiB 那格直接绿，代理一点问题没有。
+
+**别的判断错的**：
+
+1. 第一条对拍把 bundle 里那张图的 `url` 写成 `/posts/fixture/harbour.png`，实测是 `/zh-CN/posts/fixture/harbour.png`——
+   语料站点的 `locale` 不是默认语言，`for_item` 会加前缀。**修法不是改期望值，是把期望值变成“读出来的东西”**：
+   `page := getItem(t, p.fromGo, id).URL`，然后断言 `stored.URL == page+"harbour.png"`。一个硬编码的地址会在下一份语料上再错一次。
+2. 以为 legacy `draft: true` 会在 trash 的保形重编码里活下来——两侧 codec 都丢它（Go 也一样），
+   于是“文件保留清单”里列了它。**对拍里有这一条，是因为我把它写进去了**；删掉之后两侧一致。
+3. 用 `revisionOfFile`（读 `kite.yaml`）当条目 revision，两侧一起 409。**测试比实现先错的时候，红的样子和实现错一模一样**（铁律 #21 的又一次复发）。
+4. `rustfmt --edition 2024 crates/kite-cli/src/main.rs` 把整棵树格式化了（`main.rs` 是 crate root，所有 `mod` 都被拉进来），
+   三个没打算碰的文件进了 diff。`git checkout --` 退回去了（铁律 #76）。
+
+**未验证的假设**
+
+- **上传的字节是原样的**：`img.WithoutLocation` 没搬（§7-63）。对拍里用的都是没有 EXIF/XMP 的字节，
+  所以“两侧一致”这件事只对没有元数据的文件成立。一个真手机拍的照片，Rust 会留着 GPS。**这是隐私缺口，不是格式缺口。**
+- **提前作答在真网络下的行为**：33 MiB 那格证明本机 loopback 上 `ReverseProxy` 会把 413 送到客户端，
+  没验过 HTTP/2、慢上行、或客户端继续写时的连接状态（§7-64）。
+- **同名文件的第 1000 个**：`maxFreeNames` 的上限只读了 Go 的代码，没有让 1000 次真跑过一遍。
+  真跑一次要写 1000 个文件，代价不大，但今天没有一条断言能发现“上限写成了 100 而不是 1000”。
+
+**地雷**
+
+- **trash 的顺序是语义**：`revision` 的比对在“已经删了/没删”之前。反过来两边都自洽，
+  但用户看到的是“冲突”和“它已经在回收站里了”两种完全不同的提示。对拍里那一格（陈旧 revision 删已删条目 → 409）就是钉这个。
+- **删除后 tag 就变了**：`deleted_at`/`updated_at` 都改了，so 想要一个“陈旧 revision”必须**在删除之前**取。
+  这一条在测试里是一行 `stale := trunkTag(t, p.goRoot)` 的位置问题，写反了测试就永远绿。
+- **`DefaultBodyLimit` 插错键没有任何症状**：不警告、不报错、不 panic，只是在 2 MB 处开始报 body 错误。
+  以后任何“上限明明设了却没生效”的 axum 症状，先去读 Layer 到底往扩展里放了什么类型。
+- **上传不覆盖**：`firstFree` 是约定（作者贴进正文的链接不能因为再传一张同名图就指向别人）。
+  哪天有人为了“省事”改成覆盖，对拍里“二次上传叫 `harbour-2.png` 且两张都在”那两行是唯一会红的东西。
+
+
+
 
 

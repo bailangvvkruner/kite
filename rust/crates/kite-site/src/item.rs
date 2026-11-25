@@ -40,6 +40,7 @@ const DESCRIPTION: &str = "description";
 const LEGACY_SUMMARY: &str = "summary";
 
 /// One item, as far as its source file decides it.
+#[derive(Clone)]
 pub struct Item {
     pub path: String,
     pub locator: String,

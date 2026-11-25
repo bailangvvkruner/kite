@@ -49,6 +49,19 @@ impl Resolver {
         }
     }
 
+    /// The link to a path within the site, such as `rss.xml` or `/about/`, with
+    /// or without its leading slash.
+    ///
+    /// A full URL, a protocol-relative one, a fragment or a query comes back as
+    /// it is. Unlike Hugo's `relURL`, a leading slash does not step out of the
+    /// base path: a path given to Kite is always one of the site's own.
+    pub fn rel(&self, link: &str) -> String {
+        if external(link) {
+            return link.to_owned();
+        }
+        format!("{}/{}", self.prefix, link.trim_start_matches('/'))
+    }
+
     /// Where an item of `kind` with `slug` appears, for a reader of `locale`.
     pub fn for_item(&self, kind: &str, slug: &str, locale: &str) -> String {
         let path = match self.routes.get(kind) {
@@ -109,6 +122,31 @@ impl Resolver {
             Style::Directory => format!("/{trimmed}/"),
         }
     }
+}
+
+/// Whether a link points away from this site, in which case nothing is put in
+/// front of it.
+///
+/// A fragment, a query and a protocol-relative address all leave the site's own
+/// path behind, and so does anything with a scheme: `url.Parse` reads `a:b` as
+/// one, so a bare `mailto:` and an `https:` are the same answer here.
+fn external(link: &str) -> bool {
+    if link.starts_with('#') || link.starts_with('?') || link.starts_with("//") {
+        return true;
+    }
+    let mut chars = link.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    for ch in chars {
+        match ch {
+            ':' => return true,
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '+' | '-' | '.' => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// How a taxonomy's listing is addressed, before the site's own prefix.
@@ -294,6 +332,26 @@ mod tests {
         let extension =
             resolver("site:\n  baseURL: https://example.com\nbuild:\n  urlStyle: extension\n");
         assert_eq!(extension.for_term("tags", "Go", ""), "/tags/go.html");
+    }
+
+    #[test]
+    fn a_link_inside_the_site_carries_the_base_path() {
+        let r = resolver("site:\n  baseURL: https://example.com\n");
+        assert_eq!(r.rel("photo.png"), "/photo.png");
+        assert_eq!(r.rel("/static/photo.png"), "/static/photo.png");
+
+        let under = resolver("site:\n  baseURL: https://example.github.io/blog/\n");
+        assert_eq!(under.rel("/static/photo.png"), "/blog/static/photo.png");
+
+        // What leaves the site is not touched: a theme may link out, and a
+        // base path in front of `https://` is not a link at all.
+        assert_eq!(r.rel("https://example.org/a"), "https://example.org/a");
+        assert_eq!(r.rel("//cdn.example.org/a"), "//cdn.example.org/a");
+        assert_eq!(r.rel("mailto:me@example.org"), "mailto:me@example.org");
+        assert_eq!(r.rel("#top"), "#top");
+        assert_eq!(r.rel("?q=1"), "?q=1");
+        // A colon after a slash is part of the path, not a scheme.
+        assert_eq!(r.rel("a/b:c"), "/a/b:c");
     }
 
     #[test]

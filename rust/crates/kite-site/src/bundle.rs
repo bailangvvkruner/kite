@@ -121,7 +121,7 @@ pub fn type_of(name: &str) -> String {
 
 /// The extension of a file's name, including the dot, as Go's `path.Ext` reads
 /// it: the last dot in the last element, and nothing at all without one.
-fn extension(name: &str) -> String {
+pub fn extension(name: &str) -> String {
     let bytes = name.as_bytes();
     let mut at = bytes.len();
     while at > 0 && bytes[at - 1] != b'/' {

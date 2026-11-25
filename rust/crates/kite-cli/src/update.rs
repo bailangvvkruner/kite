@@ -72,11 +72,7 @@ pub async fn put(state: &State, headers: &HeaderMap, id: &str, body: Body) -> Re
             "an update cannot change the kind",
         );
     }
-    let Some(kind) = project
-        .kinds
-        .iter()
-        .find(|kind| kind.kind == existing.kind)
-    else {
+    let Some(kind) = project.kinds.iter().find(|kind| kind.kind == existing.kind) else {
         return internal(anyhow::anyhow!(
             "file store: unknown content kind {:?}",
             existing.kind
@@ -99,10 +95,7 @@ pub async fn put(state: &State, headers: &HeaderMap, id: &str, body: Body) -> Re
             return api::fail(
                 StatusCode::NOT_FOUND,
                 "not_found",
-                &format!(
-                    "content: not found: {} does not exist",
-                    item.locator
-                ),
+                &format!("content: not found: {} does not exist", item.locator),
             );
         }
         Err(err) => {
@@ -158,7 +151,7 @@ pub async fn put(state: &State, headers: &HeaderMap, id: &str, body: Body) -> Re
 ///
 /// The refusal is boxed because it is the answer, not a detail about one: a
 /// `Response` is far larger than the revision it is competing with.
-fn require_if_match(headers: &HeaderMap) -> Result<String, Box<Response>> {
+pub(crate) fn require_if_match(headers: &HeaderMap) -> Result<String, Box<Response>> {
     let raw = headers
         .get(header::IF_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -227,7 +220,7 @@ fn item_of(draft: &Draft, existing: &Item) -> Item {
 
 /// The 409 answer: what the caller expected, what is on disk now, and the item
 /// itself, so an editor can show the two versions side by side.
-fn conflict(
+pub(crate) fn conflict(
     kind: &Kind,
     existing: &Item,
     current: &[u8],
@@ -275,7 +268,9 @@ fn conflict(
         .into_response()
 }
 
-fn tag(revision: &str) -> Result<header::HeaderValue, axum::http::header::InvalidHeaderValue> {
+pub(crate) fn tag(
+    revision: &str,
+) -> Result<header::HeaderValue, axum::http::header::InvalidHeaderValue> {
     header::HeaderValue::from_str(&format!("\"{revision}\""))
 }
 
@@ -313,16 +308,19 @@ mod tests {
 
     #[test]
     fn a_revision_arrives_with_or_without_its_quotes() {
-        assert_eq!(require_if_match(&headers("\"sha256:abc\"")).ok(), Some("sha256:abc".to_owned()));
-        assert_eq!(require_if_match(&headers("sha256:abc")).ok(), Some("sha256:abc".to_owned()));
+        assert_eq!(
+            require_if_match(&headers("\"sha256:abc\"")).ok(),
+            Some("sha256:abc".to_owned())
+        );
+        assert_eq!(
+            require_if_match(&headers("sha256:abc")).ok(),
+            Some("sha256:abc".to_owned())
+        );
     }
 
     #[test]
     fn a_request_with_no_revision_is_asked_for_one() {
-        let status = require_if_match(&HeaderMap::new())
-            .err()
-            .unwrap()
-            .status();
+        let status = require_if_match(&HeaderMap::new()).err().unwrap().status();
         assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
     }
 
@@ -378,7 +376,10 @@ mod tests {
     #[test]
     fn a_field_the_studio_sent_stays_the_value_it_sent() {
         let value = Json::from("a value");
-        assert_eq!(create::yaml_of(&value), serde_yaml::Value::String("a value".to_owned()));
+        assert_eq!(
+            create::yaml_of(&value),
+            serde_yaml::Value::String("a value".to_owned())
+        );
         assert_eq!(quoted("x"), "\"x\"");
     }
 }

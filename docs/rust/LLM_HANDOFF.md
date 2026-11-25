@@ -20,11 +20,13 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.5 → §5.16（S11→S21b），未决看 §7。
-> 一句话现状（S21b 结束）：`--impl=rust` 下 API 已逐字节搬了**十一条读 + 一条写**（`PUT /api/v1/settings`），
-> 且 `markdown.Skim` 的读法已可单独对拍（59 条语料），写路径的请求体解码也已就位（`Draft` + `published_at`）；
-> 对拍 37 个服务测试 + 3 个 skim 测试全绿，e2e **13 红 / 5 绿**（剩下的红是编辑器的写路径、`/account`、`/publish`；
-> 见 §5.16 末尾的归因）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.27（S27）与 §7。
+> 一句话现状（S27 结束）：`--impl=rust` 下 API 已逐字节搬到“除了认证/发布/插件之外的绝大部分”：
+> 十二条读（`/setup` `/site` `/auth/session` `/account` `/account/avatar` `/content-types` `/settings` `/taxonomies*`
+> `/contents` `/contents/{id}` `/contents/{id}/media`）+ 六条写（`POST /contents` `PUT /settings` `PUT /contents/{id}`
+> `DELETE /contents/{id}` `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media`）+ `POST /wordcount`；
+> 服务对拍 53 条全绿（`go test ./internal/serve/ -run TestTheRust`），e2e（`--workers=1`）：`list.spec.ts` 2/2、`editor.spec.ts` 6/9（剩下的 3 条全部卡在 `GET /publish`）。
+> 下一步就是 `/publish`（解锁 `Save options` + `publish.spec`），然后 `/apps` ×2、`PUT /account/credentials`。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -236,6 +238,22 @@ go test -count=1 -run Parity -v ./internal/cli/
 70. **[S25] 转发的写也必须让父进程的读模型跟上**：`newForward` 的 `ModifyResponse` 里，
     `isWrite(method) && status < 300` → `src().Refresh(ctx)`。父进程与子进程各管各的语义：
     父进程负责“写完的那一刻索引已经跟上”，子进程负责“我手上这把 handle 只对某个版本的文件负责”（D104/D105）。
+71. **[S26] 条目对拍的 revision 是条目文件自己的 sha256**：`revisionOfFile` 读的是 `kite.yaml`（settings 用），
+    拿它去删条目两侧会一起 409——测试自己错了，看上去却像实现错了。trash 用 `trunkTag(t, root)` 哈希 `content/posts/fixture`。
+72. **[S26] soft delete 的重编码会丢掉 legacy `draft: true`**（两侧 codec 一致，Go 也一样）：
+    保留清单里不要列它；另外**陈旧 revision 的 tag 要在删除之前取**（删除后 `updated_at` 变了，digest 也就变了）。
+73. **[S26] 新对拍文件别重复声明已有 helper**：`getItem` 在 `update_parity_test.go`、`call`/`sameAnswer`/
+    `differ`/`newPairLike`/`seedFixture` 在 serve 包其它测试里——直接复用；`created` 结构已经加了 `Deleted`。
+74. **[S27] axum 的 `DefaultBodyLimit` 只是层，扩展里的键是 `DefaultBodyLimitKind`**：
+    往 `request.extensions_mut()` 里插 `DefaultBodyLimit` **不报错也不生效**，2 MB 默认上限还在，
+    `Multipart` 的 `chunk()` 于是在流里报错（很容易被“读到错误就 500”吞成 `internal`）。
+    正解：`DefaultBodyLimit::disable().apply(&mut request)`。**症状模式：413 变成了 500。**
+75. **[S27] 提前作答的子进程，答案仍会原样穿过 `ReverseProxy`**：33 MiB 上传被 Rust 在 `maxUpload+1` 处拒掉，
+    剩下的 body 不读（Go 的 `io.LimitReader` 也不读），父进程拿到的仍然是子进程那个 413。
+    这一格同时是在验代理边界；写在测试里，否则下次有人“优化”成先读完整个 body 再拒，只看单侧是看不出来的。
+76. **[S27] `rustfmt` 传 crate root 会格式化整棵树**：`rustfmt main.rs` 会把所有 `mod` 拉进来，
+    `contents.rs`/`serve.rs`/`settings.rs` 的存量格式漂移全被拖进这一刀。只传真正碰过的文件（#53 的延伸），
+    拖进来了就 `git checkout --` 那些没打算改的文件。
 
 ---
 
@@ -1605,6 +1623,61 @@ Go 侧修完，targeted e2e **仍然红**：`GET` 到 Rust 还是 404。手工�
 
 ---
 
+## 5.22 S26:回收站——`DELETE /contents/{id}` 与 `POST /contents/{id}/restore`
+
+**这一刀的形状**：两个端点、一个函数。`delete` 与 `restore` 的差别只有一个布尔——`deleted_at` 是写进去还是拿出去，
+`updated_at` 跟着走，其余字节一律不动。所以 `trash.rs::change(state, headers, id, deleted: bool)` 只有一份，
+两个公开函数各传一个值；`ChangeSet`/`apply` 那一整套 Go 的写管道没有搬，因为 Rust 今天每一次写都是“读源文件 → 改 → 保形重编码 → 原子写”。
+
+**顺序是语义，不是风格**：Go 的 `deleteContent` 先 `checkRevision` 再看 `DeletedAt != nil`，所以
+“拿旧 revision 删一个已删条目”是 **409 conflict** 而不是 400 is already deleted。这一条对拍里专门有一格
+（`stale := trunkTag(t, p.goRoot)` 在删除**之前**取），两侧逐字节同答。反过来的顺序在两边都自洽，但线上行为不同，
+一个编辑器会看到“冲突”和“它已经在回收站里了”两种完全不同的提示。
+
+**保形**：soft delete 走的是 `codec::encode(&item, &kind.taxonomies, &current)`，也就是 S22 那一套“以磁盘上的字节为准，只改动了的值”。
+对拍里钉的三样是作者写过就再也写不出来的东西：值后面的注释（`extra: kept   # the author's note`）、
+`summary`、以及 `id`。**但 legacy `draft: true` 会丢**——两侧的 codec 都丢（Go 也一样），所以它不在保留清单里，
+这条写进了铁律 #72，免得下一轮有人“修”成一个只有一侧过的测试。
+
+**条目 revision 取谁**：`revisionOfFile` 读 `kite.yaml`（settings 用），条目对拍必须自己哈希条目文件（`trunkTag`）。
+拿 settings 的 revision 去删条目，两侧会一起 409——测试自己错了，看起来却像实现错了。铁律 #71。
+
+**验证**：`trash_parity_test.go` 两条（往返 + 四种拒绝）；反证 `deleted_at = ...` → `existing.deleted_at` → 红
+（`the files differ … go: "…deleted_at: 0000-00-00T00:00:00Z\n---\n\nOl" rust: "…---\n\nOld body.\n"`），还原 → 绿 11.1s；
+targeted e2e `list.spec.ts` **2 passed**（含之前红的 `:57` 批量删除冲突文案）。
+
+---
+
+## 5.23 S27:上传——`POST /contents/{id}/media` 与 `POST /media`
+
+**一个端点两种归属**：有 item 就落在它的 bundle 里（`MediaDir`），单文件条目和站点自己的文件都落在 `static/uploads`；
+站点媒体（`POST /media`，主题设置里的 logo 那种）没有 owner。答案里的三个地址各自负责一件事——
+`path` 是仓库里的位置，`link` 是进 markdown 的那串，`url` 是发布后浏览器走的那条——而 `static/` 是**发布在站点根**的，
+所以站点媒体的 `link` 是 `/uploads/x.png`（`static/` 被摘掉）而不是 `/static/uploads/x.png`。这一格对拍里钉死了。
+
+**名字冲突不覆盖**：`firstFree` 的规则是 `name`、`name-2`、`name-3`…，序号在扩展名之前（`archive.tar.gz` → `archive.tar-2.gz`），
+上限 1000 次。这条对拍跑了两遍同一张图：第二张必须叫 `harbour-2.png`，且两张都在磁盘上，两张都被 `GET …/media` 列出来。
+**重名不覆盖是约定，不是实现细节**：作者已经贴进正文里的链接不能因为再上传一张同名图就指向别人。
+
+**multipart 的坑（铁律 #74）**：axum 的 `DefaultBodyLimit` 是个 **Layer**，扩展里放的键是 `DefaultBodyLimitKind`；
+往 request 的 extensions 里插 `DefaultBodyLimit` 本身**不会报错也不会生效**，于是 2 MB 的默认上限留在那儿，
+33 MiB 的上传在流里报错，被我的“读到错误就 500”映射成了 `internal`。对拍第一轮就是这么红的（go 413 / rust 500）。
+正解：`DefaultBodyLimit::disable().apply(&mut request)`，然后自己在 chunk 循环里守 32 MiB。
+
+**33 MiB 那一格比的是代理**：Rust 子进程读到 `maxUpload+1` 就答 413，剩下的 body 不读（Go 的 `io.LimitReader` 也不读），
+所以这条断言同时验证了“父进程的 `ReverseProxy` 会把一个提前作答的 413 原样送到客户端”。它绿了，这是 S25 之后第二次
+“转发边界自己也得对”的证据（#75）。
+
+**已知缺口（§7-63）**：Go 在上传时会调 `img.WithoutLocation`——手机照片里的 GPS 会被抹掉（JPEG/PNG/WEBP/HEIF 四种容器，
+941 行）。Rust 侧**没搬**，所以 `location_removed` 恒为 false，上传的原样落盘。对拍里用的都是没有元数据的字节，
+并把这个缺口写在文件头的注释里。**Rust 独自开门之前必须补**，否则“同意的发布”会带着作者家的坐标。
+
+**验证**：`media_upload_parity_test.go` 三条（bundle 上传 + 重名、站点上传、拒绝四连：类型/无文件/超限/无此 id）；
+`media.rs` 单测加了 `base_name`（浏览器发来的整条 Windows 路径）与 `free_name`（重名、`archive.tar.gz` 的序号位置）。
+Rust：`kite-cli --bins` 100 passed、`kite-site --lib` 138 passed、clippy `-D warnings` 干净。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1714,6 +1787,8 @@ Go 侧修完，targeted e2e **仍然红**：`GET` 到 Rust 还是 404。手工�
 | D103 | 11-25 | **`Source` 是枚举**（`File` / `Environment`），不是 Go 那样的字符串 | 同一个概念只有两个值，枚举让“忘了一个分支”变成编译错；字符串形状只在 `wire` 边界上写一次 |
 | D104 | 11-25 | **反代写后刷新在代理边界做**：`newForward` 的 `ModifyResponse` 对写方法（非 `GET`/`HEAD`/`OPTIONS`）且 2xx 时调 `src().Refresh` | Go 自己的 handler 有 `View.Refresh`（“写完立刻读必须新”）；写现在发生在**另一个进程**里，handler 自己刷不了，只能由帧代劳。失败只记日志——答案已经发出去了 |
 | D105 | 11-25 | **Turso 重开必须先把旧 handle 放手**（`*slot = None` 在 `Builder::build()` 之前） | `turso_core` 的 `DATABASE_MANAGER` 是进程级注册表，键 `(dev, ino)` 值 `Weak<Database>`：旧对象还活着时，同文件再打开会把**旧对象原样还回来**，连同陈旧的 `-wal` 视图。铁律 #68 |
+| D106 | 11-26 | **delete 与 restore 是同一个函数**（`change(…, deleted: bool)`） | 两者只差 `deleted_at` 写进去还是拿出去、`updated_at` 跟着走；其余字节交给 S22 的保形重编码。写两份 = 两份会分叉的顺序（revision 先于状态判定） |
+| D107 | 11-26 | **上传只落盘，元数据清除先立字段**（`location_removed` 恒 false） | `img.WithoutLocation`（JPEG/PNG/WEBP/HEIF 的 EXIF/XMP 定位清除）是 941 行独立逻辑；塞进这一刀会让“存储”与“隐私处理”两个失败模式绑在一起。缺口进 §7-63，独自开门前补 |
 
 ---
 
@@ -1924,7 +1999,19 @@ Go 侧修完，targeted e2e **仍然红**：`GET` 到 Rust 还是 404。手工�
     所以 `--watch=false` 时索引只在 Go 侧 `Refresh` / 手动 `kite index` 之后才新。
     一旦 Rust 要当索引器（或两个进程都能写），Turso 与 Go 的 `modernc.org/sqlite` **不能同时写同一个库**：
     `-wal` 的 checkpoint 归属、`-shm` 的映射格式两边都未对拍过。S25 只是把读者那一半弄对了。
-62. **e2e 剩下的 10 条红全是“未移植端点”**（S25）：`/publish` ×4（`Save options` 要 `canPublish`，而它读 `/publish`）、
+62. **e2e 剩下的红全是“未移植端点”**（S25）：`/publish` ×4（`Save options` 要 `canPublish`，而它读 `/publish`）、
     `POST …/media` ×2、`DELETE /contents/{id}` ×1、`/apps` ×2、`PUT /account/credentials` ×1。
     这意味着“反代写后读”这条链已经全绿，而 e2e 从现在起可以直接当“下一刀搬什么”的清单用：
     **每搬一片，红数就该降**；某一刀搬完红数不降，就是那一刀没接上（而不是“还差得远”）。
+    （S26/S27 验过两次：trash → `list.spec.ts` 2 passed；media → `editor.spec.ts` 6 passed / 3 failed，
+    剩下那 3 条全是 `/publish`。）
+63. **手机照片里的 GPS 还没抹掉**（S27, D107）：Go 在 `handleUpload` 里调 `img.WithoutLocation`
+    （JPEG 的 `FFD8`、PNG 的 `\x89PNG`、`RIFF….WEBP`、HEIF 按签名分派，`internal/render/img/location.go` 941 行），
+    **Rust 侧没搬**：`Received.located` 恒 `false`，`wire::Media.location_removed` 永远省掉，上传的字节原样落盘。
+    对拍用的都是没有元数据的字节，所以两侧一致——但一个真从手机来的 JPEG 不一致，而且差的是**隐私**。
+    **Rust 独自开门之前必须补**；补的时候四种容器的坏数据分支（截断、声明长度不对）也要同时搬，
+    否则“拒一个坏文件”与“放过一个坏文件”两边不同。
+64. **提前作答只在本机的 HTTP/1.1 上验过**（S27）：33 MiB 那格证明了 `ReverseProxy` 会把子进程的 413 送到客户端，
+    但没验过**客户端还在发**时连接会不会被复用成脏状态（本机 loopback 上写完也就一瞬）。
+    真部署过 HTTP/2 或慢上行时，一处“不读剩余 body 就作答”的行为可能要重看——Go 自己的 handler 也是这么做的，
+    所以这一格的不对称风险归零，**但它是共享行为，不是被验证过的行为**。

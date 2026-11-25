@@ -44,6 +44,7 @@ type created struct {
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 	Published string `json:"published_at"`
+	Deleted   string `json:"deleted_at"`
 }
 
 // The three things two runs of a create cannot share, each drained into text of
