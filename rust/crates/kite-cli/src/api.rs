@@ -311,6 +311,11 @@ async fn answer(
     if method == Method::POST && path == "/publish" {
         return crate::publish::post(&state, body).await;
     }
+    // The second half on its own: what is already committed can be sent again
+    // without making a commit nobody asked for.
+    if method == Method::POST && path == "/publish/push" {
+        return crate::publish::push(&state, body).await;
+    }
 
     // Signing in is how a session is minted, and it is one of the two questions a
     // caller without one may ask. Signing out is the other, and it answers even

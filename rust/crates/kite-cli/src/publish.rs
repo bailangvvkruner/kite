@@ -13,12 +13,13 @@
 mod apply;
 mod git;
 mod plan;
+mod remote;
 mod state;
 mod wire;
 
 pub use git::Git;
 pub use state::delivery;
-pub use wire::{post, preflight};
+pub use wire::{post, preflight, push};
 
 use serde::Serialize;
 

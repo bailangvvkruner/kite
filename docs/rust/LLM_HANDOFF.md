@@ -20,17 +20,17 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.27（S31）与 §7。
-> 一句话现状（S31 结束）：`--impl=rust` 下 API 已逐字节搬到“除了 `POST /publish/push`、账号资料/头像的写面、`/setup`、
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.28（S32）与 §7。
+> 一句话现状（S32 结束）：`--impl=rust` 下 API 已逐字节搬到“除了账号资料/头像的写面、`/setup`、
 > `/preview` 与站点渲染之外的绝大部分”：十五条读（`/setup` `/site` `/auth/session` `/account` `/account/avatar`
 > `/content-types` `/publish` `/settings` `/taxonomies*` `/contents` `/contents/{id}` `/contents/{id}/media`
 > `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 十四条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
+> + 十五条写（`POST /contents` `PUT /settings` `PUT /contents/{id}` `DELETE /contents/{id}`
 > `POST /contents/{id}/restore` `POST /contents/{id}/media` `/media` `POST /wordcount`
-> `POST /publish/preflight` `POST /publish` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
+> `POST /publish/preflight` `POST /publish` `POST /publish/push` `PUT|DELETE /account/credentials` `DELETE /account/sessions`
 > `POST /auth/login|logout` `POST /apps/{kind}/{id}/install|update`）。
-> 服务对拍 69 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：`POST /publish/push`（§7-66），然后账号资料/头像的写面与 `POST /setup`。
+> 服务对拍 79 条、e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
+> 下一步：账号资料/头像的写面与 `POST /setup`。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -275,6 +275,28 @@ go test -count=1 -run Parity -v ./internal/cli/
 81. **[S29] `git status --porcelain` 会看见服务器自己建的目录**（`.kite/` 里的锁与 secrets 是未跟踪项）：
     于是“发布后工作树干净”在**两侧都对**的情况下红。断言要限定路径（`status --porcelain -- content`），
     否则验的是 harness 不是功能。
+82. **[S30] 账号的写操作结束所有会话、包括发起的那一个，并在同一个答案里换发新 cookie**（Go `Guard.Renew`）：
+    后续请求必须用换发的 cookie，否则 401 长得像“凭据保存失败”。
+83. **[S30] `--impl` 转发模式下 Go 的 `allow()` 不得再查自己的 session**（D118）：会话归 upstream，
+    否则“子实现刚建的会话”在父进程眼里不存在——而错误会表现为“登录成功、下一页 401”。
+84. **[S30] cookie `Max-Age` 按写 cookie 的时刻算**：`Moment { at, nanos }` 的 `until()` 减掉部分秒（有小数就再减一），
+    于是同一秒内两侧算出 `2592000` 与 `2591999` 都算对（D121）。别拿 `Expires` 反推。
+85. **[S30] cookie 能互通的前提是两侧持有逐字节相同的 `account.json`**：`salt`/`secret`/`session` key 任一不同，
+    对方签的 cookie 就是 401。对拍要各自签发、各自验证，不要“拿 Go 的 cookie 去问 Rust”。
+86. **[S31] `State` 的字段分两类：启动事实与当前事实**（D122）：`live`/`index`/`writable` 是“这个进程被要求做什么”，
+    只读一次；配置、会话、索引是“现在磁盘上说了什么”，只能存**怎么去问**（`contents::Apps::get()`）。
+    一个跨进程持有的副本，不会因为“在同一台机器上”就变新。
+87. **[S31] `br#"…"#` 里不能有非 ASCII**（`error: non-ASCII character in raw byte string literal`）：
+    内置主题的 `"zh": "纸张"` 就是现场；要字节就 `r#"…"#.as_bytes()`，别用 byte string 装 UTF-8。
+88. **[S31] 索引/包的 fixture 必须带全字段**（`"api"`、`"requires"`）：缺 `"api"` 让 release 被判“写给别的契约”
+    （`version` 变空），缺 `"requires"` 让“没有可装版本”那条**答对**而断言红。红先看语料（#21）。
+89. **[S32] 对拍的 blank 规则要覆盖“文案中间的哈希”**：`Your commit 8e05f45b is safe on this branch` 里没有字段名，
+    `"(at|commit)":"…"` 一条也看不见它。两个仓库的短哈希永远不同（#80），要么按句子 blank（`(?i)your commit [0-9a-f]{8} is safe`），
+    要么这句断言根本不会绿。
+90. **[S32] 磁盘断言先归一化行尾**：`restore`/`checkout` 按 `core.autocrlf` 写工作区，`"their words.\n"` 读回来是 `\r\n`，
+    而 `%s` 下看不见那个 `\r`（#52 的现场）。比较用 `TrimSpace`，报错用 `%q`。
+91. **[S32] 文档里的数字要能重算**：接手时“69 条对拍”实际是 70（`git grep -h '^func TestTheRustApi' HEAD -- internal/serve | wc -l`）。
+    每轮收尾先用一条命令把基线数出来，再写进 HANDOFF；否则下一轮把“+9”加在错基数上。
 
 ---
 
@@ -1981,6 +2003,69 @@ AVIF 图片（Go 的 `DetectContentType` 认得，Rust 的魔数表不认）、`
 
 ---
 
+## 5.28 S32：`POST /publish/push`——"已经提交、只差推"的另外一半
+
+**为什么是它**：`POST /publish` 会推，但它的前提是"有东西要提交"；一个已经把改动提好的作者再按 Ship，`plan()`
+只会说 `nothing_to_publish`，于是面板就卡在那里。Go 的 `handlePush` 补的就是这个洞（§7-66）。
+它也是整份 API 里**唯一一条会改写历史**的路：`rebase:true` 时把作者的那个提交重放到远端之上。
+
+**一片搬完的**（1 个新文件 ~700 行 + 四处改动）：
+
+- `publish/remote.rs`——`push(root, rebase)` 的检查序与 Go 同：没仓库（`not_a_repository`，**两问**：
+  `available()` 与 `rev-parse --git-dir`，先答"这台机器没有 git"）→ 分离头（`detached_head` + fix）→
+  没远端（`no_remote` + fix）→ 没东西可推（`nothing_to_push`，在抢锁**之前**）→ 抢 `.kite` 的发布锁 →
+  `rebase` 则先 `remote_change` 量一遍远端，能重放就 `replay`，不能就把 `blocked` 连同 `remote` 一起交回 → `send`；
+- `send`——`send_branch` 只认 `remote_moved` 这一个码（`apply.rs` 的 `push` 已经把 git 的 stderr 分过类），
+  其余原样上报；`remote_moved` 时**再** `remote_change` 一次，把答案的 `detail` 从 git 的话换成
+  `"{upstream} has {n} commit(s) this branch does not"`；`behind == 0` 说明不是被超车，保留 git 自己的句子（`git_failed`）；
+- `remote_change`——`fetch` 只抓那一条 ref、读 `FETCH_HEAD^{commit}`（不用 remote-tracking ref：它能不存在于
+  非标准 refspec 的仓库里），`merge-base` 为空 → `unrelated_history`；`behind == 0` 早退；
+  `overlap` = 我这一个提交改过的路径 ∩ 远端从 base 之后改过的路径；`unpushed > 1` 或那一个是**合并提交** →
+  `unpushed_commits`；`uncommitted(theirs)` 非空 → `local_changes`；都过了才是 `rebase = true`；
+  `diff_of` 按字节截断在 64 KiB，并在中间插 `\n[...]\n`；`commits` 最多 `SHOWN_COMMITS = 20` 条，
+  日期走 `moment()`（RFC3339 → `%Y-%m-%dT%H:%M:%SZ`，坏日期给 `0001-01-01T00:00:00Z`）；
+- `replay`——**不用 `git rebase`**（D130）：scratch index（`GIT_INDEX_FILE=kite-replay.index`）里
+  `read-tree upstream` + `ls-tree -r -z <commit> -- <mine>` + `update-index -z --index-info` 重建树，
+  `commit-tree` 造提交（作者三件套走 `GIT_AUTHOR_*`，message 走 stdin），`update-ref` 用 CAS（old=原提交）
+  改分支；然后只 `restore --source=<replayed> --staged --worktree` 远端改过的那些路径（`--pathspec-from-file=-`
+  与 `--pathspec-file-nul`）。`restore` 失败回滚 ref——**分支绝不指向一个工作区对不上的树**；
+- `apply.rs` 把底层出借（D128）：`push`/`head`/`short`/`Failure`/`Scratch`/`Lock`/`retry_index_lock` 改成
+  `pub(super)`，`remote.rs` 用 `push as send_branch` 别名——同一个实现两处调用，不复制；
+- `wire.rs`：`Pushed { rebase }` 与一个手写访客（`null` 体当空请求，未知字段逐字拒），`push` handler 先查
+  publisher（`""`/`"git"` 之外 → 501 `read_only` "this project has no publisher configured"）、
+  再查 `state.writable`（405 `read_only` "this server is read only"），然后 `decode::<Pushed>`；
+  `decode` 因此泛型化为 `decode<T: DeserializeOwned>`，与 `Asked` 共用；
+- `api.rs`/`publish.rs`：`POST /publish/push` 的路由（紧接 `/publish`）与 `pub use wire::{post, preflight, push}`。
+
+**两个形状是照 Go 抄的，不是自己设计的**：
+
+1. `Stopper::{Problem, Said}`（D129）——有码的带 `problem` 字段，没码的只带 message。答案 JSON 的差别就在这一字段，
+   合成一个“总有码”的枚举就得在 Go 没有码的地方造一个码；
+2. `remote_change` 把 fetch 到的远端 commit 一并交回（`(RemoteChange, String)`）——`replay` 必须建在
+   **刚刚量过的那一个提交**上，`origin/main` 这种 ref 可能被并发的 fetch 改掉（D130）。
+
+**这一轮的红全在测试自己身上（铁律 #21 的第六次），而且是同一类错的四个面**：
+
+1. 短哈希在**文案中间**：`Your commit 8e05f45b is safe on this branch`——`"(at|commit)":"…"` 这条 blank 规则
+   一个也看不见（铁律 #89）。修法是按**句子** blank，且正则要 `(?i)`（`your` 与 `Your` 两种都在语料里）；
+2. JSON 会把 `<>` 转成 `\u003c`/`\u003e`：断言 `add one with 'git remote add origin <url>'` 永远不中；
+3. 同一个原因让 `malformed body: json: unknown field "nope"` 的断言也写错了（体里是 `\"nope\"`）；
+4. `restore` 写回工作区时按 `core.autocrlf` 变成了 CRLF，`"their words.\n"` 读回来是 `\r\n`——`%s` 下不可见（铁律 #90）。
+
+**顺带发现基线的数字是错的**：HANDOFF 一路写的“服务对拍 69 条”，`git grep '^func TestTheRustApi' HEAD` 数出来是 **70**。
+上一轮把“+N”加在了错基数上（铁律 #91）。本轮起改用命令数，本轮是 **79**。
+
+**验证**：`kite-cli --bins` **170 passed**（168 + 2 个新单测：提交日期写出 UTC、长 diff 被截断且说了自己截断）；
+clippy `-D warnings` 干净；`rustfmt --edition 2024 src/publish/remote.rs`（只此一个文件，`publish.rs` 已干净）；
+服务对拍 **79/79 全绿**（含整包 140 条；`-count=1` 一次过，没有再撞上 §7-70 的跨秒假红）；
+直接复跑那九条是 25s；e2e 全量 **17 passed / 1 failed**（唯一红仍是 `github.spec.ts`，Go 上也红）。
+**本轮 Go 侧一行未改**（只新增 `internal/serve/publish_push_parity_test.go`），故 `bin/kite.exe` 无需重建。
+
+**已知缺口**（§7-75..77）：真实网络面（https + token / SSH / 远端 hook）、`replay` 后没有 `Refresh`（D131）、
+以及“一次只许一个发布”只有单侧证据。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2112,6 +2197,10 @@ AVIF 图片（Go 的 `DetectContentType` 认得，Rust 的魔数表不认）、`
 | D125 | 11-27 | **zip 用手写 reader（`archive.rs`），不用 `zip` crate** | 这里要的是 Go `archive.Unpack` 的**错误句子与选取规则**（EOCD 回扫、单一顶层文件夹、`__MACOSX` 忽略、每条上限），而不是一个通用 zip API；只用 stored/deflate，`flate2` 已为它在这里 |
 | D126 | 11-27 | **`Kind` 枚举统一 theme/plugin**（`dir`/`manifest`/`api_version`/两个名字校验器都挂在它身上） | 两者的差异只有三个常量与一条校验，却出现在取件、装包、lock、七条 handler 里；两套平行函数就是两份会走样的错误文案 |
 | D127 | 11-27 | **取件失败拆四类 `Fault::{Untrusted,Unreachable,Answered,Other}`**，`fail_apps` 只做一次映射（502 `index_untrusted` / 502 `index_unreachable` / 400 `invalid_request`） | 浏览器要根据码说不同的话（“签名不对”与“网络不通”对作者的建议完全不同）；分类在产生错误的地方，映射在造 HTTP 答案的地方，中间不丢信息 |
+| D128 | 11-28 | **push 的底层从 `apply.rs` 出借，不复制**：`push`/`head`/`short`/`Failure`/`Scratch`/`Lock`/`retry_index_lock` 以 `pub(super)` 可见，`remote.rs` 用 `push as send_branch` 别名 | “把分支推上去”与“把发布提交推上去”必须是**同一条命令、同一句错误文案**；复制一份就是两份会分叉的 `remote_moved` 分类。`pub(super)` 而不是 `pub`：出借的是 publish 内部，不是 crate API |
+| D129 | 11-28 | **`Stopper` 两形照 Go 的两形**：`Problem`（带码）/ `Said`（只有 git 说的话） | 答案 JSON 的差别恰好就是 `problem` 这个字段在不在。把它合成一个“总是有码”的枚举，就得在 Go 没有码的地方造一个码——那是新增契约 |
+| D130 | 11-28 | **`remote_change` 把 fetch 到的远端 commit 一并交回**（`Result<(RemoteChange, String)>`）；`replay` 拿它当父，不用 `git rebase` | 要重建的那棵树必须建在**刚刚量过的那一个提交**上（而不是 `origin/main` 这些可能被并发的 fetch 改掉的 ref）；`git rebase` 会碰作者的工作区与 reflog，`--autostash` 也做不到“只 restore 远端改过的文件” |
+| D131 | 11-28 | **push 成功后 Rust 不调 `Refresh`**（Go 在 `result.Rebased` 后调 `view.Refresh`） | Rust 的页面每次按需读盘，而 `replay` 已经把树、ref 与工作区写成了要答的样子；“刷新”在 Go 里是因为它手上有一个索引快照，在 Rust 里没有可刷的东西（§7-76 记账：哪天加了缓存在这里补） |
 
 ---
 
@@ -2354,13 +2443,10 @@ AVIF 图片（Go 的 `DetectContentType` 认得，Rust 的魔数表不认）、`
     e2e 与对拍的 fixture 都是 `https://example.com`（`publicAddress` 的保留名单里），所以两侧恰好一致；
     真站点换成 Rust 时会显示“your host does not report this”，不是错报成“未部署”。
     **Rust 独自开门之前补**，顺序：先 `internal/stamp` 解码 + 站点自报（无状态、可单测），再 GitHub（要缓存与额度）。
-66. **`POST /publish/push` 没搬**（S29）：`POST /publish` 会推（`apply()` 里那一段已经搬了，对拍验了 `pushed:true`
-    与 `remoteHead == HEAD`），但“已经提交、只差推”的站没法用重发 `/publish` 补救（`plan()` 会说 `nothing_to_publish` 或又走一遍提交）。
-    `handlePush` 就是补这个洞：`remote.go::Push` 的 `NothingToPush` 判定、把 remote 这次进出的提交与 diff 报给作者
-    （`remoteChange`、`shownCommits=20`、`diffLimit=64<<10`）、以及 `rebase:true` 时的 `replay()`
-    （scratch index：`read-tree upstream` + `ls-tree -r <commit> -- <mine>` + `update-index --index-info` 重建树）。
-    另外它成功后还要让父进程的读模型跟上（`result.Rebased` → `Refresh`，同 D104 的理由）。
-    **搬它时不要顺手改 `/publish`**：它多出来的两个失败面是网络与凭据，而 rebase 多出来的一个是“重建的树能不能应用”。
+66. ~~`POST /publish/push` 没搬~~（S32 销解）：`publish/remote.rs` 已逐字节搬完（`push`/`send`/`remote_change`/`replay`），
+    九条 `publish_push_parity_test.go` 全绿（仓库外的四种形状、普通推送、`remote_moved` + `remote` 载荷、
+    `rebase:true` 的 replay、`remote_overlap` 带 diff、`unpushed_commits`）。
+    501（无 publisher）与 405（只读）两道门与 `/publish` 同一条，没在这批里重测。剩下的面见 §7-75..77。
 67. ~~`checkCredentials` 的字段错误码形状没确认~~（S30 销解）：Go 的 `checkCredentials(w, user, password, required)`
     先查名再查密码，落码是 `invalid_request` + `field: "user"|"password"`，文案不带 `auth: ` 前缀。
     `credentials_parity_test.go` 那条“双空 / 名字太短 / 密码太短”的格逐字节钉住了它；Rust 侧
@@ -2393,6 +2479,18 @@ AVIF 图片（Go 的 `DetectContentType` 认得，Rust 的魔数表不认）、`
     拿 Windows “发送到 → 压缩文件夹”、7-Zip、`git archive --format=zip` 各做一个包跑一遍，是补这一格的最小代价。
     同一轮的旁证：`lock::scalar` 的引号规则（空串、含 `:` 或 `#` 的串、看起来像数字的名字）只对自己写的语料验过，
     没跟 yaml.v3 逐字节对过一份“刁钻字符串”的 lock。
+75. **push 的真实网络面没验过**（S32）：九条对拍的远端全是 `git init --bare` 的**本地目录**，于是 `fetch`/`push`
+    走的是文件传输。https + token（`no_credentials` 的分支在 Go 里靠 git 的 stderr 认）、SSH（`GIT_SSH_COMMAND`
+    在两侧都设成 `BatchMode=yes` 时没有 key 会立刻失败）、远端 hook 拒（`hook_refused`、非快进 push 的分类）
+    这三种只在 Go 的单测里跑过。今天两侧同形（都只把 git 的句子装进 `git_failed`），但**句子是 git 说的**：
+    换一个 git 版本或语言（对拍里靠 `LANGUAGE=en`）就不一样。
+76. **`replay` 之后 Rust 侧没有 `Refresh`**（S32, D131）：Go 在 `result.Rebased` 后调 `view.Refresh` 让读模型跟上；
+    Rust 页面每次按需读盘，而 replay 已经把树、ref 与工作区写成了要答的样子。**哪天真给 Rust 加了页面缓存，
+    这里必须补**；今天的证据只有九条对拍在同一秒里读，以及 e2e 不踩 `rebase`。
+77. **“一次只许一个发布”只有单侧证据**（S32）：Go `publish/git/lock.go` 用 `.kite/publish.lock` + `O_EXCL`
+    拒第二个发布（`operation_in_flight`），Rust `apply::Lock` 照抄。对拍从不并发，所以“第二个请求在两侧
+    都拿到 `operation_in_flight`”没有语料；两个进程抢同一个 lock 时的行为、以及**陈旧的 lock 文件**
+    （进程被杀在 lock 上）怎么收也没有语料。
 69. **`X-Forwarded-Proto` 的信任面**（S30, D120）：反代现在“来客给了就照传”。伪造它的代价只是“在一台 http
     服务器上拿到一枚 `Secure` cookie”（浏览器会拒存），所以选了最省事的写法。**但真部署时这条链上有几跳
     （负载均衡 → 反代 → API）决定了谁该覆盖它**：如果最前面那一跳会覆盖成自己的 `https`，这里的“照传”就是

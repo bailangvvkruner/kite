@@ -111,7 +111,7 @@ fn commit(git: &Git, plan: &Plan) -> Result<(), Problem> {
 
     let mut args = vec!["commit", "--only", "-m", plan.message.as_str(), "--"];
     args.extend(plan.carried().iter().map(String::as_str));
-    let failure = match retry_index_lock(git, &args) {
+    let failure = match retry_index_lock(git, None, &args) {
         Ok(()) => return Ok(()),
         Err(failure) => failure,
     };
@@ -217,7 +217,7 @@ fn commit_without_hooks(git: &Git, plan: &Plan) -> Result<(), Problem> {
 
 /// The scratch index a commit without hooks is built in, removed when it is
 /// done with.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -227,7 +227,7 @@ impl Drop for Scratch {
 }
 
 /// A command that ran and refused, or one that never ran.
-enum Failure {
+pub(super) enum Failure {
     Ran(Output),
     CouldNot(Problem),
 }
@@ -237,11 +237,15 @@ enum Failure {
 ///
 /// The stale lock is never removed. `index.lock` belongs to git, and deleting
 /// one that a running command owns corrupts the index it was protecting.
-fn retry_index_lock(git: &Git, args: &[&str]) -> Result<(), Failure> {
+pub(super) fn retry_index_lock(
+    git: &Git,
+    stdin: Option<&str>,
+    args: &[&str],
+) -> Result<(), Failure> {
     let git_dir = git.git_dir().ok();
     let mut failure = None;
     for attempt in 0..INDEX_LOCK_RETRIES {
-        match git.run(TIMEOUT, None, args) {
+        match git.run(TIMEOUT, stdin, args) {
             Ok(out) if out.status.success() => return Ok(()),
             Ok(out) => failure = Some(Failure::Ran(out)),
             Err(problem) => {
@@ -343,7 +347,7 @@ fn forget(git: &Git, paths: &[&str]) {
 /// A push that would overwrite something is refused and handed back to the
 /// author: what was rejected is still committed locally, so nothing is lost by
 /// stopping.
-fn push(git: &Git, remote: &str, branch: &str, commit: &str) -> Result<(), Problem> {
+pub(super) fn push(git: &Git, remote: &str, branch: &str, commit: &str) -> Result<(), Problem> {
     if remote.is_empty() || branch.is_empty() {
         return Err(Problem::fixing(
             "no_remote",
@@ -387,12 +391,12 @@ fn push(git: &Git, remote: &str, branch: &str, commit: &str) -> Result<(), Probl
     Err(git.wrap(&out, &args))
 }
 
-fn head(git: &Git) -> String {
+pub(super) fn head(git: &Git) -> String {
     git.looking(&["rev-parse", "HEAD"]).unwrap_or_default()
 }
 
 /// As much of a commit as a person reads.
-fn short(commit: &str) -> &str {
+pub(super) fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
@@ -423,7 +427,7 @@ fn hook_said(stderr: &str) -> String {
 
 /// The advisory lock, held for as long as a publish runs.
 #[derive(Debug)]
-struct Lock {
+pub(super) struct Lock {
     path: PathBuf,
 }
 
@@ -434,7 +438,7 @@ impl Lock {
     /// stale one is reported rather than removed: a lock nobody can explain is
     /// usually a process still running, and breaking it is how two publishes end
     /// up interleaved.
-    fn acquire(root: &Path) -> Result<Self, Problem> {
+    pub(super) fn acquire(root: &Path) -> Result<Self, Problem> {
         let path = root.join(LOCK_PATH);
         if let Some(dir) = path.parent()
             && let Err(err) = fs::create_dir_all(dir)

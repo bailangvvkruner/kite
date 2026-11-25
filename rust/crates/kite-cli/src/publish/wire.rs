@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::apply::{Applied, apply};
 use super::plan::plan as look;
+use super::remote::Outcome;
 use super::{Payload, Plan, Problem, Request};
 use crate::api;
 use crate::contents::{self, State};
@@ -37,6 +38,59 @@ struct Asked {
     /// Commits without running the repository's hooks, for an author who has
     /// read why one refused and decided to publish anyway.
     skip_hooks: bool,
+}
+
+/// What a caller can send to ask for what is already committed to be sent.
+#[derive(Debug, Default)]
+struct Pushed {
+    /// Replays the one unpushed commit on top of a remote that has moved on,
+    /// when the remote changed nothing that commit changed. It is asked for,
+    /// never assumed, because it rewrites that commit.
+    rebase: bool,
+}
+
+/// Sends what is already committed.
+///
+/// A publish whose push failed has nothing left to commit, so publishing the
+/// same items again cannot finish it. This can, and it is also where an author
+/// who has read what a remote that moved on has asks for their commit to be
+/// replayed on top of it.
+pub async fn push(state: &Arc<State>, body: Body) -> Response {
+    let project = state.project().await;
+    if !matches!(project.config.publish.publisher.as_str(), "" | "git") {
+        return api::fail(
+            StatusCode::NOT_IMPLEMENTED,
+            "read_only",
+            "this project has no publisher configured",
+        );
+    }
+    if !state.writable {
+        return api::fail(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "read_only",
+            "this server is read only",
+        );
+    }
+    let pushed = match decode::<Pushed>(body).await {
+        Ok(pushed) => pushed,
+        Err((status, message)) => return api::fail(status, "invalid_request", &message),
+    };
+
+    // A replay brings in whatever the remote had, and the site should show it
+    // then rather than whenever the watcher next notices. Nothing has to be
+    // done here to make that true: everything a page is drawn from is read from
+    // disk when it is asked for, so a replayed tree is already what this server
+    // answers with.
+    match super::remote::push(&project.root, pushed.rebase) {
+        Outcome::Done(done) => answer(&done),
+        Outcome::Stopped(stopper, done) => refused(
+            "publish_failed",
+            stopper.detail(),
+            None,
+            done.as_ref(),
+            stopper.problem(),
+        ),
+    }
 }
 
 /// Reports what a publish would do, changing nothing.
@@ -111,7 +165,7 @@ async fn asked(state: &Arc<State>, body: Body) -> Result<(Arc<Project>, Request)
             "this server is read only",
         )));
     }
-    let body = match decode(body).await {
+    let body = match decode::<Asked>(body).await {
         Ok(asked) => asked,
         Err((status, message)) => {
             return Err(Box::new(api::fail(status, "invalid_request", &message)));
@@ -210,7 +264,7 @@ fn answer_with<T: Serialize>(status: StatusCode, value: &T) -> Response {
 }
 
 /// Reads a body, or says why it cannot be read.
-async fn decode(body: Body) -> Result<Asked, (StatusCode, String)> {
+async fn decode<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, (StatusCode, String)> {
     let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -222,7 +276,7 @@ async fn decode(body: Body) -> Result<Asked, (StatusCode, String)> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Err((StatusCode::BAD_REQUEST, "malformed body: EOF".to_owned()));
     }
-    match serde_json::from_slice::<Asked>(&bytes) {
+    match serde_json::from_slice::<T>(&bytes) {
         Ok(asked) => Ok(asked),
         // A second document after the first is refused in the same words,
         // whatever it is: the first has already been read.
@@ -239,6 +293,48 @@ async fn decode(body: Body) -> Result<Asked, (StatusCode, String)> {
 
 /// The same size a save may be.
 const MAX_BODY: usize = 8 << 20;
+
+impl<'de> Deserialize<'de> for Pushed {
+    fn deserialize<D>(deserializer: D) -> Result<Pushed, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // Any rather than struct: `null` is a request with nothing in it on the
+        // Go side, and a struct-only reader would refuse it before this sees it.
+        deserializer.deserialize_any(One)
+    }
+}
+
+/// The reader of a push request's JSON, key by key.
+struct One;
+
+impl<'de> Visitor<'de> for One {
+    type Value = Pushed;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a push request")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Pushed, E> {
+        Ok(Pushed::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Pushed, A::Error> {
+        let mut out = Pushed::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "rebase" => out.rebase = map.next_value::<Option<bool>>()?.unwrap_or_default(),
+                // An unknown field is refused for the same reason an unknown
+                // query parameter is: silently dropping it lets a client believe
+                // a value it sent is being honored.
+                other => {
+                    return Err(de::Error::custom(format!("json: unknown field {other:?}")));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
 
 impl<'de> Deserialize<'de> for Asked {
     fn deserialize<D>(deserializer: D) -> Result<Asked, D::Error>
