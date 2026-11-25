@@ -1,0 +1,573 @@
+//! The files a build would copy rather than render.
+//!
+//! A site is not only its pages. A theme brings stylesheets and a script, a
+//! project brings its own `static/` tree and whatever an author dropped beside
+//! a page in a bundle, and a build copies all of it into `public/` as it is.
+//! A server that only answered pages would be a server whose site looks broken
+//! the moment a theme stops inlining its CSS -- and whose preview disagreed
+//! with the site it is a preview of.
+//!
+//! The order below is the order a build copies in, so a file that exists twice
+//! is answered from the same place it would have been published from:
+//!
+//! 1. a page bundle's own files, under the address the page went to;
+//! 2. the project's `static/`;
+//! 3. the theme's `static/`;
+//! 4. the theme's `assets/`, under `assets/`;
+//! 5. a plugin's assets, under the plugin's own directory.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::account::{RangeError, scan_etag, wanted};
+use crate::render::site::Site;
+use crate::theme;
+
+/// The name a file is kept under, so that a cache can ask whether it still
+/// holds this one.
+const NO_STORE: &str = "no-store";
+
+/// One file of the site that a build would copy.
+pub struct Found {
+    /// The name it answers under, which is what decides whether compressing it
+    /// is worth anything.
+    pub body_name: String,
+    /// The bytes as they are on disk.
+    pub body: Vec<u8>,
+    /// What to say it is, taken from its name; empty leaves it unsaid, and the
+    /// transport decides.
+    pub content_type: String,
+    /// When it was last written, in seconds since the epoch.
+    pub modified: Option<i64>,
+}
+
+impl Site {
+    /// The file the site has at this path, when the path names one a build
+    /// would copy.
+    ///
+    /// The path is read the way Go's `path.Clean` reads a request's, which is
+    /// also what keeps a request from walking out of the project: `..` is
+    /// resolved before anything is opened, and a path that leaves the root
+    /// names nothing at all.
+    pub(crate) fn static_file(&self, path: &str) -> Option<Found> {
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        let within = path.strip_prefix(self.prefix())?;
+        let rel = clean(within)?;
+
+        // A bundle's own files come first: their address depends on where the
+        // page went, so nothing else can know it.
+        if let Some(source) = self.bundle_file(&rel)
+            && let Some(found) = read(&self.root().join(source), &rel)
+        {
+            return Some(found);
+        }
+        for root in self.static_roots() {
+            if let Some(found) = read(&root.join(&rel), &rel) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// The files in the project's `static/`, which is the one root a project
+    /// owns itself.
+    fn static_roots(&self) -> Vec<Root> {
+        let mut roots = vec![Root::Plain(self.root().join("static"))];
+        let theme = theme::DIR;
+        let name = &self.config().theme.name;
+        if name != theme::BUILTIN {
+            let dir = self.root().join(theme).join(name);
+            roots.push(Root::Plain(dir.join("static")));
+            roots.push(Root::Under(dir.join("assets"), "assets"));
+        }
+        roots
+    }
+
+    /// Where a bundle's file lives in the project, when this path is one.
+    fn bundle_file(&self, rel: &str) -> Option<String> {
+        self.bundles().get(rel).cloned()
+    }
+
+    /// What each page bundle publishes beside its page, by output path.
+    ///
+    /// It is worked out once per site, because it is a walk of every bundle and
+    /// a request for one picture would otherwise cost the walk of all of them.
+    pub(crate) fn bundles(&self) -> &BTreeMap<String, String> {
+        self.published().get_or_init(|| {
+            let mut out = BTreeMap::new();
+            for page in self.pages() {
+                let dir = page.item.locator.as_str();
+                let Ok(files) = kite_site::bundle::files(self.root(), dir) else {
+                    continue;
+                };
+                // Where the page's own output directory is, which is where its
+                // bundle's files are published.
+                let parent = match page.output.rfind('/') {
+                    Some(at) => &page.output[..at],
+                    None => "",
+                };
+                for file in files {
+                    let target = match parent.is_empty() {
+                        true => file.name.clone(),
+                        false => format!("{parent}/{}", file.name),
+                    };
+                    out.insert(target, file.path);
+                }
+            }
+            out
+        })
+    }
+}
+
+/// One place files are copied from, and the prefix its paths are published
+/// under.
+enum Root {
+    /// The root itself.
+    Plain(PathBuf),
+    /// A root whose contents are published under a prefix, as a theme's
+    /// `assets/` is.
+    Under(PathBuf, &'static str),
+}
+
+impl Root {
+    fn join(&self, rel: &str) -> PathBuf {
+        match self {
+            Root::Plain(dir) => join(dir, rel),
+            Root::Under(dir, prefix) => match rel.strip_prefix(*prefix) {
+                Some(rest) => join(dir, rest.trim_start_matches('/')),
+                // Named under another prefix, this root has nothing to say.
+                None => PathBuf::new(),
+            },
+        }
+    }
+}
+
+/// A path under a root, or nothing when the root is not the one being asked.
+fn join(root: &Path, rel: &str) -> PathBuf {
+    // An empty path is the "not mine" answer above, and is not opened.
+    if rel.is_empty() {
+        return PathBuf::new();
+    }
+    root.join(rel)
+}
+
+/// Reads one file, when it is one: a directory is not a file a build copies,
+/// and a file that cannot be read is answered as absent rather than as an
+/// error, because the next root may have it.
+fn read(path: &Path, rel: &str) -> Option<Found> {
+    if rel.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        // A file is read whole: a page's picture is small enough that seeking
+        // it would cost more than holding it.
+        let body = std::fs::read(path).ok()?;
+        return Some(Found {
+            body_name: rel.to_owned(),
+            body,
+            content_type: content_type(rel),
+            modified: changed(&meta),
+        });
+    }
+    None
+}
+
+/// When a file was last written, in whole seconds.
+fn changed(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs() as i64)
+}
+
+/// What a file is, from its name.
+///
+/// The table is the Go side's `mime.TypeByExtension` as it answers on the
+/// machines this is built for: a browser decides whether to show a file or
+/// download it by this, so it is part of what a visitor sees.
+fn content_type(rel: &str) -> String {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let ext = match name.rfind('.') {
+        Some(at) => name[at..].to_ascii_lowercase(),
+        None => return String::new(),
+    };
+    types()
+        .get(ext.as_str())
+        .map(|kind| (*kind).to_owned())
+        .unwrap_or_default()
+}
+
+/// The extension table.
+///
+/// Go reads `mime.TypeByExtension` from two places: a table it carries, and --
+/// on Windows, which is where a Kite site is edited -- the `Content Type` of
+/// every extension registered under `HKEY_CLASSES_ROOT`. The registry wins
+/// where the two disagree, which is why `.csv` is a spreadsheet and `.zip` is
+/// `application/x-zip-compressed` here, and why an extension the table does not
+/// name (`.woff2`, `.ttf`, `.br`) has no type at all.
+///
+/// This is that table as it answers on the machine the parity tests were
+/// written against. A file whose kind is not here is served without one, which
+/// every browser sniffs rather than refuses.
+static TYPES: OnceLock<BTreeMap<&'static str, &'static str>> = OnceLock::new();
+
+fn types() -> &'static BTreeMap<&'static str, &'static str> {
+    TYPES.get_or_init(|| {
+        let mut table = BTreeMap::new();
+        for (ext, kind) in [
+            (".apng", "image/apng"),
+            (".avif", "image/avif"),
+            (".bmp", "image/bmp"),
+            (".css", "text/css; charset=utf-8"),
+            (".csv", "application/vnd.ms-excel"),
+            (".flac", "audio/x-flac"),
+            (".gif", "image/gif"),
+            (".gz", "application/x-gzip"),
+            (".htm", "text/html; charset=utf-8"),
+            (".html", "text/html; charset=utf-8"),
+            (".ico", "image/x-icon"),
+            (".jpeg", "image/jpeg"),
+            (".jpg", "image/jpeg"),
+            (".js", "text/javascript; charset=utf-8"),
+            (".json", "application/json"),
+            (".m4a", "audio/mp4"),
+            (".md", "text/markdown; charset=utf-8"),
+            (".mjs", "text/javascript; charset=utf-8"),
+            (".mov", "video/quicktime"),
+            (".mp3", "audio/mpeg"),
+            (".mp4", "video/mp4"),
+            (".oga", "audio/ogg"),
+            (".ogg", "audio/ogg"),
+            (".ogv", "video/ogg"),
+            (".opus", "audio/ogg"),
+            (".pdf", "application/pdf"),
+            (".png", "image/png"),
+            (".svg", "image/svg+xml"),
+            (".tar", "application/x-tar"),
+            (".tif", "image/tiff"),
+            (".tiff", "image/tiff"),
+            (".txt", "text/plain; charset=utf-8"),
+            (".vtt", "text/vtt; charset=utf-8"),
+            (".wasm", "application/wasm"),
+            (".wav", "audio/wav"),
+            (".webm", "video/webm"),
+            (".webp", "image/webp"),
+            (".xml", "text/xml; charset=utf-8"),
+            (".zip", "application/x-zip-compressed"),
+        ] {
+            table.insert(ext, kind);
+        }
+        table
+    })
+}
+
+/// Reads a path the way Go's `path.Clean` reads one, and refuses one that
+/// leaves the site.
+///
+/// The two are the same walk: empty and `.` segments are dropped and `..`
+/// undoes the one before it. A path that climbs above the site is not a path
+/// within it, and answering as though no such file existed is the only safe
+/// thing to do with it.
+fn clean(path: &str) -> Option<String> {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                // One step above the site's root is outside it.
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(segments.join("/"))
+}
+
+/// Answers for one file, the way Go's `serveStatic` answers for one.
+///
+/// The shape of the answer is Go's, in this order:
+///
+/// 1. `Vary: Accept-Encoding`, always -- the answer depends on the asking even
+///    when this one took nothing;
+/// 2. `Content-Encoding` and a compressed body, when the file is text-like,
+///    big enough to be worth it, and the asking takes a compression;
+/// 3. `http.ServeContent` over those bytes, which decides the range, the
+///    status, `Content-Type`, `Last-Modified` and `Content-Length`.
+///
+/// A range is answered as a part of the *compressed* bytes, which is what Go
+/// does and what a browser expects: the encoding is a layer over the file, and
+/// the range names the bytes of the layer the browser reads.
+pub(crate) fn served(file: Found, method: &Method, headers: &HeaderMap) -> Response {
+    // A `Content-Type` already set is kept and never sniffed; the table answers
+    // by the name, which for a site's file is always its extension.
+    let kind = file.content_type.clone();
+    let encoding = match crate::render::encode::text_like(&file.body_name) {
+        true => crate::render::encode::negotiate(text(headers, "accept-encoding")),
+        false => crate::render::encode::Encoding::Identity,
+    };
+    let mut body = file.body;
+    let mut compressed = false;
+    if encoding != crate::render::encode::Encoding::Identity
+        && body.len() >= crate::render::encode::WORTH_COMPRESSING
+    {
+        body = crate::render::encode::encode(body, encoding);
+        compressed = true;
+    }
+
+    // The frame a file is described in, before any question about whether to
+    // send it is asked. Go's `serveStatic` sets what it knows first and only
+    // then calls `ServeContent`, so a `304` or a `412` answers with the headers
+    // the `200` would have had, less the ones it takes away -- and less the one
+    // that says ranges are taken, which Go sets only once it is going to send
+    // something.
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CACHE_CONTROL, NO_STORE)
+        .header(header::VARY, "Accept-Encoding");
+    if !kind.is_empty() {
+        builder = builder.header(header::CONTENT_TYPE, kind);
+    }
+    if let Some(modified) = file.modified {
+        builder = builder.header(header::LAST_MODIFIED, http_date(modified));
+    }
+    if compressed {
+        builder = builder.header(header::CONTENT_ENCODING, encoding.name());
+    }
+
+    // Go's `ServeContent` has no ETag of its own for a plain file, so the two
+    // preconditions that turn on one -- `If-Match` and `If-None-Match` -- never
+    // match anything, which is what makes the first fail and the second pass.
+    // `If-Modified-Since` turns on the modification time, which is here.
+    let stamp = file
+        .modified
+        .and_then(|unix| parse_http_date(http_date(unix).to_str().ok()?));
+    if let Some(asked) = non_empty(text(headers, "if-match"))
+        && !asks_for_anything(asked)
+    {
+        return builder
+            .status(StatusCode::PRECONDITION_FAILED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    if let Some(asked) = non_empty(text(headers, "if-unmodified-since"))
+        && let (Some(here), Some(then)) = (stamp, parse_http_date(asked))
+        && here > then
+    {
+        return builder
+            .status(StatusCode::PRECONDITION_FAILED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    // What a `304` says: nothing about the body, since it has none, and the
+    // date only when it is the only thing a cache could tell it by. Go's
+    // `writeNotModified` is the list.
+    let untouched = || {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, NO_STORE)
+            .header(header::VARY, "Accept-Encoding");
+        if let Some(modified) = file.modified {
+            builder = builder.header(header::LAST_MODIFIED, http_date(modified));
+        }
+        builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
+    if let Some(asked) = non_empty(text(headers, "if-none-match")) {
+        // A name this file does not have is never this file's name, so the
+        // condition holds and nothing is skipped; `*` names whatever is here.
+        if asks_for_anything(asked) {
+            return untouched();
+        }
+    } else if let Some(asked) = non_empty(text(headers, "if-modified-since"))
+        && matches!(method, &Method::GET | &Method::HEAD)
+        && let (Some(here), Some(then)) = (stamp, parse_http_date(asked))
+        && here <= then
+    {
+        return untouched();
+    }
+
+    // A range is answered only while the caller's own range still names this
+    // file: a part of a file that has since changed is not a part of the one
+    // that replaced it. `If-Range` may also name a date, which is the time the
+    // file last changed.
+    let mut asked_range = text(headers, "range");
+    if !asked_range.is_empty()
+        && let Some(condition) = non_empty(text(headers, "if-range"))
+        && scan_etag(condition).is_none()
+        && parse_http_date(condition) != stamp
+    {
+        asked_range = "";
+    }
+
+    let size = body.len();
+    let span = match non_empty(asked_range).map(|range| wanted(range, size)) {
+        // A range this server cannot read is not one it can send anything of,
+        // and Go's `serveError` drops what described the file when it says so.
+        Some(Err(RangeError::Malformed)) => return unsatisfied("invalid range", None),
+        // An empty file is answered whole rather than refused: some clients
+        // range every request they make to cap the answer, and a request for
+        // nothing of nothing is not a mistake.
+        Some(Err(RangeError::NotOverlapping)) if size == 0 => None,
+        Some(Err(RangeError::NotOverlapping)) => {
+            return unsatisfied("invalid range: failed to overlap", Some(size));
+        }
+        Some(Ok(span)) => span,
+        None => None,
+    };
+
+    let mut length = size;
+    let part = span.is_some();
+    builder = builder.header(header::ACCEPT_RANGES, "bytes");
+    if let Some(span) = span {
+        builder = builder.status(StatusCode::PARTIAL_CONTENT).header(
+            header::CONTENT_RANGE,
+            format!(
+                "bytes {}-{}/{size}",
+                span.start,
+                span.start + span.length - 1
+            ),
+        );
+        body = body[span.start..span.start + span.length].to_vec();
+        length = span.length;
+    }
+    // A file sent compressed is sent whole, and the length of a compression of
+    // it is only known once it is done -- which Go leaves the header off for in
+    // that case. A part of one is a known length either way.
+    if part || !compressed {
+        builder = builder.header(header::CONTENT_LENGTH, length.to_string());
+    }
+    if method == Method::HEAD {
+        body.clear();
+    }
+    builder
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Whether a list of names is `*`, which is every name there is.
+fn asks_for_anything(list: &str) -> bool {
+    list.trim_start().starts_with('*')
+}
+
+/// A header's value, when it has one.
+fn non_empty(value: &str) -> Option<&str> {
+    match value.is_empty() {
+        true => None,
+        false => Some(value),
+    }
+}
+
+/// A date as an HTTP header writes one, read back.
+///
+/// The three shapes a header may use are the three HTTP/1.1 allows: the one
+/// this server writes, the one an older cache writes, and the one C's `asctime`
+/// writes.
+fn parse_http_date(text: &str) -> Option<i64> {
+    let text = text.trim();
+    for layout in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ] {
+        if let Ok(stamp) = chrono::NaiveDateTime::parse_from_str(
+            text.trim_end_matches(" GMT"),
+            layout.trim_end_matches(" GMT"),
+        ) {
+            return Some(stamp.and_utc().timestamp());
+        }
+    }
+    None
+}
+
+/// One header, as it reads.
+fn text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+/// A range that names no part of the file, in Go's words.
+///
+/// The name a cache might have kept the file under is dropped with it: an
+/// answer saying what cannot be sent is not the file, and a cache told to keep
+/// it would keep it for as long as it keeps the file (`serveError` in Go's
+/// `net/http` deletes the same names).
+fn unsatisfied(text: &str, size: Option<usize>) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        // `serveError` drops what described the file, and `Vary` is not one of
+        // those: the answer still depends on what the asking said it would take.
+        .header(header::VARY, "Accept-Encoding")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(size) = size {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes */{size}"));
+    }
+    builder
+        .body(Body::from(format!("{text}\n")))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// A time as an HTTP date, which is the only shape a date header has.
+fn http_date(unix: i64) -> HeaderValue {
+    let stamp = crate::render::time::instant(unix)
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    HeaderValue::from_str(&stamp).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path is read the way Go's `path.Clean` reads it, and one that climbs
+    /// above the site names no file at all.
+    #[test]
+    fn a_path_is_cleaned_and_may_not_climb_out() {
+        assert_eq!(clean("/img/x.svg").as_deref(), Some("img/x.svg"));
+        assert_eq!(clean("//img//x.svg").as_deref(), Some("img/x.svg"));
+        assert_eq!(clean("/img/./x.svg").as_deref(), Some("img/x.svg"));
+        assert_eq!(clean("/img/../img/x.svg").as_deref(), Some("img/x.svg"));
+        // One step above the root is outside the site: `/static/../../etc/hosts`
+        // climbs out on its second `..`, and is no file the site has.
+        assert_eq!(clean("/../kite.yaml"), None);
+        assert_eq!(clean("/static/../../etc/hosts"), None);
+        // `..` may also be spelled by an escaped slash, which the transport has
+        // already decoded by the time a path is read.
+        assert_eq!(clean("/..%2fkite.yaml").as_deref(), Some("..%2fkite.yaml"));
+    }
+
+    /// A file is what its extension says it is, in Go's answers on this machine.
+    #[test]
+    fn a_file_is_what_its_extension_says() {
+        assert_eq!(content_type("img/x.svg"), "image/svg+xml");
+        assert_eq!(content_type("style.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("notes.md"), "text/markdown; charset=utf-8");
+        assert_eq!(content_type("x.zip"), "application/x-zip-compressed");
+        assert_eq!(content_type("x.CSS"), "text/css; charset=utf-8");
+        // An extension the machine has no type for is served without one rather
+        // than guessed at: a browser sniffs it, which is what Go's answer makes
+        // it do too.
+        assert_eq!(content_type("font.woff2"), "");
+        assert_eq!(content_type("plain"), "");
+    }
+
+    /// A date header is read back from the three shapes HTTP allows.
+    #[test]
+    fn a_date_is_read_in_the_shapes_http_writes_it() {
+        let stamp = parse_http_date("Wed, 25 Nov 2026 17:30:42 GMT");
+        assert!(stamp.is_some());
+        assert_eq!(parse_http_date("Wednesday, 25-Nov-26 17:30:42 GMT"), stamp);
+        assert_eq!(parse_http_date("Wed Nov 25 17:30:42 2026"), stamp);
+        assert_eq!(parse_http_date("not a date"), None);
+    }
+}

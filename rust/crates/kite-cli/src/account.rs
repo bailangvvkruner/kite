@@ -773,7 +773,7 @@ fn etag_matches(list: &str, etag: &str, weak: bool) -> bool {
 }
 
 /// A syntactically valid ETag at the start of `text`, and what follows it.
-fn scan_etag(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn scan_etag(text: &str) -> Option<(&str, &str)> {
     let at = if text.starts_with("W/") { 2 } else { 0 };
     if !text[at..].starts_with('"') {
         return None;

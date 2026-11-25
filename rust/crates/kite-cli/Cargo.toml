@@ -36,6 +36,11 @@ base64 = { workspace = true }
 # Archive entries are deflate-compressed; the reader around them is this crate's
 # own, but the codec is not something to write again.
 flate2 = "1"
+# A page is sent compressed when the asking takes it, and the three ways Go's
+# server offers are the three a browser asks for: deflate through `flate2`
+# above, and these two.
+zstd = { version = "0.13", default-features = false }
+brotli = "9"
 # Minisign's key id is the first bytes of a BLAKE2b-256 digest of the key, and
 # its trusted comment is signed over a BLAKE2b-512 one.
 blake2 = "0.10"

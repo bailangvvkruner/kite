@@ -21,15 +21,16 @@
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
 > 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.34（S38）与 §7。
-> 一句话现状（S38 结束）：`--impl=rust` 下 **API 与站点渲染都已逐字节对齐**，除了一小撮：
-> `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`kite serve` 的静态文件层（§7-90）、
-> 以及 `kite build` 与整条 CLI。读取面十六条（`/setup` `/site` `/auth/session` `/account`
+> 一句话现状（S39 结束）：`--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
+> `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`serveMade`（模板生成图）、
+> 插件 assets 根、以及 `kite build` 与整条 CLI。读取面十六条（`/setup` `/site` `/auth/session` `/account`
 > `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
 > `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）。
-> 服务对拍 **96 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
+> + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）+ **静态文件层**（bundle →
+> 项目 `static/` → 主题 `static/` → 主题 `assets/`，含压缩/Range/前置条件）。
+> 服务对拍 **102 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
 > e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：`kite serve` 的静态文件层（§7-90）与 `kite build` 本身。
+> 下一步：**`kite build` 本身**（先补 §7-88 `order: weight`），然后是 CLI 那 ~20 条命令。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -373,6 +374,36 @@ go test -count=1 -run Parity -v ./internal/cli/
     `json: cannot unmarshal {kind} into Go struct field {Type}.{field} of type {want}`。
 119. **[S38] 对拍里的时间戳容差属于测试，不属于实现**：两个进程各读一次锤，同一秒是巧合。
     允许 1 秒差并把理由写在注释里，比因一时运气红/绿要好。
+120. **[S39] `mime.TypeByExtension` 在 Windows 由注册表决定**（`type_windows.go` 遍历 HKCR；
+    `.js→text/plain` 那条被忽略）。本机实测：`.csv`=`application/vnd.ms-excel`、
+    `.zip`=`application/x-zip-compressed`、`.ico`=`image/x-icon`、`.gz`=`application/x-gzip`、
+    `.flac`=`audio/x-flac`、`.md`=`text/markdown; charset=utf-8`、`.vtt`=`text/vtt; charset=utf-8`；
+    **没有**类型的：`.woff` `.woff2` `.ttf` `.otf` `.eot` `.map` `.webmanifest` `.rss` `.atom` `.br` `.heic`。
+    MIME 表必须**本机实测**（探针 `D:/aaa/tmp/mimeprobe`），不能凭记忆，也不能抄 Go 的
+    `builtinTypesLower`——后者只在非 Windows 生效。
+121. **[S39] Go `serveBytes` 先压缩再 `http.ServeContent`**：Range 作用于**压缩后**字节；
+    `Vary: Accept-Encoding` **恒加**（identity 也加）；压缩整份时**不设** `Content-Length`
+    （`ServeContent` 见 `Content-Encoding` 就跳过），Range 时照设；门槛 `len(data) >= 1024` 且
+    `textLike(path.Ext(name))` 才协商。
+122. **[S39] `ServeContent` 前置条件顺序**：`If-Match`（无 ETag → 具名 412、`*` 通过）→
+    `If-Unmodified-Since`（秒截断、`<=` 通过）→ `If-None-Match`（`*`→304、具名不匹配→继续）→
+    `If-Modified-Since`（**仅** `GET`/`HEAD`）。`writeNotModified` 删 `Content-Type`/`Length`/`Encoding`
+    （有 ETag 再删 `Last-Modified`）；`serveError` 删 CC/CE/Etag/LM；`Error()` 设 `nosniff`、
+    删 `Content-Length`、`text/plain; charset=utf-8`。
+123. **[S39] Theme 的 `Static`/`Assets` 是 `fs.Sub(fsys,"static"/"assets")`，子目录不存在时是 nil**——
+    `themes/default` 只有 `i18n/layouts/screenshot.webp/theme.yaml`，内置主题两层都空。
+    “不加这条根”与“加一条空根”在查找顺序上不等价。
+124. **[S39] Go `handle()` 先 `router.lookup`（页面），未命中才 extras→static→made**。
+    Rust `render::page` 一开始是 extras→within 门→static→answer，**顺序反了**：
+    `static/posts/x/index.html` 会遮住真页面。build 的写盘顺序不是 serve 的读顺序。
+125. **[S39] Go `ServeMux` 在 handler 之前清洗 `..`**（`/../kite.yaml` → 307 重定向），
+    Rust 看到原样路径 → 404。越界测试只能承诺“**不泄漏项目文件**”，
+    **不比同一状态码**——两边守住的是同一个真契约，状态码是框架的偶然。
+126. **[S39] `Accept-Ranges: bytes` 由 `ServeContent` 在**前置条件通过之后**才设置**——
+    304/412 **没有**它。`304`（`writeNotModified`）= 保 `Cache-Control` + `Vary` + `Last-Modified`
+    （无 ETag 时）、无 CT/Length/Encoding；`412` = 200 的整套框架（CC/Vary/CT/LM/CE）**减** `Accept-Ranges`。
+127. **[S39] brotli `CompressorWriter` 没有 `finish()`**——用 `flush()`
+    （`writer.write_all(..).and_then(|()| writer.flush())`）。`Drop` 不保证把最后一块写出去。
 
 ---
 
@@ -2551,6 +2582,94 @@ chroma 分词）；clippy `-D warnings` 干净；`gofmt -l`（本轮四个文件
 
 ---
 
+## 5.35 S39：`kite serve` 的静态文件层 —— “站点有的文件，读的时候也得有”
+
+**为什么是它**：`kite build` 会把 `static/`、主题的 `static/` 与 `assets/` 拷进 `public/`，但 `kite serve`
+在这之前**一个文件都不供**——一个作者的 `style.css`、`favicon.png`、文章里的 `![](/img/x.svg)` 在预览里
+全是 404，而 `build` 之后又全都好。这是 §7-90，也是“浏览器看得见的字节”里最后一块没对齐的东西
+（铁律 #16）。它同时把三件已经搬过的事串起来：`_index.md` 的 `bundleFile` 映射、
+`staticRoots` 的拷贝顺序、以及 `http.ServeContent` 那一整套前置条件。
+
+**Go 的契约**（`internal/serve/server.go::serveFile`/`serveBytes`/`staticRoots`、
+`internal/render/theme/theme.go`、`net/http/fs.go::ServeContent`）：
+
+- **两层**：`serveFile` 先问 `routes.bundleFile(rel)`（`build.MediaFiles`，每个 bundle 的
+  `path.Join(outDir, within)`，同一个 output 被两个 bundle 拥有时报
+  `both own …; rename one, or use the directory url style`），再**依序**问 `staticRoots`:
+  项目 `static/` → `Theme.Static` → `Theme.Assets`（前缀 `assets/`）→ 每个插件的 assets（前缀
+  `plugin.Dir/ID/`）。
+- **主题的两层是 `fs.Sub`**：`themes/default` 只有 `i18n/layouts/screenshot.webp/theme.yaml`，
+  `fs.Sub(fsys, "static")` 直接返回 **nil**，于是 `staticRoots` 里连那一条都不加（铁律 #123）。
+- **压缩先于 Range**（`serveBytes`，码在 `server.go:958`）：`Vary: Accept-Encoding` 恒加；
+  只有 `textLike(path.Ext(name))` 且 `len(data) >= 1024` 才协商；协商成时设 `Content-Encoding` 并把
+  **data 换成压缩后的字节**，再交给 `http.ServeContent`——于是 **Range 切的是压缩流**，长度是压缩后的，
+  而整份压缩时 `ServeContent` 见 `Content-Encoding` 就**不写** `Content-Length`（铁律 #121）。
+- **`ServeContent` 的顺序**：`Last-Modified` → 前置条件（`If-Match`→`If-Unmodified-Since`→
+  `If-None-Match`→`If-Modified-Since`，仅 `GET`/`HEAD`）→ 通过之后才设 `Accept-Ranges: bytes` →
+  Range 解析 → 200/206。**`304` 与 `412` 没有 `Accept-Ranges`**（铁律 #126）。
+- **`serveError`（416/500）删四个头**（`Cache-Control`/`Content-Encoding`/`ETag`/`Last-Modified`），
+  但**保留 `Vary`**（铁律 #111）。`writeNotModified`（304）删 `Content-Type`/`Content-Length`/
+  `Content-Encoding`，保留 `Cache-Control` + `Vary` + `Last-Modified`（铁律 #122）。
+- **顺序是页面先**（`handle()`）：`router.lookup` 命中就是页面；没命中才 `serveExtra`→`serveStatic`→
+  `serveMade`，最后 `notFoundTarget` 的 404 页。所以手写的 `static/posts/x/index.html` **不能**盖住真页面
+  （铁律 #124）。
+- **MIME 由本机注册表决定**（`type_windows.go` 遍历 HKCR）：`.csv`=`application/vnd.ms-excel`、
+  `.zip`=`application/x-zip-compressed`、`.woff2`/`.ttf`/`.map`/`.webmanifest` **没有**（铁律 #120）。
+
+**搬了什么**：
+
+- `render/static_files.rs`（新，~520 行）：`Found{body_name,body,content_type,modified}`、
+  `Site::static_file(path)`（剥 prefix → `clean()` → bundle 先 → `static_roots` 依序）、
+  `Root{Plain,Under}`、`static_roots()`、`bundles()`、本机 MIME 表（`OnceLock`）、`served()` 的整套
+  `ServeContent` 语义、`asks_for_anything()`/`non_empty()`/`parse_http_date()`。
+- `render/encode.rs`（新）：`Wanted=[Zstd,Brotli,Gzip]`、`negotiate()`、`WORTH_COMPRESSING=1024`、
+  `encode()`（gzip=`flate2`、brotli=`CompressorWriter`+`flush()`、zstd=`zstd::bulk`）。
+- `render/mod.rs::page`：重排成**页面 → extras → 静态 → 404**（修 #124）；
+  **前缀门** `Site::within()`（剥 prefix；`/blog` 本身→`Some("/")`；`/blogroll` 不算）；
+  `prefix` 非空且 `within=="/"` → 302；裸 `/` → 302 `home_url()`，body 是 Go `http.Redirect` 的
+  `<a href="…">Found</a>.` **逐字节**（`redirect()` + `html_escape()`）；页面压缩与静态文件同一套
+  `negotiate`/`WORTH_COMPRESSING`（铁律 #205）。
+- `previews.rs`：`Served::File(Found)`；`serve()` 先 `site.static_file(path)` 再 `answer`；
+  `page(state,token,path,method,headers)` 签名扩展、`served(file,method,headers)`。**预览整站**，不只页面。
+
+**四个真发现**
+
+1. **Go 的 `handle()` 是页面先、文件后，我一开始反着写**（铁律 #124）。反着的后果只在一种情况下显形：
+   一个 `static/posts/x/index.html`（或 `static/rss.xml`）与真页面同名。我当时把 extras 放在最前面，
+   理由是“build 覆盖同名静态文件”——但那是 **build 的写盘顺序**，不是 **serve 的读顺序**；build 之后
+   磁盘上只剩一份，serve 读到的就是那一份。两条顺序的混淆点在这里，记进 #124。
+2. **`http.Redirect` 的正文是契约**：作者在 `kite.yaml` 里写 `baseURL: …/blog/`，裸 `/` 必须 302 到 `/blog/`。
+   我一开始只答 `Location` + 空体，Go 答的是 `Content-Type: text/html; charset=utf-8` +
+   `Content-Length: 29` + `<a href="/blog/">Found</a>.\n\n`。**`curl` 跟不跟是浏览器的选择，答什么是我们的**。
+   逐字节对齐后两边 `Get-FileHash` 相同。
+3. **`theme.Static`/`theme.Assets` 在目录不存在时是 nil，不是空 FS**（铁律 #123）。Go 用 `fs.Sub` 的
+   nil 返回值来“不加这条根”，Rust 侧必须显式检查目录存在与否，否则一个内层为空的根会在 `static_roots`
+   里挡在插件 assets 前面（今天没有插件 assets，所以这条还看不出后果——但它是 `kite build` 前置）。
+4. **MIME 只能本机实测**（铁律 #120）。我按记忆写了 `.csv`=`text/csv`、`.woff2`=`font/woff2`，两个都错：
+   Windows 的注册表里 `.csv` 是 `application/vnd.ms-excel`，而 `.woff2`/`.ttf`/`.map`/`.webmanifest`
+   **根本没有**。写了个 `D:/aaa/tmp/mimeprobe` 把 40 个扩展逐个问 `mime.TypeByExtension` 才对上。
+   教训：**平台查表是最不该凭记忆的地方**。
+
+**对拍（新增 6 条，全绿）**：`static_parity_test.go`（5 条：`/style.css` `/favicon.png` `/tiny.css`
+× 五种 `Accept-Encoding` 的压缩 200、8 种 `Range` 的 206/416、bundle 自己的 `photo.svg` + `robots.txt` +
+miss、6 条越界路径**只断言不泄漏**、6 种 `If-*` 前置条件）；`previews_parity_test.go`（1 条新：
+预览内的 `logo.svg`/`fonts/readme.txt`/`missing.svg`，最后一条走预览自己的 404 页所以要按 token 归一）。
+
+**验证**：`go test ./internal/serve/ -count=1` **ok，164.2s，102 条全绿**；`kite-cli --bins` **224 passed**；
+`kite-site --lib` **140 passed**；site1 **12/12**、site2 **54/55**（仍只有 §7-84 那一页）；
+clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净（`kite-site` 的 `codec.rs` 存量差异未动）。
+带 `baseURL: …/blog/` 的前缀站三次实测：Go 与 Rust 的 `/`→302、`/blog`→200、`/about/`→404、`/blogroll/`→404
+**状态与头与 29 字节正文全部一致**。
+
+**Go 侧改动：只有一个新测试文件**（`internal/serve/static_parity_test.go`）。实现零改动，
+这是铁律 #13 的第四条例外。
+
+**下一位注意**：`kite serve` 现在**答静态文件**了，所以“页面 == 文件”这个假设在很多地方不再成立；
+若把 `static/` 里的某个路径当护栏用（比如拿 `/style.css` 当“服务活着”的探针），记得它也可能是一个
+**页面**，而页面先答。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2746,6 +2865,20 @@ chroma 分词）；clippy `-D warnings` 干净；`gofmt -l`（本轮四个文件
 | D189 | 12-03 | **`trial_of` 补默认**：空 theme→配置里的主题名、settings None→配置里的 settings 克隆；错误用 `Box<Response>` | 一个只关心 settings 的表单不该被迫把 theme 也抄一遍；`Box` 对齐 `api::read` 的 `Err` 形 |
 | D190 | 12-03 | **`routes()` 的键与 lookup 同一口径（都**不**剥前缀）**：键是带 base_url 路径前缀的完整地址，`Site::key()` 只去 `?`/`#` 与两端 `/` | 上一版把“剥前缀”放在自家 `key()` 里，于是 Single 路由（`page.url` 带前缀）与 lookup（剥完前缀）永远不相等——预览里只有单篇页 404。**只看 prefix 为空的站点永远看不见** |
 | D191 | 12-03 | **`PreviewBody` 手写 `Visitor`**（不靠 `#[derive(Deserialize)]` + `#[serde(default)]`） | 派生文案不是 Go 的话（`invalid type: integer 1` vs `cannot unmarshal number into Go struct field …`），而 `default` 会默默丢掉未知字段——`{"nope":true}` 在 Go 是 400、在派生版是 201 |
+| D192 | 12-04 | **MIME 表 = 本机 Windows 注册表实测**（不是 Go 的 `builtinTypesLower`） | `mime.TypeByExtension` 在 Windows 走 `type_windows.go`（遍历 HKCR，`.js` 的特殊处理在这里不生效），与本机得到的表既是“Go 会答什么”的唯一真相，也是两边对拍的基线。凭记忆写的 `.csv`=`text/csv`、`.woff2`=`font/woff2` 都错 |
+| D193 | 12-04 | **静态层查找顺序 = bundle 文件 → 项目 `static/` → 主题 `static/` → 主题 `assets/`（前缀 `assets/`）；插件 assets 未实现** | 与 Go `staticRoots` 的依次遍历一致（D193 先例：build 的拷贝顺序）；插件 assets 是 `kite build` 前置，但今天没有装插件的路径，记缺口 |
+| D194 | 12-04 | **`Found.body_name` 记 rel 名**，压缩判定走名字的扩展（`text_like(body_name)`） | 等价 Go `path.Ext(name)`：`serveBytes` 收的是 `name` 而不是内容，压缩只按“它叫什么”决定，不嗅字节 |
+| D195 | 12-04 | **压缩在 `ServeContent` 语义之前**（对压缩后字节算 Range/长度），`Vary` 恒加，整份压缩时省略 `Content-Length` | 逐条对齐 Go `serveBytes`+`serveContent`：Range 作用于压缩流是 Go 的已知行为（铁律 #121），不是待修的 bug |
+| D196 | 12-04 | **依赖 `zstd 0.13 default-features=false` + `brotli 9`**；gzip 复用既有 `flate2` | 离线注册表里三个编码器全部就位；`zstd` 关掉默认 feature 是为了不拉 bindgen/legacy 一大片 |
+| D197 | 12-04 | **`account::scan_etag` 升 `pub(crate)`** 供静态层复用 | 两条“剥引号取名字”的写法应该只有一份；它已经有测试 |
+| D198 | 12-04 | **前置条件按“无 ETag 的文件”实现**：`If-Match` 具体名→412、`*` 通过；`If-None-Match` 具体名→不匹配继续、`*`→304；`If-Modified-Since` 仅 `GET`/`HEAD`；日期解析三种格式 | Go 静态文件没有 ETag（`serveFile` 不设），所以 `If-Match`/`If-None-Match` 只剩 `*` 的语义；日期三种格式是 HTTP 的 `TimeFormat`/`RFC850`/`ANSIC` |
+| D199 | 12-04 | **`served()` 先建统一 `builder` 框架，前置条件返回 `builder.status(...)`** | 412 是“200 的整套框架减 `Accept-Ranges`”（铁律 #126），共用一个 builder 就不会漏头 |
+| D200 | 12-04 | **304 的 `untouched()` 自建 builder**：`no-store` + `Vary` + `Last-Modified`（有 modified 时）；不含 `Content-Type`/`Encoding` | `writeNotModified` 删的正是 CT/CL/CE；`Cache-Control` 与 `Vary` 保留 |
+| D201 | 12-04 | **previews 的 `Served::File(Found)` + `page()` 收 `method/headers`** | 预览是**整站**而不只是页面：作者在预览里点一个 `/logo.svg` 也得看到它 |
+| D202 | 12-04 | **预览页与站点页都恒加 `Vary: Accept-Encoding`** | 预览随编辑重渲染，压缩版本会过期；而缓存看见 `Vary` 才知道两种 Asking 不是一份答卷 |
+| D203 | 12-04 | **越界路径测试只断言“不泄漏”，不比状态码** | Go 的 `ServeMux` 在 handler 之前把 `/../kite.yaml` 清洗成 307 重定向，Rust 看到原样路径答 404——两者都守住了“不泄漏项目文件”这个真契约，状态码是框架的偶然（铁律 #125） |
+| D204 | 12-04 | **Range 测试不叠压缩** | 压缩流的一段不是可解压文件；要看格式就整个比（已由压缩那条测试覆盖）。这是测试的边界，不是实现对不齐 |
+| D205 | 12-04 | **页面压缩门槛/协商与静态文件同一套**（`negotiate`/`WORTH_COMPRESSING`） | 等价 Go `writePage` 走 `page.encoded(e)` 与 `serveBytes` 共用的那两个函数；两套门槛是两份可以走开的不一致 |
 
 
 ---
@@ -3090,14 +3223,11 @@ chroma 分词）；clippy `-D warnings` 干净；`gofmt -l`（本轮四个文件
     Go 也一样（`planned` 返回 nil）。但**数据同一个库、两个进程**的问题仍在（§7-61）：预览读的是 Rust 侧
     自己打开的项目，草稿若刚被 Go 侧的索引器写进库，两边看到的 Prev/Next 可能差一拍。对拍里两个实现各自
     读同一份磁盘，所以这条只在“真双跑”时才可见。
-90. **`kite serve` 还不供静态文件**（S38 发现，**下一个 S 的第一件事**）：Go 的 `handle()` 是
-    `router.lookup` → **extras → static（bundle 文件 → 项目 `static/` → 主题 static → 主题 assets → media）
-    → `serveMade`（模板要的图）→ 404 页**；Rust 的 `render::page` 只有 extras → 页。所以：
-    主题带 `static/paper.css` 时就是白屏、作者贴在正文里的 `/media/x.png` 是碎图、
-    `kite build` 会复制而 server 不答的每个文件都是 404。site1/site2 两个语料的主题 CSS 是内联的，
-    所以 67 页对拍看不到这条。补它要一起搬 `serveFile`/`serveBytes`（`Accept-Encoding` 协商 + `Vary`）、
-    `staticRoots` 的四层顺序、`bundleFile`（页面自带文件按页面地址查），以及 `serveMade`（图片管线）。
-    预览侧同一条（`previews.Serve` 也调 `serveFile`/`serveMade`）。
-91. **裸 `/` 在带路径的站点上不回 302**（S38）：Go 的 `handle()` 在 `SitePath` 不匹配且
-    `r.URL.Path == "/"` 时 `302` 到 `Resolver.ForHome()`（`https://host/blog/`）；Rust 直接 404。
-    两个对拍站点都根在 `/`，所以没撞上；补它要同时改预览（预览的 `/` 已在 prefix 下，不受影响）。
+90. ~~`kite serve` 还不供静态文件~~ → **已解决（S39）**：`render/static_files.rs` 搬了 `serveFile`
+    （bundle → 项目 static → 主题 static → 主题 assets）、`serveBytes`（压缩先于 Range、`Vary` 恒加）、
+    与 `http.ServeContent` 的前置条件全套；`render/mod.rs::page` 的顺序改成**页面 → extras → 静态 → 404**
+    （铁律 #124）。**仍缺**：插件 assets 那条根（`plugin.Dir/ID/` 前缀）、`serveMade`
+    （`Images.Lookup` 的模板生成图——预览侧同缺）、跨源门。
+91. ~~裸 `/` 在带路径的站点上不回 302~~ → **已解决（S39）**：`Site::within()` 剥前缀，
+    `within=="/"` 且 prefix 非空 → 302；裸 `/` 且 prefix 非空 → 302 `home_url()`，正文是
+    Go `http.Redirect` 的 `<a href="…">Found</a>.` 逐字节。实测 `baseURL: …/blog/` 六条路径两边全同。

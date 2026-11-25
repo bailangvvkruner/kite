@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::SecondsFormat;
 
 use crate::account::{RangeError, wanted};
-use crate::render::site::{generator, term_slug, Planned, PlannedItem, Site};
+use crate::render::site::{Planned, PlannedItem, Site, generator, term_slug};
 use crate::render::time;
 
 /// One file of the site that is not a page.
@@ -74,12 +74,10 @@ impl Site {
             }
         }
         let name = segments.join("/");
-        self.extras()
-            .get(&name)
-            .map(|body| Extra {
-                body: body.clone(),
-                content_type: XML,
-            })
+        self.extras().get(&name).map(|body| Extra {
+            body: body.clone(),
+            content_type: XML,
+        })
     }
 }
 
@@ -109,9 +107,10 @@ pub(crate) fn served(file: Extra, head: bool, headers: &HeaderMap) -> Response {
         .header(header::ACCEPT_RANGES, "bytes");
     if let Some(span) = span {
         let last = span.start + span.length - 1;
-        response = response
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_RANGE, format!("bytes {}-{last}/{size}", span.start));
+        response = response.status(StatusCode::PARTIAL_CONTENT).header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{last}/{size}", span.start),
+        );
         body = body[span.start..span.start + span.length].to_vec();
         length = span.length;
     }
@@ -222,11 +221,10 @@ fn feed(site: &Site, planned: &[Planned], name: &str) -> Vec<u8> {
         channel.push(Node::text("language", &config.site.language));
     }
     channel.push(Node::text("generator", &generator()));
-    if let Some(first) = entries.first().and_then(|page| {
-        page.item
-            .as_ref()
-            .and_then(|item| item.published_at)
-    }) {
+    if let Some(first) = entries
+        .first()
+        .and_then(|page| page.item.as_ref().and_then(|item| item.published_at))
+    {
         channel.push(Node::text("lastBuildDate", &rfc1123(first)));
     }
     if !base.is_empty() {
@@ -331,7 +329,9 @@ fn stamp(unix: i64) -> String {
 
 /// `time.RFC1123Z`, which is what a feed writes a time in.
 fn rfc1123(unix: i64) -> String {
-    time::instant(unix).format("%a, %d %b %Y %H:%M:%S %z").to_string()
+    time::instant(unix)
+        .format("%a, %d %b %Y %H:%M:%S %z")
+        .to_string()
 }
 
 /// The address of a page of the site, from the site's own address.
@@ -402,7 +402,10 @@ impl Url {
         let mut scheme = None;
         if let Some(at) = rest.find(':') {
             let named = &rest[..at];
-            let ok = named.chars().next().is_some_and(|first| first.is_ascii_alphabetic())
+            let ok = named
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
                 && named
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));

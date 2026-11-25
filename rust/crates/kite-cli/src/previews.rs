@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
@@ -164,10 +164,7 @@ fn wrong_type<E: serde::de::Error>(field: &str, kind: &str, want: &str) -> E {
 }
 
 /// A field that must be text.
-fn text<E: serde::de::Error>(
-    field: &str,
-    value: serde_json::Value,
-) -> Result<String, E> {
+fn text<E: serde::de::Error>(field: &str, value: serde_json::Value) -> Result<String, E> {
     match value {
         // A null sets no field, which for text is the empty one.
         serde_json::Value::Null => Ok(String::new()),
@@ -214,6 +211,8 @@ pub enum Served {
     Missing,
     /// One of its pages, found or not.
     Page { found: bool, html: String },
+    /// A file a build would copy rather than render.
+    File(crate::render::static_files::Found),
 }
 
 /// What came of drawing a preview again.
@@ -291,6 +290,12 @@ impl Previews {
             return Served::Missing;
         };
         drawn.used = Instant::now();
+        // A preview answers for the whole site, not only its pages: a theme's
+        // stylesheet or a picture beside a page is what makes the preview the
+        // one that would be published.
+        if let Some(file) = drawn.site.static_file(path) {
+            return Served::File(file);
+        }
         let answer = drawn.site.answer(path);
         Served::Page {
             found: answer.found,
@@ -380,9 +385,7 @@ pub async fn update(state: &State, headers: &HeaderMap, token: &str, body: Body)
     let _ = headers;
     match state.previews.update(state.live.root(), token, &trial) {
         Updated::Missing => no_such_preview(),
-        Updated::Failed(problem) => {
-            api::fail(StatusCode::BAD_REQUEST, "invalid_request", &problem)
-        }
+        Updated::Failed(problem) => api::fail(StatusCode::BAD_REQUEST, "invalid_request", &problem),
         Updated::Drawn => {
             let answer = api::succeed(&Preview {
                 token: token.to_owned(),
@@ -403,9 +406,16 @@ pub fn close(state: &State, token: &str) -> Response {
 }
 
 /// `GET /api/v1/previews/{token}/{path}`.
-pub fn page(state: &State, token: &str, path: &str) -> Response {
+pub fn page(
+    state: &State,
+    token: &str,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
     match state.previews.serve(token, path) {
         Served::Missing => no_such_preview(),
+        Served::File(file) => crate::render::static_files::served(file, method, headers),
         Served::Page { found, html } => {
             let status = match found {
                 true => StatusCode::OK,
@@ -420,6 +430,9 @@ pub fn page(state: &State, token: &str, path: &str) -> Response {
             // A site an author is still deciding on is never one a browser may
             // keep.
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            // A preview is rendered as it is rendered again, so a page that
+            // could be kept compressed would be the wrong page after one edit.
+            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
             response
         }
     }

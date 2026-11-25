@@ -2288,6 +2288,83 @@ Go 侧还剩的 API 面：`PUT /github`（connect）、`POST /site/pin`、`POST 
 一句真话：**这轮两个真 bug 都不在我写的新文件里，而在我“以为已经是同一个字串”的两个地方
 ——路由的键与它的前缀，`HEAD` 与 `GET`。** 新面是旧面的一次重新打量。
 
+---
+
+## S39 · 2026-12-04 · `kite serve` 的静态文件层:文件是站点的另一半
+
+### 这轮改了什么
+
+搬了 `serveFile`/`serveBytes`/`staticRoots`/`http.ServeContent` 那一整套，约 900 行新代码
+（`render/static_files.rs` 520 + `render/encode.rs` 160 + `render/mod.rs` 的 `page` 重排与 `redirect`）。
+`kite serve` 从此**答静态文件**，预览也答（预览是整站，不是一整报纸）。
+同时修了两个 S38 遗留：`page` 的读取顺序（#124）与带路径站点的裸 `/` 302（§7-91）。
+
+### 错在哪里（按代价排）
+
+1. **顺序反了，而我给了一个看起来很有道理的理由**（#124）。我先写的是“extras 最先”，
+   心里想的是“build 把 extras 写在静态文件**之后**，覆盖它”。这两句话都对——但它们说的是
+   **写盘的那一刻**，不是 **读盘的那一刻**。build 之后磁盘上只剩一份，serve 读到的就是那一份；
+   Go 的 `handle()` 从头到尾就是“页面先、文件后”。这条错的独特性在于：**它对今天的两个对拍站点
+   完全无影响**（它们的 `static/` 里没有与页面同名的路径），所以它是靠**读 Go 源码**而不是靠
+   跑测试发现的。这是这轮最值钱的一课：当“为什么这样写”说不通时，回去读那句话的主语是谁。
+
+2. **`http.Redirect` 的正文是契约**。前缀站点的裸 `/` → 302 本该简单，我只写了 `Location` + 空体，
+   Go 答的是 29 字节的 `<a href="/blog/">Found</a>.\n\n`。我当时想的是“`curl -L` 会跟，浏览器会跟”，
+   于是把正文当成了装饰。**正文是那些不跟头的人读的那一份**（`curl` 不带 `-L` 就是），
+   而“客户端的默认行为”从来不是“不用答”的理由。
+
+3. **MIME 表凭记忆写，错了两个**（#120）。我按常识写了 `.csv`=`text/csv`、`.woff2`=`font/woff2`，
+   两个都不是本机 Windows 的答案（`.csv` 是 `application/vnd.ms-excel`，`.woff2` **根本没有**）。
+   写了个 40 行的探针一跑才看见。教训：**平台查表是最不该凭记忆的地方**，而且这条错误极不明显
+   ——它只在作者的 `static/` 里真有一份 `.csv` 或 `.woff2` 时显形，且显形的方式是“浏览器多下一个文件”。
+
+4. **`theme.Static` 在目录不存在时是 nil，不是空 FS**（#123）。Go 用 `fs.Sub` 的 nil 来“不加这条根”。
+   今天没后果（内置主题两层都空、没装插件），但它是 `kite build` 的前置：顺序里多一条空根
+   会挡住后面的插件 assets。**“空容器”与“没有容器”在查找列表里不是同一件事。**
+
+### 错在哪里（小但值得记）
+
+5. **`CompressorWriter` 没有 `finish()`**（#127）。`Drop` 不保证把最后一块写出去，必须 `flush()`。
+   编译器只说“没有这个方法”，而“那用什么代替”得去读 crate 的文档（`Flush` 实现那一段）。
+6. **对拍脚本自己坏了三次**，每次都是同一个原因：`git diff --no-index` 在 CRLF 下打警告，
+   而脚本里写着 `$ErrorActionPreference = "Stop"`。修法是把 `-c core.safecrlf=false` 直接写在
+   调用上（`$env:GIT_CONFIG_PARAMETERS` 与 `2>$null` 都没用，因为警告走的是 PowerShell 的错误流）。
+   **脚本的默认性子比命令多。**
+7. **`kite serve` 的 Go 侧地址是 `--addr host:port`，Rust 侧是 `--addr host --port port`**（#109 重踩）。
+   我用 Go 的参数起了 Rust 二进制，得到 12 个 `status=000`，看上去像“全页都不对”。
+   **启动失败在对拍里的长相是“每一页都不同”。**
+
+### 下一轮应当少踩的
+
+- **凡是“顺序”的决定，先问主语**：是写盘顺序、读顺序、还是解析顺序？三者在 Go 里常常
+  写在同一个函数附近，而 Rust 只能搬其中一个。
+- **平台查表一律实测**（路径语义、MIME、扩展名、大小写敏感），先写 20 行探针，再写 500 行实现。
+- **对拍脚本的失败态要能区分**：`status=000` 不是“不同”，是“没起来”。先把“两边都起来了”
+  写进测试的前置，再看字节。
+
+### 仍未对齐
+
+- **多段 Range**（§7-78）：Go 答 `multipart/byteranges`，Rust 只取第一段。测试里已去掉
+  `bytes=0-9,20-29`。
+- **`HEAD /account/avatar`、`If-Unmodified-Since`**（§7-79）：未对拍。
+- **插件 assets 根**：Go `staticRoots` 尾部有一条 `plugin.Dir/ID/` 前缀，Rust 没有（今天装不了插件，
+  所以没显形）。
+- **`serveMade`**：模板要的图（`Images.Lookup`）两侧都没有——它不是静态文件，是渲染的一部分。
+- **跨源门**（§7-59）：静态文件也不走它，于是“站点的文件被别的源拿”这件事今天无防护。
+
+## 小结：到 S39 为止的形状
+
+Go 侧还剩的 API 面：`PUT /github`（connect）、`POST /site/pin`、`POST /export`，
+再加上整条 CLI（`kite build` 本身）。`kite serve` 的静态文件层已经对齐。
+**服务对拍 102 条全绿**（`go test ./internal/serve/ -count=1` → ok **164.2s**）；
+站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）；
+`kite-cli --bins` **224 passed**、`kite-site --lib` **140 passed**、clippy `-D warnings` 干净。
+
+一句真话：**这轮三个真错里有两个是“我把一个正确的规则用在了错误的时间上”**
+——build 的覆盖顺序当成 serve 的读取顺序，`compress-then-serve` 当成了 `serve-then-compress`。
+规则不难，难的是弄清楚它是什么时候的事。
+
+
 
 
 

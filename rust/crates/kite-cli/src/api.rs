@@ -355,7 +355,13 @@ async fn answer(
             }
             (&Method::DELETE, None) => return crate::previews::close(&state, token),
             (&Method::GET | &Method::HEAD, Some(_)) => {
-                return crate::previews::page(&state, token, &format!("{PREFIX}{path}"));
+                return crate::previews::page(
+                    &state,
+                    token,
+                    &format!("{PREFIX}{path}"),
+                    &method,
+                    headers,
+                );
             }
             _ => {}
         }

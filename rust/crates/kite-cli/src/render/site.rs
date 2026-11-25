@@ -6,7 +6,8 @@
 //! a page and building it are the same work done twice for different outputs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -27,11 +28,18 @@ pub struct Answer {
 
 /// A project, read once.
 pub struct Site {
+    /// The directory the project was read from, which is also where the files
+    /// beside the pages are.
+    root: PathBuf,
     config: Config,
     kinds: Vec<Kind>,
     theme: Theme,
     pages: Vec<Page>,
     routes: HashMap<String, Route>,
+    /// What each page bundle publishes beside its page, by output path; worked
+    /// out when a file is first asked for, because it is a walk of every
+    /// bundle and most requests want no file at all.
+    published: OnceLock<BTreeMap<String, String>>,
     /// The path the site lives under, as in `https://example.com/blog`: empty
     /// for a site at the root of its host.
     prefix: String,
@@ -60,10 +68,13 @@ enum Route {
 }
 
 /// One item, with everything a page of it needs already worked out.
-struct Page {
-    item: Item,
+pub(crate) struct Page {
+    pub item: Item,
     kind: Kind,
     url: String,
+    /// The file a build writes the page as, which is where its bundle's own
+    /// files are published beside.
+    pub output: String,
     date: Option<Date>,
     excerpt: String,
     /// The opening of the item's own text, which is what a feed describes it by
@@ -187,7 +198,6 @@ impl Site {
         let theme = Theme::new(root, &config.site.language)?;
         let prefix = path_prefix(&config.site.base_url);
         let build_year = time::year(&time::instant(now()));
-
         let (entries, _problems) = scan::scan(root, &kinds);
         let mut pages: Vec<Page> = entries
             .into_iter()
@@ -216,15 +226,32 @@ impl Site {
         let routes = routes(&pages, &kinds, &taxonomies, &config);
 
         Ok(Site {
+            root: root.to_path_buf(),
             config,
             kinds,
             theme,
             pages,
             routes,
+            published: OnceLock::new(),
             prefix,
             build_year,
             taxonomies,
         })
+    }
+
+    /// The directory the project was read from.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The published pages, in the order a build writes them.
+    pub(crate) fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+
+    /// What each page bundle publishes beside its page, by output path.
+    pub(crate) fn published(&self) -> &OnceLock<BTreeMap<String, String>> {
+        &self.published
     }
 
     /// The project as it is configured, for the files beside the pages: the
@@ -285,18 +312,15 @@ impl Site {
                 true => format!("{}/", self.prefix),
                 false => format!("/{key}/"),
             };
-            let rest = url.strip_prefix(self.prefix.as_str()).unwrap_or(&url);
-            let rest = rest.trim_matches('/');
-            let output = match rest.is_empty() {
-                true => "index.html".to_owned(),
-                false => format!("{rest}/index.html"),
-            };
+            let output = output_of(&self.prefix, &url);
             planned.push(Planned {
                 url,
                 output,
                 empty,
                 title,
-                excerpt: page.map(|page| page.skim_excerpt.clone()).unwrap_or_default(),
+                excerpt: page
+                    .map(|page| page.skim_excerpt.clone())
+                    .unwrap_or_default(),
                 item: page.map(PlannedItem::of),
             });
         }
@@ -320,6 +344,36 @@ impl Site {
     /// asks before it can know which template a draft is drawn with.
     pub fn knows(&self, kind: &str) -> bool {
         self.kinds.iter().any(|known| known.kind == kind)
+    }
+
+    /// The path within the site, or nothing when the request names something
+    /// outside it.
+    ///
+    /// A site published under a path -- `https://example.com/blog` -- is served
+    /// under that path, so `/blog/about/` is the page and `/about/` belongs to
+    /// whoever owns the host. `/blog` itself is the front door and answers `/`.
+    pub fn within<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        if self.prefix.is_empty() {
+            return Some(path);
+        }
+        if path == self.prefix {
+            return Some("/");
+        }
+        // `prefix` + something that does not begin with `/` is a different path
+        // that happens to start the same way: `/blogroll` is not `/blog`.
+        path.strip_prefix(&self.prefix)?
+            .strip_prefix('/')
+            .map(|rest| {
+                let at = path.len() - rest.len();
+                &path[at - 1..]
+            })
+    }
+
+    /// The address of the front page, which is where a request for the bare
+    /// path of a site is sent.
+    pub fn home_url(&self) -> String {
+        format!("{}/", self.prefix)
     }
 
     /// The site's own pages, by the path a browser asks for.
@@ -953,9 +1007,20 @@ fn page(
         words: words_in_body,
         minutes,
         terms,
+        output: output_of(prefix, &url),
         url,
         item,
         kind,
+    }
+}
+
+/// The file a build writes a page's address as, which is also the directory a
+/// bundle's own files are published under.
+fn output_of(prefix: &str, url: &str) -> String {
+    let rest = url.strip_prefix(prefix).unwrap_or(url).trim_matches('/');
+    match rest.is_empty() {
+        true => "index.html".to_owned(),
+        false => format!("{rest}/index.html"),
     }
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"github.com/kite-plus/kite/internal/serve"
@@ -120,6 +121,36 @@ func TestTheRustPreviewRefusesAThemeItCannotDraw(t *testing.T) {
 		}
 		if code := refusalCode(t, child); code != "invalid_request" {
 			t.Fatalf("%s: the child answered %q", theme, code)
+		}
+	}
+}
+
+// A preview serves the site's own files too: what an author put in `static/` is
+// part of what they are looking at, and a preview that could not show it would
+// show them a site they do not have.
+func TestTheRustPreviewServesTheSitesFilesAsTheGoSideDoes(t *testing.T) {
+	root := newProject(t, 2)
+	fill(t, root, filepath.Join("static", "logo.svg"), "<svg>preview</svg>\n")
+	fill(t, root, filepath.Join("static", "fonts", "readme.txt"), "in a folder\n")
+	handler := newServer(t, root, serve.Options{Admin: true}).Handler()
+	origin := origin(t, rustImpl(t, root))
+
+	trial := map[string]any{}
+	goPreview := openPreview(t, handler, trial)
+	rustPreview := openPreview(t, proxyOf(t, origin), trial)
+
+	for _, path := range []string{"logo.svg", "fonts/readme.txt", "missing.svg"} {
+		status, header, body := ask(t, handler, http.MethodGet, goPreview.URL+path, nil)
+		childStatus, childHeader, child := ask(t, proxyOf(t, origin), http.MethodGet,
+			rustPreview.URL+path, nil)
+		if childStatus != status {
+			t.Errorf("%s: the child answered %d, the Go side %d", path, childStatus, status)
+		}
+		if !bytes.Equal(normalized(rustPreview, child), normalized(goPreview, body)) {
+			t.Errorf("%s: the bytes differ (%d against %d)", path, len(child), len(body))
+		}
+		if given, expect := childHeader.Get("Content-Type"), header.Get("Content-Type"); given != expect {
+			t.Errorf("%s: Content-Type is %q, want %q", path, given, expect)
 		}
 	}
 }
