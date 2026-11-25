@@ -1991,6 +1991,90 @@ Rust 侧用 `Option<Arc<Setup>>` + `finish()` 把这两层分开：`None` 是“
   用 `Option` 包状态，不要用两个布尔凑。
 
 
+## S36：把“浏览器看得见的东西”搬过来——而它一共七种形状
+
+这一轮搬的是整条站点渲染：`internal/render/{site,theme,markdown,url}` 变成
+`rust/crates/kite-cli/src/render/{site,markdown,theme,i18n,time}.rs` + `highlight.rs`，
+默认主题连图标一起内嵌进二进制（`build.rs` 走目录生成 `FILES`）。新增依赖三个：`comrak`（Markdown）、
+`minijinja`（模板）、`syntect`（高亮）。
+
+**我一开始以为这是一块，它其实是七块**
+
+home / list / page / single / taxonomy / term / 404——每一块的 ctx 字段都不一样，而模板里的每一个插值点
+都是一个**转义决策**。第一版跑完：12 页里 12 页都有差，而且每一页只差一处：
+
+- `+`（`Noto+Serif+SC`）：Go 的转义表是七项，minijinja 默认表不是（D163）；
+- `/favicon.png/`：我给文件路径补了尾斜杠，因为目录 URL 要补（D164）；
+- `/https://example.org/`：主题设置里的外链被当成相对路径拼前缀（D164 的另一半，`external()`）；
+- `<link … media="print" onload=…>`：`base.html` 的 `font_stylesheet` 块丢了（D165）；
+- taxonomy 的计数：我数了页，Go 数的是“按 slug 归组、同页一次”（D166）。
+
+**这些没一个是“渲染逻辑写错了”**——全是“我少抄了一条规则”。而每一条都只能靠**真语料**撞出来：
+site1 只有站内链接，永远不会把 `https://example.org` 变成 `/https://…/`。
+
+**第二个教训：comrak 不是 goldmark**
+
+Markdown 语义两边一样，HTML **家规**不一样：表格对齐（`align="left"` vs `style="text-align:left"`）、
+tasklist 的属性顺序、脚注（`<section data-footnotes>` + 字母 id vs `<div role="doc-endnotes">` + 数字 id）
+、空元素 `<img … />` vs `<img …>`、高亮块尾那个 `\n`。五处，全部放在两个后处理里（`goldmark()` / `footnotes()`
+/ `closed()` / `void_tags()`），一行没改 comrak（D167–D170）。
+
+**第三个教训：断言也需要 oracle**
+
+`html_in_a_body_is_text_unless_the_site_says_otherwise` 这一条从 S6 就红着/黄着，我一直以为是“没实现”。
+这一轮去读两边的源码（`goldmark/renderer/html/html.go:390`、`comrak/html.rs:675`）才发现：
+**两侧都是 `<!-- raw HTML omitted -->`**，错的是我那条断言写的 `&lt;b&gt;`。改断言，不改实现（D171）。
+
+**一次真红（唯一一次）**：`goldmark()` 有个快路径——不含 `footnote`/` align=`/`checkbox` 就原样返回。
+新加的 `void_tags()` 在那条快路径后面，于是 `<img />` 的测试实打实红了。修的是 guard（加 `" />"`）。
+**教训：“快路径”是第二个出口，每加一个后处理就要同时问“它会不会走进快路径”。**
+
+**第四个教训：高亮是引擎，不是一层映射**
+
+syntect 与 chroma 对同一行 `\tfmt.Println("hi")` 给出不同的 token 边界（Go：`w` `nx` `p` `nf`；
+Rust：`p` `nx`），我原本以为“把 scope 映射到类名”就够了。这一轮试完了能试的：类名表、相邻同类合并、
+未知语言/无语言整块不染色、纯文本 fence 不带 span。结果是 **55 页里 54 页字节相同，剩下的那一页差 18 行，
+全部在高亮内部**；其中真正看得见颜色的只有 3 处（§7-84）。选择“接受 + 记账”（D173），
+而不是写一个 .NET 正则引擎去跑 chroma 的 279 份 XML 词法。
+
+**对拍的代价**
+
+`D:/aaa/tmp/site1`（12 页）与 `site2`（22 项内容 → 55 target / 57 文件）都是手搓的，`cmp.ps1` 递归比
+`public/**/*.html`，把 Go 的 `kite build` 写盘与 Rust 的 `kite serve` 应答逐字节比（`\r\n`→`\n`）。
+差异从 9 行 → 5 行 → 4 行 → 27 行 → 18 行；每一轮都只修被点出来的那一处。这个“只看下一行”的节奏
+比“一次修完再跑”快得多，也比它可靠——因为**每一行都是一个真实的规则**。
+
+**这一轮的红都长得很友善**：编译零红（除了 `cargo build` 时 `kite.exe` 还在跑，报
+`failed to remove file`——先 `Stop-Process kite`）；clippy 4 条（`io::Error::other`、`&plugins` 不必 mut、
+`let…else` 可写 `?`、`unwrap_or_else` 用了闭包），全是形状不是语义；单测到最后 **214 passed**。
+
+**这一轮没验到的**：高亮词法（§7-84）；语料不在仓库里，下一位拿不到基准（§7-85）；
+Go serve 的 live-reload 没搬（§7-86）；主题行尾随 checkout（§7-87）；还有一条没变的：`kite build` 本身
+仍然由 Go 跑——Rust 现在能**答**页面，还不能**写**页面，所以这一轮 Go 侧净删除是 0（铁律 #13 例外表）。
+
+**地雷（新的）**
+
+- **模板字段名必须与 ctx 完全一致**：minijinja 取不到键是空串、不报错——少一个字段就少一段页面。
+- **快路径是第二个出口**：任何后处理都要问它会不会被 guard 跳过。
+- **转义表是契约**：`+`、`'`、NUL 都在里面；换引擎不是换一行配置。
+- **PowerShell 5.1**：`Invoke-WebRequest` 没有 `-SkipHttpErrorCheck`（比非 2xx 正文用 `curl.exe`），
+  `node -e` 内联必碎（写 `.mjs`）。
+
+
+## 小结：到 S36 为止的形状
+
+Go 侧还剩的 API 面：`/preview`、`POST /site/pin`、`POST /export`、`PUT /github`（connect）、空文件夹首跑，
+以及 CLI 的二十来条命令与 develop 模式的 live-reload。**站点渲染到这一轮在 Rust 侧**：七种页面、
+主题模板、词表、语法高亮、taxonomy 聚合。两站 **67 页里 66 页字节相同**（site1 12/12、site2 54/55），
+剩下那一页差的是高亮引擎的分词（§7-84），不是页面的形状。服务对拍仍是 90 条全绿，e2e 仍是 17/1
+（唯一红 `github.spec.ts`，Go 上也红）。
+
+一句真话：**这一轮的真问题不是“会不会写渲染”，而是“我能不能把另一份实现的家规当事实”。**
+七种页面里，我漏的那些都是别人定下的细节（转义表的七项、URL 不许补斜杠、taxonomy 数 slug 不数页）。
+它们不在计划里，也不在任何设计文档里——只在两个实现的字节差里。
+好消息是：**这种事实是有限的，而且是可数完的**（这轮数到 66/67）。
+
+
 ## 小结：到 S35 为止的形状
 
 Go 侧还剩的 API 面：`/preview`、`POST /site/pin`、`POST /export`、`PUT /github`（connect），

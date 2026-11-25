@@ -42,6 +42,7 @@ mod requires;
 mod publish;
 mod query;
 mod release;
+mod render;
 mod serve;
 mod sessions;
 mod settings;

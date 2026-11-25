@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block main %}
+  <header class="filter">
+    <h1>{{ t("filed.before") }}<span class="term">{{ page.title }}</span>{{ t("filed.after") }}</h1>
+    {% if paginator %}<span>· {{ tn("total", paginator.total_items) }}</span>{% endif %}
+    <span>· <a href="{{ site.links.home|url }}">{{ t("clear") }} ×</a></span>
+  </header>
+  {% include "partials/post_list.html" %}
+  {% include "partials/pagination.html" %}
+{% endblock %}

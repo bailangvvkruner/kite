@@ -1,0 +1,4 @@
+{%- if page and page.toc|length >= 2 %}
+<nav class="toc">{{ t("toc") }}{% for heading in page.toc %}{% if not loop.first %} / {% endif %}<a href="#{{ heading.id }}">{{ heading.text }}</a>{% endfor %}
+</nav>
+{%- endif %}

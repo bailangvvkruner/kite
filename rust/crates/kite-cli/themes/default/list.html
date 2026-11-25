@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block main %}
+  <header class="heading">
+    <h1>{{ page.title }}</h1>
+    {% if paginator %}<span class="count">{{ tn("total", paginator.total_items) }}</span>{% endif %}<span class="browse">
+      {%- for link in taxonomy_links %}
+      <a href="{{ link.url|url }}">{{ link.name }}</a>
+      {%- endfor %}
+    </span>
+  </header>
+  <div class="archive">
+    {%- for group in years %}
+    <h2>{{ group.heading }}</h2>
+    {%- for card in group.pages %}
+    <div class="entry">
+      {%- if card.date %}
+      <time datetime="{{ card.date.iso }}">{{ card.date.short }}</time>
+      {%- endif %}
+      <a class="title" href="{{ card.permalink|url }}">{{ card.title }}</a>
+      {%- if card.terms %}
+      <span class="filed-in">{% for term in card.terms %}{% if not loop.first %}{{ t("sep") }}{% endif %}<a href="{{ term.url|url }}">{{ term.name }}</a>{% endfor %}</span>
+      {%- endif %}
+    </div>
+    {%- endfor %}
+    {%- else %}
+    <p class="empty">{{ t("empty") }}</p>
+    {%- endfor %}
+  </div>
+  {% include "partials/pagination.html" %}
+{% endblock %}

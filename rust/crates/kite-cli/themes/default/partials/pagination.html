@@ -1,0 +1,7 @@
+{%- if paginator %}{% if paginator.total_pages > 1 %}
+<nav class="pagination">
+  {% if paginator.has_prev %}<a rel="prev" href="{{ paginator.prev_url|url }}">← {{ t("newer") }}</a>{% endif %}
+  <span class="position">{{ paginator.page }} / {{ paginator.total_pages }}</span>
+  {% if paginator.has_next %}<a class="older" rel="next" href="{{ paginator.next_url|url }}">{{ t("older") }} →</a>{% endif %}
+</nav>
+{%- endif %}{% endif %}

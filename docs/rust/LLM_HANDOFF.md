@@ -325,6 +325,24 @@ go test -count=1 -run Parity -v ./internal/cli/
     `opts.Auth.Required()` / setup gate 判一次。所以“被代理的那一侧到底怎么答”**只能直连子进程端口**：
     等待中的服务器（`setup_required`）与已认领的服务器（会话只在造它的一侧有效）都是这样。
     推论：凡是“门”的题，对拍必须有一半走直连，否则比的是前置的两份拷贝。
+101. **[S36] 模板引擎的转义表是契约**：Go `html/template` 的 `htmlReplacementTable` 只有七项，
+    其中 `+→&#43;` 是别的引擎都没有的（minijinja 默认不转 `+`）。一个 `Noto+Serif+SC` 的主题设置就能让整页
+    差一字节。Rust 侧用 `set_formatter` 把这七项抄全（D163），**不是**改主题数据去躲开它。
+102. **[S36] 模板里的字段名必须与 ctx 完全一致**：minijinja 取不到键时渲染成空串**而不是报错**，
+    于是少一个字段 = 页面上少一段，测试还绿着。搬一个模板 = 逐字段核对 ctx（`.Page.URL` vs `.Page.Url`）。
+103. **[S36] `{% extends %}` / `{% include %}` 需要 `multi_template`**；`set_keep_trailing_newline(true)`
+    必须开（Go 模板保留文件末尾的换行）；partial 首行写 `{%-` 会吃掉调用点的空白。
+104. **[S36] Go 模板的转义是**按上下文**的**：`href="{{ .X }}"` 走 URL 归一化（拒 `javascript:` → `#ZgotmplZ`、
+    转 `%xx`），`<a href="{{ .X | url }}">` 走整串转义，`{{ .X }}` 走 HTML 转义。同一个值在这三处**字节不同**，
+    所以 Rust 侧也要给三种调用点各写一个过滤器/用法（D152/D155）。
+105. **[S36] 行尾不是契约**：Go 把主题文件的字节原样写进页面，于是**检查出时的 `core.autocrlf` 决定了
+    `<html>` 的 `\r\n`**——同一份 Go 代码在两个 checkout 上产出两种字节。比较渲染结果先 `\r\n`→`\n`（D172），
+    否则比的是 git 配置。
+106. **[S36] 语法高亮的分词是引擎的选择，不是契约**：syntect 与 chroma 的 token 边界不同（同一个 `\tfmt.`
+    一个切成 `w`/`nx`/`p`，一个归成 `p`）。能对上的是**块结构**（`<pre class="chroma" data-lang>…<span class="line"><span class="cl">`）、
+    **类名词表**、以及“不认识的语言就是纯文本”。逐行对齐止步于此（§7-84），不要再往 `RegexLexer` 里钻。
+107. **[S36] PowerShell 5.1 里 `Invoke-WebRequest` 没有 `-SkipHttpErrorCheck`**：比非 2xx 的正文用
+    `curl.exe -s -o 文件 -w "%{http_code}"`；`node -e` 内联在 PS 里必碎，写 `.mjs` 再跑。
 
 ---
 
@@ -365,6 +383,8 @@ rust/
       src/trash.rs           `DELETE /contents/{id}` 与 `POST …/restore`（同一个函数，D106）
       src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
       src/content_types.rs   `GET /content-types`：注册表 + 主题 layouts + 站点自己的“未分类”词
+      src/render/            站点渲染（S36）：`site`（页面形状与路由）/ `markdown`（comrak + 改写回 Go 的形态）/ `theme`（minijinja 环境 + Go 的转义表）/ `i18n`（词表合并）/ `time`（Go 布局）/ `highlight`（syntect → chroma 类名）
+      themes/default/        内嵌默认主题：base/home/list/page/single/taxonomy/term/404 + partials + i18n/*.yaml + style.css（build.rs 生成文件表、include_str!）
       src/theme.rs           读一个主题的描述符（`theme.yaml`）：内嵌默认主题共用仓库那一份，别的不回落
       src/settings.rs        `GET /settings`：站点自己的设置、主题声明的表单、解析后的取值、菜单、可写路径、ETag
       tests/version.rs       把输出形状钉死
@@ -2292,6 +2312,68 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
 
 ---
 
+## 5.32 S36：站点渲染 —— “浏览器看得见的东西”，逐字节
+
+**为什么是它**：前面 35 块搬的都是“工作室那扇窗”（`/api/v1`）。用户要的是“能写博客”：写完、点发布、
+**打开自己的站**。而那段字节从来在 Go 里：`internal/render/{site,theme,markdown,url}`。它也是唯一一块
+“验收标准写在屏幕上”的东西：主题是用户能改的，模板是用户能改的，改完长得不一样就是错。
+
+**搬了什么**（`rust/crates/kite-cli/src/render/`，五块，D146）：
+
+- `site.rs`（~1100 行）——`Site::answer(uri)` 把一条路径变成一份 `Ctx`：home/list/page/single/taxonomy/term/404
+  七种页面的字段、`nav_links`、分页、taxonomy 聚合（D166）、`displayName` 首字母大写（D159）、
+  description 回退 excerpt（D160）、摘要/阅读时长/日期（D147）、`rel()` 与 `external()`（D164）；
+- `markdown.rs`——comrak 解析 + `Plugins`（高亮）+ `goldmark()` 三形状改写（D167）+ `footnotes()` 重编号（D168）
+  + `closed()` 把高亮块的形状改回 chroma 的（D158/D169）+ TOC 的标题 id 依序注入（D150）；
+- `theme.rs`——minijinja 环境：`multi_template`、`keep_trailing_newline`、`t`/`tn`/`url` 三个过滤器、
+  以及**复刻 Go 转义表的 `set_formatter`**（D163）；
+- `i18n.rs`——主题 `en` → 站点语言 → 语言前缀 → `en` 回退 → 站点 `i18n/` 覆盖的合并顺序（D148）；
+- `time.rs`——Go `2006-01-02` 那套布局按“参考时间”反解（D147），token 最长优先；
+- `highlight.rs`——syntect + 自写 `SyntaxHighlighterAdapter`（D157）：chroma 的类名映射、相邻同类 run 合并、
+  空码/未知语言的形态（D169）。
+
+主题不走磁盘：`build.rs` 走一遍 `themes/default` 生成 `OUT_DIR/theme.rs` 的 `FILES: &[(&str,&str)]`，
+`include_str!` 进二进制（D153）。这便是 Go 那边 `go:embed` 的位置。
+
+**本轮的真发现（一个能对上七次的地方，每次都是一字节）**
+
+1. **转义表不同**（D163）：`+` 在 Go 里是 `&#43;`。主题设置里一个 `Noto+Serif+SC` 就让十二页全差一处。
+2. **相对路径不能补尾斜杠**（D164）：`href="{{ favicon }}"` 拼出来的是 `/favicon.png/`；而主题 nav 里
+   用户填的 `https://example.org` 被当成相对路径拼成了 `/https://example.org/`。两条都只能在“真语料”里
+   撞上——site1 只有站内链接，永远撞不上。
+3. **taxonomy 的计数是“按 slug 归组、同页只计一次、拼写取多数、按 count 降序再按名字升序”**（D166）：
+   直接 `len(pages)` 会在“同一页里写了两次 `#Go` 和 `#go`”这种语料上多算。
+4. **三种 HTML 形状两边不一样**（D167）：表格对齐 comrak 写 `align="left"`、Go 写 `style="text-align:left"`；
+   tasklist 属性顺序（`checked="" disabled="" type="checkbox"` vs `disabled="" type="checkbox"`）；
+   脚注 comrak 写 `<section data-footnotes>` + 字母 id，Go 写 `<div role="doc-endnotes">` + **数字** id（D168）。
+   这三处全部放在 `goldmark()` / `footnotes()` 两个后处理里，**不去 fork comrak**。
+5. **高亮块的尾巴**（D158）：Go 的 `</code></pre>` 后面**没有**换行，comrak 有；未知语言与无语言的 fence
+   **整块不染色**（D169），连 `write_plain` 也只能输出裸转义文本。
+6. **空元素**（D170）：comrak 写 `<img … />`，Go 写 `<img …>`——一条 `void_tags()` 后处理，只改 12 个空元素。
+7. **裸 HTML 的省略注释**（D171）：两侧其实一样（`<!-- raw HTML omitted -->`），红的是我们自己的旧断言。
+   这一条是**先查 Go 的源码**（`goldmark/renderer/html` + `comrak::html`）再改断言，不是改实现去迎合测试。
+
+**对拍的方式（这一轮最贵的一课：语料就是验收）**
+
+两个站点：site1 = 12 页（首页/归档/两篇 post/about/404/主题页…）；site2 = `mk2.mjs` 造的全语料（22 项内容 →
+**55 target / 55 rendered / 2 extra**，57 个文件）：分页、多 taxonomy、全主题设置（字体/导航/页脚/参数）、
+嵌套列表、引用、表格、tasklist、脚注、9 种 fence（go/js/python/rust/sh/json/未知/无语言/空）。
+
+比法是“Go 的 `kite build` 写盘”对“Rust 的 `kite serve` 应答”：`cmp.ps1` 递归 `public/**/*.html`、
+把 `index.html` 映射回目录路径、`404.html`→`nope/`（Go 的 404 路由）、两边 `\r\n`→`\n`、逐字节 `cmp`，
+差的行落到 `d-*.txt` + `w.txt`/`g.txt`。**差异从 9 行降到 5 行、4 行、27 行、18 行**，每一次都只修
+被指出的那一处；本轮的 `54 of 55` 就是这份账。
+
+**验证**：`kite-cli --bins` **214 passed**；clippy `-D warnings` 干净（红过 4 条：`io::Error::other`、
+`&plugins` 不必 mut、一个 `let…else` 可写 `?`、`unwrap_or_else` 用了闭包）；`rustfmt --edition 2024` 只碰
+本轮七个文件；site1 **12/12**、site2 **54/55**（唯一差的是 `posts/everything` 的高亮内部 18 行，§7-84）。
+
+**Go 侧改动：零**（探针 `internal/render/markdown/zz_probe_test.go` 用完即删）。这是本轮唯一违反铁律 #13 的
+地方，而且是为它自己：站点渲染在 Go 里是一整条链（`build` 命令 → `view` → 模板），把 `kite build` 切给 Rust
+是下一块的事，那时才有净删除。记入例外表：**S36 Go 侧零改动**。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2441,6 +2523,34 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
 | D143 | 11-30 | **`SetupState` 的"没有"用 `nothing()` 构造；`site` 复用 `wire::SiteSettings`** | `GET /setup` 与 `GET /settings` 描述同一个站，形状必须由同一个类型给（skip-if-empty 一致）；`nothing()` 是一个构造器而不是零值，让“不是 setup 服务器”写出来就是 `{"required":false}` |
 | D144 | 11-30 | **`StartImplOn(ctx, bin, dir, addr, writable, log)`；“听地址”与“连地址”分开** | 子实现要对“被给的地址”负责（Go 侧同一条：`StartImpl` 现在只是 `StartImplOn(…, "127.0.0.1", …)` 的一行封装）。`told_where` 把 `""`/`0.0.0.0`/`::` 映射成 `localhost`（对齐 Go `displayURL`），带冒号的 host 方括号化——测试靠这个找到它 |
 | D145 | 11-30 | **`described_values` 的拒绝是 `(field, problem)`，不是 `Response`** | clippy `result_large_err`：把一个 128 字节的答案背在**成功**返回值上，代价由每次调用付；答案的形状是调用者的事（铁律 #15：Rust 写法） |
+| D146 | 12-01 | **渲染拆五块：`render::{site,markdown,theme,i18n,time}` + `highlight`**，`Theme` 持 `Arc<Words>` | 四份模板共享一份词表；`site` 只造 ctx、`theme` 只渲染，两边没有对方的字段（铁律 #15） |
+| D147 | 12-01 | **日期布局按“参考时间字段”解析，token 最长优先** | Go 的布局串是声明式而双向的（`01` 是月、`2006` 是年）；不复刻这套就得把每个键的格式写死，用户换一个主题就错 |
+| D148 | 12-01 | **词表合并顺序 = 主题 `en` → 站点语言 → 语言前缀 → `en` 回退 → 站点 `i18n/` 覆盖** | 与 Go `theme.Lang` 一致：越靠近站点优先级越高；缺键的页不是空行而是英文 |
+| D149 | 12-01 | **`Site::answer` 的错一律落 404 页（`found:false`）** | Go 那边一条坏 front matter 也只让这一页变 404，不让整站 500；渲染是读者的事，不是运维的事 |
+| D150 | 12-01 | **标题 id 不用 comrak 的 `header_ids`**：`named()` 按序注入 + 数量守卫 | comrak 生成的 id 与 Go `goldmark` 不同（后者的 id 来自它自己的 heading 钩子），而目录链接是浏览器看得见的；数量不一致时把 TOC 清空而不是错配（铁律 #15：不为了对齐抄一个框架的插件） |
+| D151 | 12-01 | **站点页面路由并进 `api::handle`**：`strip_prefix(PREFIX)` 失配即 `render::page(root, uri)` | 一个服务器一条路由链；`/api/v1` 与站点页共享 `State`，不开第二个 router（也就不用把状态克隆两份） |
+| D152 | 12-01 | **minijinja 必开 `multi_template`；`/`→`&#x2f;` 用 `\|url`/`\|safe` 消除** | 不开就根本不能 `extends`；开了之后默认转义会把每个 `/` 变成 `&#x2f;`（HTML 语义一样，字节不一样） |
+| D153 | 12-01 | **`style.css` 直接从 Go 的渲染产物提取（14667B）** | 它是主题文件的一份副本；手写一份就永远差一处（铁律 #15：不重写一份数据） |
+| D154 | 12-01 | **generator meta 用后处理注入** | Go 它在 `buildinfo` 里（`dev`→`Kite`）；模板里写死会把版本身份写进主题，主题就不可移植了 |
+| D155 | 12-01 | **theme 的 `url` 过滤器复刻 Go 的 scheme 拒绝 → `#ZgotmplZ`** | 用户能在设置里填 `javascript:`；Go 会把它变成 `#ZgotmplZ`，长得一样才算一样（D164 的另一半） |
+| D156 | 12-01 | **`set_keep_trailing_newline(true)`** | Go 模板把文件末尾那个换行也写出去；不开就差那一字节 |
+| D157 | 12-01 | **高亮 = syntect + 自写 `SyntaxHighlighterAdapter`**（`default-features=false, features=["default-syntaxes","regex-fancy"]`） | chroma 的 279 份 `RegexLexer` XML 是 .NET 正则（变长 lookbehind），移植它等于写一个 regexp2；纯 Rust 的 syntect 无 C 依赖，类名词表手写（D173/§7-84） |
+| D158 | 12-01 | **`closed()`：高亮块 `</code></pre>` 后的 `\n` 剥掉** | Go 的 chroma `PreWrapper` 不在块尾多写换行；comrak 会 |
+| D159 | 12-01 | **列表标题 = Go `displayName(dir)`**（首字母大写、`-`/`_` 处分词） | 列表页的 `<h1>` 是目录名，不是 front matter；一页之差全页之差 |
+| D160 | 12-01 | **page description 回退 excerpt**（复刻 `model.go:194`） | `meta description` 与 RSS 用同一个值；不回退就少一段 |
+| D161 | 12-01 | **taxonomy term 链接 = `{taxonomy_slug}/{term_slug}`** | 与词页路由同一套前缀（`taxonomies.rs` 已经这么答了） |
+| D162 | 12-01 | **404 页也带 `nav_links`**（`not_found(path)`） | Go 的 404 走同一个 `view`，导航不能因为是 404 就消失 |
+| D163 | 12-01 | **minijinja `set_formatter` 复刻 Go `htmlReplacementTable`**（含 `+`→`&#43;`、NUL→U+FFFD；`Value::is_safe()` 的值不转） | 默认转义表是“另一个引擎的意见”；这七项是 Go 契约（铁律 #101） |
+| D164 | 12-01 | **文件路径与主题 nav 走 `rel()`**（前缀 + 原路径、**不补尾斜杠**、`external()` 豁免 `#`/`?`/`//`/`scheme:`）；目录式 URL 仍走 `join()` | 补尾斜杠让 `/favicon.png` 变 `/favicon.png/`；不豁免会把用户填的 `https://example.org` 拼成 `/https://example.org/` |
+| D165 | 12-01 | **`base.html` 补 `font_stylesheet` 块**（`media="print" onload="this.media='all'"` + `<noscript>`） | 主题用这个块做“字体不阻塞首屏”；少一个块就是一整段 `<link>` 消失 |
+| D166 | 12-01 | **taxonomy 计数 = Go `CountTerms` 语义**：按 slug 分组、同页同 slug 只计一次、拼写取多者、列表 `count desc → name asc` | 直接数页数会在“一页里 `#Go` 与 `#go` 各一次”上多算；名字取哪个拼写也影响链接 |
+| D167 | 12-01 | **`goldmark(html)` 后处理**：表格 `align=`→`style="text-align:"`、checkbox 属性序、脚注 `<section>`→`<div role="doc-endnotes">` + `<hr>` | 这三处是 Go 的 `goldmark` 扩展的输出形状；改 comrak 的 fork 不划算，后处理只看自己认识的标记 |
+| D168 | 12-01 | **脚注 id 用数字（`fn:N`/`fnref:N`）**：先扫引用拿 `label→number`，渲染后一次性替换 id 与回链（`&#x21a9;&#xfe0e;` 前加 `&#160;`） | Go 编的是序号、不是 label；锚点上差一个字符，跳转就断 |
+| D169 | 12-01 | **未知/无语言 fence 不走 adapter 的染色形态**：`closed()` 用 `HIGHLIGHT.knows(lang)` 判定，未知语言改写成 `<pre><code class="language-x">`、无语言 `<pre><code>`；`write_plain` 输出裸转义文本 | chroma 对这两种情况**一个 span 都不写**；给它写 span（哪怕是 `line/cl`）就是整块不同 |
+| D170 | 12-01 | **空元素 ` />` 写成 `>`**（`void_tags()`，12 个名字） | Go 的 `goldmark` 与手写 HTML 都不写斜杠；它是 CommonMark 规范用法的差异，不是我们的选择 |
+| D171 | 12-01 | **裸 HTML 的省略注释两侧一致**（`<!-- raw HTML omitted -->`） | 先读了两边的渲染器源码（`goldmark/html.go`、`comrak/html.rs`）再下的结论；错的是我们旧的断言 |
+| D172 | 12-01 | **行尾不是契约**：比较渲染字节前 `\r\n`→`\n` | Go 写的是主题文件的原字节，而主题文件的字节由 `core.autocrlf` 决定（§5.32、铁律 #105） |
+| D173 | 12-01 | **高亮分词不追 chroma**，止步于“结构 / 类词汇 / 未知语言即纯文本”三条 | 移植 279 份 .NET 正则词法就是写一 个 regexp2；而词法差异在页面上是 3 处颜色（§7-84），不是“看得见的错” |
 
 
 ---
@@ -2458,10 +2568,10 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
    S30 账号写面（`PUT|DELETE /account/credentials`、`DELETE /account/sessions`、`POST /auth/login|logout`）、
    S31 `/apps` 全部七条（列表/详情/截图/图标/装/预看升级/升级）、
    S32 `POST /publish/push`、S33 账号写面（`PUT /account/profile`、`PUT|DELETE /account/avatar`）、
-   S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门）。
+   S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门、S36 站点渲染（逐字节，两站 67 页）。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
    剩下的单位仍是屏幕：`/preview`、`PUT /github`（connect，真网络面）、`POST /site/pin`、
-   `POST /export`、空文件夹首跑（§7-81）、站点渲染与 CLI。
+   `POST /export`、空文件夹首跑（§7-81）、CLI（~20 条命令）、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -2762,3 +2872,17 @@ serve 的 flow 永远是前者，所以 `new_site` 在 serve 上**恒假但仍�
 83. **setup flow 的两条启动文案只有 stderr**（S35）：只读 + 非 loopback + 无账号时 Go 报三行、
     `waiting && !write` 报同样的三行，都是 `bail!`。对拍拿不到它（子进程退出才说），只能靠人手比。
     实际上这一轮也没跑过只读非 loopback 的 e2e：`--admin --write` 才是面板的常态。
+84. **高亮块内部与 chroma 不同**（S36, D173）：site2 的 `posts/everything` 一页差 18 行，全部在
+    `<pre class="chroma">` 里；其中真正看得见颜色差异的 3 处：JSON 的键（`nt` vs `s`）、
+    shell 的内建命令（`nb` vs 无类）、python 的函数名（`nf` vs `p`），其余是空白落在哪个 span 里（不可见）。
+    剩下的选择：接受 / 为常用语言手写 chroma 词法 / 写一个 .NET 正则引擎——前两个都需要语料，第三个不划算。
+    现在是“接受 + 记账”。
+85. **渲染对拍的语料不在仓库里**（S36）：`D:/aaa/tmp/site1`、`site2` + `cmp.ps1` 是本轮手搓的，
+    `git clone` 之后没有了。下一位接手者拿不到这 67 页的基准，就無法判断“我这一改是不是又差回了 9 行”。
+    下一块要把语料变成 fixture（Go 侧 `internal/serve/site_render_parity_test.go` 或 `testdata/`）并接进 `make check`。
+86. **Go serve 的 live-reload 未搬**（S36）：`--dev` 时 Go 会 watch 项目、给每页注入一段 `<script>`（SSE）、
+    文件一变就刷。Rust 的 `serve` 既不 watch 也不注入，所以拿 Rust 当开发服务器时：改了模板看不到、
+    字节上也少那一段。`kite build` 的字节不受影响（本来就是开发模式才有的东西）。
+87. **主题文件的行尾随仓库 checkout**（S36, D172）：“用户在主题里写的行尾”与“页面字节”在 Go 侧是同一件事，
+    所以同一份代码在 LF 与 CRLF 两个 checkout 上产出不同字节。已用 D172 归一化对拍；若哪天要求
+    “在任何 checkout 上字节一致”，那就必须在 `build.rs` 里把行尾固定下来（并且 Go 侧也要改）。

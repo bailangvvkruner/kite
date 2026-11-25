@@ -180,9 +180,9 @@ pub async fn handle(
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_owned();
     let Some(path) = path.strip_prefix(PREFIX) else {
-        // Outside the API this program serves the site, which it does not do
-        // yet: a plain not-found, the same one a missing admin asset gets.
-        return crate::web::not_found();
+        // Outside the API is the site: one page, rendered from the project as
+        // the disk holds it now, or the site's own 404 page.
+        return crate::render::page(state.live.root(), parts.uri.path());
     };
     let path = path.to_owned();
     if let Some(refusal) = gate(&state, &path, &parts.headers) {

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block main %}
+  <p class="back"><a href="{{ site.links.home|url }}">← {{ t("back") }}</a></p>
+  <article>
+    <header>
+      <h1>{{ page.title }}</h1>
+      {%- if page.date or page.terms or site.theme.show_word_count %}
+      <p class="meta">
+        {%- if page.date %}
+        <time datetime="{{ page.date.iso }}">{{ page.date.long }}</time>
+        {%- endif %}
+        {%- if page.terms %}{% if page.date %} · {% endif %}<span class="filed-in">{% for term in page.terms %}{% if not loop.first %}{{ t("sep") }}{% endif %}<a href="{{ term.url|url }}">{{ term.name }}</a>{% endfor %}</span>{% endif %}
+        {%- if site.theme.show_word_count %}{% if page.date or page.terms %} · {% endif %}{{ tn("words", page.words) }} · {{ tn("minutes", page.minutes) }}{% endif %}
+      </p>
+      {%- endif %}
+    </header>
+    {%- if site.theme.show_toc %}{% include "partials/toc.html" %}{% endif %}
+    <div class="content">{{ page.content|safe }}</div>
+  </article>
+  {%- if page.prev or page.next %}
+  <nav class="neighbors">
+    {%- if page.prev %}
+    <a class="prev" rel="prev" href="{{ page.prev.url|url }}"><span class="direction">{{ t("prev") }}</span>{{ page.prev.name }}</a>
+    {%- endif %}
+    {%- if page.next %}
+    <a class="next" rel="next" href="{{ page.next.url|url }}"><span class="direction">{{ t("next") }}</span>{{ page.next.name }}</a>
+    {%- endif %}
+  </nav>
+  {%- endif %}
+  {% include "partials/comments.html" %}
+{% endblock %}

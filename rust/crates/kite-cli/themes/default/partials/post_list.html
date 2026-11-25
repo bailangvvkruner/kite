@@ -1,0 +1,23 @@
+<div class="posts">
+  {%- for card in pages %}
+  <article class="post">
+    {%- if card.date %}
+    <time datetime="{{ card.date.iso }}">
+      {{- card.date.short }}
+      {%- if card.date.show_year %}<span class="year">{{ card.date.year }}</span>{% endif -%}
+    </time>
+    {%- endif %}
+    <div>
+      <h2><a href="{{ card.permalink|url }}">{{ card.title }}</a></h2>
+      {%- if site.theme.show_summary %}{% if card.excerpt %}
+      <p class="summary">{{ card.excerpt }}</p>
+      {%- endif %}{% endif %}
+      {%- if card.terms %}
+      <p class="filed-in">{% for term in card.terms %}{% if not loop.first %}{{ t("sep") }}{% endif %}<a href="{{ term.url|url }}">{{ term.name }}</a>{% endfor %}</p>
+      {%- endif %}
+    </div>
+  </article>
+  {%- else %}
+  <p class="empty">{{ t("empty") }}</p>
+  {%- endfor %}
+</div>

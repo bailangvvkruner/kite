@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block main %}
+  <h1 class="label">{{ t("recent") }}</h1>
+  {% include "partials/post_list.html" %}
+  {% include "partials/pagination.html" %}
+{% endblock %}

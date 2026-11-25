@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block main %}
+  <header class="heading">
+    <h1>{{ t("notfound") }}</h1>
+  </header>
+  <p class="lost">{{ t("notfound_body") }} <a href="{{ site.links.home|url }}">{{ t("back") }}</a></p>
+{% endblock %}

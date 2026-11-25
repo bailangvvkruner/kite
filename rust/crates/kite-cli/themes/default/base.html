@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="{{ site.language }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if page and page.kind != "home" %}{{ page.title }} · {% endif %}{{ site.title }}</title>
+  {%- set desc = page.description if page and page.description else site.description %}
+  {%- if desc %}
+  <meta name="description" content="{{ desc }}">
+  {%- endif %}
+  {%- if site.keywords %}
+  <meta name="keywords" content="{{ site.keywords|join(',') }}">
+  {%- endif %}
+  {%- if site.author %}
+  <meta name="author" content="{{ site.author }}">
+  {%- endif %}
+  {%- if site.no_index %}
+  <meta name="robots" content="noindex, nofollow">
+  {%- endif %}
+  <link rel="alternate" type="application/rss+xml" title="{{ site.title }}" href="{{ site.links.rss|url }}">
+  {%- if site.theme.favicon %}
+  <link rel="icon" href="{{ site.theme.favicon|url }}">
+  {%- endif %}
+  {% include "partials/theme_init.html" %}
+  <style>
+{% include "style.css" %}</style>
+
+{% if site.theme.font_stylesheet %}  <link rel="stylesheet" href="{{ site.theme.font_stylesheet }}" media="print" onload="this.media='all'">
+  <noscript><link rel="stylesheet" href="{{ site.theme.font_stylesheet }}"></noscript>
+{% endif %}  
+  {{ site.head_html|safe }}
+</head>
+<body>
+  <a class="skip" href="#main">{{ t("skip") }}</a>
+  {% include "partials/header.html" %}
+  <main id="main">{% block main %}{% endblock %}</main>
+  {% include "partials/footer.html" %}
+  {% include "partials/theme_toggle.html" %}
+  {{ site.footer_html|safe }}
+</body>
+</html>

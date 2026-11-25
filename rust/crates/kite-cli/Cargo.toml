@@ -42,6 +42,21 @@ blake2 = "0.10"
 rand = { workspace = true }
 chrono = { workspace = true }
 
+# Markdown is CommonMark with GitHub's extensions, which is what the Go side
+# renders through goldmark. `comrak` is the same grammar with the same
+# extensions in one crate, and it keeps the AST, so a table of contents and an
+# excerpt are read off the tree instead of out of the HTML.
+comrak = { version = "0.24", default-features = false }
+# Code blocks are coloured by scope, not by hand: `syntect` carries the grammar
+# and the parser, and the adapter at `render/highlight.rs` writes the class
+# names the theme's stylesheet already has. Fancy regexes keep it free of a C
+# dependency, which is what lets the same build work on any target.
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+# Theme templates: a theme is a few files of markup around the page's data, and
+# `minijinja` is the smallest engine that renders one without a build step. Its
+# auto-escape is per template, and escaping is what a page's data is for.
+minijinja = { version = "2", default-features = false, features = ["loader", "macros", "builtins", "multi_template", "adjacent_loop_items", "serde"] }
+
 # The index of themes and plugins is fetched with this, and an index this
 # Kite did not sign is refused. `ureq` because the fetches are plain GETs of
 # a handful of files: a client stack that shares tokio would be a second

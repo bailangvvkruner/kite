@@ -1,0 +1,10 @@
+<script>
+  (function () {
+    try {
+      var choice = localStorage.getItem("kite-theme");
+      if (choice === "light" || choice === "dark") {
+        document.documentElement.setAttribute("data-theme", choice);
+      }
+    } catch (e) {}
+  })();
+</script>
