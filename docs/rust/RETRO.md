@@ -1450,4 +1450,54 @@ S14 的 trace 说下一道门是它。这一节的正事是发现：**答案关�
   一旦前端不再拥有某个东西（比如某天把门全搬到 Rust），这个方法就要重写而不是删。
 
 
+## S25：`--impl=rust` 下的“写后即读”—— 两道门，一道在代理，一道在句柄里
+
+**做了什么**
+
+- `internal/api/api.go`：`newForward(upstream, src SiteSource, log)` 加 `ModifyResponse`；写方法且 2xx → `src().Refresh`；
+  新 `isWrite(method)`。`Options.Site` 于是不只在 handler 里用，转发器也用它。
+- `rust/crates/kite-cli/src/db.rs`：`connect()` 里把 `*slot = None` 提到 `Builder::new_local(..).build()` **之前**。
+- `internal/serve/impl_parity_test.go`：新 `TestTheRustApiWritesSomethingTheFrontCanReadAtOnce`，
+  且它先 `GET /contents` 一次（不先读，这个测试就不能区分“新进程”与“旧句柄”）。
+
+**哪里判断错了（这一轮的真正内容是三次误判）**
+
+1. **以为是 watcher 慢**：`--watch=true` 时 120ms 的 `settle` 看起来像“等一下就好”。但 e2e 里等 30 秒也不绿，
+   而 `--watch=false` 下索引**永远不会**自己新——这一条一直到层二才想清楚。
+2. **以为 Turso 要开 `experimental_multiprocess_wal`**：把文件 stamp 加上了 `-wal`（len/mtime），
+   探针确认 stamp 真的变了、`build()` 真的被调了——**还是 404**。那一刻本该直接去读 `Builder::build` 的实现。
+3. **直到去读 `turso_core/src/database.rs` 才发现**：它有一个进程级 `DATABASE_MANAGER`，键 `(dev, ino)`，值 `Weak<Database>`；
+   同一个文件第二次 `build()` 只要旧对象还在，就**原样把它还给你**。所以问题的形状不是“Turso 看不见外部写”，
+   而是“我们从来没真正重新打开过”。
+
+**对计划的修正**
+
+- 原来打算的“写后一段时间前端自答”与“轮询重开”都作废：它们修的是症状。真正的语义只有两句话：
+  **父进程负责“写完那一刻索引已跟上”（D104），子进程负责“我手上的 handle 只对某个版本的文件负责”（D105）。**
+- 这也把“谁是 indexer”（§7-61）摆到台面上：今天的方案是 Go 写、Rust 读，所以 D104 是**必要条件**而不是优化；
+  Rust 当索引器那天，D105 会变成“主动让出手上的东西”而不是“等 stamp 变”。
+- 测试习惯改了一条：**“重开”类的修法，对拍必须先读一次再写**，否则一个刚起的新进程总能绿，而 bug 在句柄复用上。
+
+**未验证的假设**
+
+- **并发**：两个请求同时遇到 stamp 变化（一个拿到锁打开新库，另一个随后匹配上新 stamp）没压过。
+- **代价**：每次写后第一条读都要重新 `build()` 一次（解 WAL、建页面缓存）。今天量小到看不出来，
+  但它是"性能反超"账上的一笔负项，应该在压测时单独量。
+- `experimental_multiprocess_wal(true)` 能不能让不重开的 handle 也看见外部帧——**没试**，且它改 WAL 锁的归属，
+  在省下一次 open 之前不值得试。
+- e2e 的 10 条红全部归因到“未移植端点”（`/publish`、`…/media`、`DELETE /contents/{id}`、`/apps`、
+  `PUT /account/credentials`），但没有一条一条去确认“搬完那一刀就会绿”——下一次搬 `/publish` 时验证这个推断。
+
+**地雷**
+
+- **`*slot = None` 的位置就是全部修法**：往下挪一行（放到 `build().await` 之后）就回到旧行为，
+  而旧行为看起来“也会重开”（日志里有 `build` 调用），只是拿到的是同一个对象。
+- **Go 的 `isWrite` 把 `OPTIONS` 当写以外**（与“读”同类）：它不是写，也确实不该触发 reconcile；但反过来
+  一个自定义写方法（`PATCH`）会进 `isWrite`，而今天没有 `PATCH` 路由。
+- **`ModifyResponse` 在响应体已经开始流之后改不了任何东西**：这里只做副作用（刷新读模型），不改字节。
+  哪天有人在里面改 body，`Content-Length` 会变成一颗雷。
+- **`bin/kite.exe` 的陈旧比代码陈旧更难发现**：e2e 用的是它，不是 `go run`。
+  一次“改完了却还红”里至少有一半时间是它（铁律 #69）。
+
+
 

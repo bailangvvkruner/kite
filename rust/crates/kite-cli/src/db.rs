@@ -11,11 +11,15 @@
 //!   never been indexed is not an error -- the first save creates the file, and
 //!   a server that cached "there is no index" would go on answering "no such
 //!   item" for the rest of its life.
-//! * Every request gets its own connection, so it sees the last write the
-//!   indexer made rather than the snapshot of whenever the server started.
+//! * The handle is kept only while the file stays the one it was opened from,
+//!   and every request gets its own connection from it. A kept handle does not
+//!   notice another process's writes -- the indexer runs beside this server,
+//!   not inside it -- so the stamp below is what a read is measured against.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database, Value};
@@ -77,9 +81,52 @@ pub struct Term {
 /// The read model, as long as there is one.
 pub struct ReadModel {
     path: PathBuf,
-    /// Opened once the file exists, and kept: opening a database is the
-    /// expensive half, connecting to it is not.
-    database: Mutex<Option<Database>>,
+    /// The open handle, and the version of the file it was opened from. Kept
+    /// because opening a database is the expensive half, connecting to it is
+    /// not -- and dropped when the file underneath changes, which is the
+    /// ordinary case: the Go indexer writes it while this server reads it.
+    database: Mutex<Option<(Stamp, Database)>>,
+}
+
+/// What tells one version of the index file from another.
+///
+/// Size and modification time of the database and of its write-ahead log,
+/// because they are what an outside writer is guaranteed to move and a stat of
+/// them costs a fraction of a query. The log is not an optimization here: an
+/// indexer writes a row into the log and leaves the database file untouched
+/// until a checkpoint, so a stamp that watched only the file would call a
+/// freshly written index unchanged.
+///
+/// The file is not ours, so its contents may change between two reads of the
+/// same process, and a handle that did not notice would answer from rows that
+/// were replaced under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    log_len: u64,
+    log_modified: Option<SystemTime>,
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    // Absent until the first write that needs one, and that is a version of
+    // the index too: zero and no time is the one every later stamp differs
+    // from.
+    let log = fs::metadata(with_suffix(path, "-wal")).ok();
+    Some(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        log_len: log.as_ref().map_or(0, |m| m.len()),
+        log_modified: log.as_ref().and_then(|m| m.modified().ok()),
+    })
+}
+
+/// with_suffix is the sidecar file SQLite keeps beside a database.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 impl ReadModel {
@@ -92,11 +139,17 @@ impl ReadModel {
 
     /// A connection to the index, or nothing when this project has none yet.
     async fn connect(&self) -> anyhow::Result<Option<Connection>> {
-        if !self.path.exists() {
+        let Some(stamp) = stamp_of(&self.path) else {
             return Ok(None);
-        }
+        };
         let mut slot = self.database.lock().await;
-        if slot.is_none() {
+        if slot.as_ref().is_none_or(|(kept, _)| *kept != stamp) {
+            // Dropped before opening, not after: this crate keeps one database
+            // object per file for the whole process, so an open handle is
+            // handed back to the next caller whether or not it is still the
+            // file the caller wanted. A handle let go of here is a handle the
+            // open below actually re-reads.
+            *slot = None;
             let path = self.path.to_str().ok_or_else(|| {
                 anyhow::anyhow!("index path is not utf-8: {}", self.path.display())
             })?;
@@ -104,9 +157,9 @@ impl ReadModel {
                 .build()
                 .await
                 .map_err(|err| anyhow::anyhow!("open {}: {err}", self.path.display()))?;
-            *slot = Some(db);
+            *slot = Some((stamp, db));
         }
-        let db = slot.as_ref().expect("just opened");
+        let (_, db) = slot.as_ref().expect("just opened");
         Ok(Some(db.connect().map_err(|err| {
             anyhow::anyhow!("connect {}: {err}", self.path.display())
         })?))

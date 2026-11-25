@@ -2,6 +2,7 @@ package serve_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -118,6 +119,47 @@ func TestTheRustApiIsStillBehindTheGoDoor(t *testing.T) {
 	}
 	if body := got.Body.String(); strings.Contains(body, "not ported") {
 		t.Fatalf("the request reached the rust implementation: %s", body)
+	}
+}
+
+// A write that landed is a write the next read has to see, even though the
+// write happened in another process: the index behind every read is this
+// server's, and the handlers that lived here used to refresh before answering.
+//
+// This is the sequence the studio performs after every save -- create, then ask
+// what was created -- so a front that refreshed on its own schedule would leave
+// the editor looking at "no such content" a moment after it saved the post.
+func TestTheRustApiWritesSomethingTheFrontCanReadAtOnce(t *testing.T) {
+	root := newProject(t, 1)
+	rust := rustImplWriting(t, root, true)
+	handler := newServer(t, root, serve.Options{Admin: true, Write: true, APIUpstream: rust}).Handler()
+
+	// A read first, because the question is what the process that answered it
+	// can see afterwards: an index opened before a write is the handle that a
+	// reader which never looks at the file again would keep answering from.
+	if listed := call(t, handler, http.MethodGet, "/api/v1/contents", nil); listed.Code != http.StatusOK {
+		t.Fatalf("the first list got %d: %s", listed.Code, listed.Body)
+	}
+
+	created := call(t, handler, http.MethodPost, "/api/v1/contents", map[string]string{
+		"kind": "post", "title": "Read me back", "status": "draft", "body": "x",
+	})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("a create got %d: %s", created.Code, created.Body)
+	}
+	var item struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &item); err != nil {
+		t.Fatal(err)
+	}
+
+	got := call(t, handler, http.MethodGet, "/api/v1/contents/"+item.ID, nil)
+	if got.Code != http.StatusOK {
+		t.Fatalf("a read straight after the write got %d: %s", got.Code, got.Body)
+	}
+	if body := got.Body.String(); !strings.Contains(body, `"title":"Read me back"`) {
+		t.Fatalf("the item read back is %s", body)
 	}
 }
 

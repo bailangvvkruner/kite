@@ -226,6 +226,16 @@ go test -count=1 -run Parity -v ./internal/cli/
     能用 `edit` 工具改的就用 `edit`；非用 PowerShell 不可时，写完立刻 `ReadAllBytes` 看前三字节。
 67. **[S24] `cargo fmt` 不要再传 `--edition`**（cargo 1.100 已把 `--edition` 转给 rustfmt，再传就是
     `Option 'edition' given more than once`）→ 直接 `rustfmt --edition 2024 <files>`。
+68. **[S25] 一个“重开”若旧 handle 还活着，就等于没重开**：Turso 的 `DATABASE_MANAGER` 是**进程级**注册表
+    （键 `(dev, ino)`，值 `Weak<Database>`），同一个文件第二次 `Builder::build()` 会把**旧对象原样还回来**——
+    连同陈旧的 `-wal` 视图与页面缓存。修法是 **先放手，再打开**：`*slot = None` 必须在 `build()` 之前。
+    推广：任何“带缓存的重开”都要问一句“旧东西是不是还活着”。
+69. **[S25] 改 Go 后 e2e 复跑前必须重建 `bin/kite.exe`**：Playwright 用 `KITE_BIN` 指它，
+    一个 8 小时前的二进制会让“修好了”的假象持续一整轮。同样，改 Rust 后必须重建
+    `rust/target/debug/kite.exe` 并 `Stop-Process kite`（旧的子进程还在占端口）。
+70. **[S25] 转发的写也必须让父进程的读模型跟上**：`newForward` 的 `ModifyResponse` 里，
+    `isWrite(method) && status < 300` → `src().Refresh(ctx)`。父进程与子进程各管各的语义：
+    父进程负责“写完的那一刻索引已经跟上”，子进程负责“我手上这把 handle 只对某个版本的文件负责”（D104/D105）。
 
 ---
 
@@ -1530,6 +1540,71 @@ the port behind the front answered an anonymous caller 200 {"protected":true,"us
 
 ---
 
+## 5.21 S25:`--impl=rust` 的"写后即读"——两道门，一道在代理，一道在打开数据库的方式里
+
+**症状**：`editor.spec.ts:16`（E2E）在 `Ctrl+S` 之后 `GET /contents/{id}` 得 404，而文件确实写下去了。
+Rust 侧的日志也证实 GET 到了子进程、子进程答 404。
+
+### 层一：Go 转发器写后不刷新读模型（已修）
+
+Go 自己的 handler 有 `View.Refresh`（`internal/api/source.go:102`），注释写得明白：
+*等 watcher 会让"写完立刻读"读到客户端的上一刻*。但 `newForward` 没有——写发生在**另一个进程**里，
+Go 的索引要等文件 watcher（`settle = 120ms` 之后全量 reconcile），没有 watcher（`--watch=false`）时则**永远**不刷新。
+
+**修法（D104）**：`newForward(upstream, src SiteSource, log)` 加 `ModifyResponse`：
+`isWrite(resp.Request.Method) && resp.StatusCode < 300` → `src().Refresh(ctx)`；失败只记日志（答案已经发出去了）。
+`isWrite`：`GET`/`HEAD`/`OPTIONS` 为假。
+
+**新对拍**：`impl_parity_test.go::TestTheRustApiWritesSomethingTheFrontCanReadAtOnce`
+（先 `GET /contents` 一次，再 POST，再 GET 那一条）。
+**反证**：`refresh != nil && false` → 红（`a read straight after the write got 404`）；还原 → 绿。
+
+### 层二：Turso 看不见另一个进程写进 `-wal` 的行（已修）
+
+Go 侧修完，targeted e2e **仍然红**：`GET` 到 Rust 还是 404。手工复现（`D:/aaa/tmp/repro2`）：
+`kite index` 重建索引后，**运行中的** Rust 读者列表里没有新条目、单条 404；**新起一个进程**则全见。
+`dbdump.go`（modernc sqlite）读同一个库：数据全在，`journal_mode = wal`。
+
+**三次误判**：
+
+1. "Turso 没开 `experimental_multiprocess_wal`"——文件 stamp 换了之后重开也没用，说明问题不在开关。
+2. "`index.db` 的 len/mtime 没变"——对，写全落在 `index.db-wal`（`index.db` 冻在 61440），于是 stamp 加上了 `-wal` 的 len/mtime。
+   **stamp 确实变红了、也确实重开了，还是 404。**
+3. 于是才发现真正的机制（`turso_core/src/database.rs:1382-1446`）：**Turso 有一个进程级 `DATABASE_MANAGER` 注册表**,
+   键是文件的 `(dev, ino)`，值是 `Weak<Database>`。`Builder::build()` 打开同一个文件时，只要那个 `Weak` 还能 upgrade，
+   **它就把旧对象原样还给你**——连同里面那份陈旧的 WAL 视图与页面缓存。
+
+所以"重开"这个动作在**旧 handle 还活着的时候**等于什么都没做。
+
+**修法（D105）**：`connect()` 里把 `*slot = None` 放到 `Builder::build()` **之前**——先放掉，再打开。
+一句话：*一个在这里被放手的 handle，才是下面这次打开真正会重读的 handle。*
+
+**证据**：repro2 连续三轮（eighth/ninth/tenth 探针）`list` 与 `GET` 都立刻可见；
+`TestTheRustApiWritesSomethingTheFrontCanReadAtOnce` 加上"先读一次"之后，把 `*slot = None` 挪回打开之后
+→ 红（`a read straight after the write got 404: {"error":{"code":"not_found","message":"content: not found: 01M885PK…"}}`），
+挪回之前 → 绿（三次 `-count=3` 全 PASS，0.24s/次）。
+
+### 为什么这仍然是"Rust 写法"
+
+不是照抄 Go 的 `Refresh`：Go 修的是"我有索引，写完自己刷"；Rust 这一侧的事实是**索引不是它的，它只是个读者**。
+读者能做的只有一件事——**在文件换了的时候真正重新打开**。所以两边各修各的语义：
+父进程负责"写完的那一刻，索引必须已经跟上"，子进程负责"我手上这把 handle 只对某个版本的文件负责"。
+
+### 验证
+
+- Go：`go test ./internal/api/ ./internal/serve/` 绿（29.4s / 18.8s）；`gofmt -l` 干净。
+- Rust：`kite-cli --bins` 97 passed；clippy `-D warnings` 干净；`rustfmt --edition 2024 db.rs`。
+- e2e（`--workers=1`，3.8 分钟）：**10 failed / 8 passed**（上轮 13/5）。
+  **剩下的 10 条全部是"未移植端点"的回响**，不是新 bug：
+  `/publish` ×4（`Save options` 按钮要 `canPublish` 为真，而它读 `/publish`）、`POST …/media` ×2、
+  `DELETE /contents/{id}` ×1、`/apps` ×2、`PUT /account/credentials` ×1。
+  ```
+  10) session.spec.ts:5  -> expect(set.status).toBe(200)  Received: 501
+  not ported yet: POST /api/v1/contents/01M885BV2VQR0E56PVEDTEQVDA/media
+  ```
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -1637,6 +1712,8 @@ the port behind the front answered an anonymous caller 200 {"protected":true,"us
 | D101 | 11-25 | **`AccountInfo` 的四个布尔值是算的**（`protected`/`editable`/`profile_editable`/`removable`），且 `may_open` 由 `serve` 算好传进 `State::open` | 它们必须来自同一份“这个服务器是什么”，而不是三个函数各自回答一个；`may_open` 写在 `serve` 里才能与 Go 的 `guard.Loopback` 共用同一份地址规则 |
 | D102 | 11-25 | **图片地址 = `?v=` + sha256 前 6 字节的 hex（12 字符）**，类型按字节嗅探（四种），不按文件名 | 内容哈希是 `immutable` 缓存成立的前提；嗅探与 Go 的 `http.DetectContentType` 在四类边界上的差已记在 §7-58 |
 | D103 | 11-25 | **`Source` 是枚举**（`File` / `Environment`），不是 Go 那样的字符串 | 同一个概念只有两个值，枚举让“忘了一个分支”变成编译错；字符串形状只在 `wire` 边界上写一次 |
+| D104 | 11-25 | **反代写后刷新在代理边界做**：`newForward` 的 `ModifyResponse` 对写方法（非 `GET`/`HEAD`/`OPTIONS`）且 2xx 时调 `src().Refresh` | Go 自己的 handler 有 `View.Refresh`（“写完立刻读必须新”）；写现在发生在**另一个进程**里，handler 自己刷不了，只能由帧代劳。失败只记日志——答案已经发出去了 |
+| D105 | 11-25 | **Turso 重开必须先把旧 handle 放手**（`*slot = None` 在 `Builder::build()` 之前） | `turso_core` 的 `DATABASE_MANAGER` 是进程级注册表，键 `(dev, ino)` 值 `Weak<Database>`：旧对象还活着时，同文件再打开会把**旧对象原样还回来**，连同陈旧的 `-wal` 视图。铁律 #68 |
 
 ---
 
@@ -1838,3 +1915,16 @@ the port behind the front answered an anonymous caller 200 {"protected":true,"us
     两者都无（curl）则放行。Rust 侧今天**什么都不查**：一个带 `Origin: https://evil.example` 的写请求，Go 回 403
     `cross_origin`、Rust 会照做。`--impl` 期间前端挡着所以看不出来（与 D100 同一个道理），
     **但 Rust 自己暴露端口之前必须补**；而且它是写路径（S20/S21/S22）已经存在的不对称，不只 `/account`。
+60. **"看见了文件变了"不等于"看见了里面的新行"**（S25，已部分销解）：一个在写入前后都活着的 `Database` 会继续从
+    自己那份 `-wal` 视图与页面缓存答，即使 `Builder::new_local(same_path).build()` 再调一次（D105）。
+    剩下没验的是：**并发**下两个请求同时遇到 stamp 变化；以及**每次写都重开**在真实负载下的开销
+    （今天一条写入后紧跟一两条读，量小到看不出来）。另一个未测的方向是 `experimental_multiprocess_wal(true)`：
+    它或许能让不重开的 handle 也看见外部帧，但那是 Turso 的 experimental 面，且会改变 WAL 锁的归属。
+61. **谁是 indexer 仍然悬着**（S25）：今天的安排是 **Go 写索引、Rust 只读**（D105 的修法靠这个前提），
+    所以 `--watch=false` 时索引只在 Go 侧 `Refresh` / 手动 `kite index` 之后才新。
+    一旦 Rust 要当索引器（或两个进程都能写），Turso 与 Go 的 `modernc.org/sqlite` **不能同时写同一个库**：
+    `-wal` 的 checkpoint 归属、`-shm` 的映射格式两边都未对拍过。S25 只是把读者那一半弄对了。
+62. **e2e 剩下的 10 条红全是“未移植端点”**（S25）：`/publish` ×4（`Save options` 要 `canPublish`，而它读 `/publish`）、
+    `POST …/media` ×2、`DELETE /contents/{id}` ×1、`/apps` ×2、`PUT /account/credentials` ×1。
+    这意味着“反代写后读”这条链已经全绿，而 e2e 从现在起可以直接当“下一刀搬什么”的清单用：
+    **每搬一片，红数就该降**；某一刀搬完红数不降，就是那一刀没接上（而不是“还差得远”）。

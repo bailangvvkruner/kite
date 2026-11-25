@@ -95,7 +95,7 @@ func New(opts Options) *Server {
 		auth:    guard,
 		setup:   opts.Setup,
 		keeper:  opts.Account,
-		forward: newForward(opts.Upstream, log),
+		forward: newForward(opts.Upstream, opts.Site, log),
 	}
 }
 
@@ -272,7 +272,7 @@ func (s *Server) routes() []route {
 // A reverse proxy rather than a second client, so that an answer reaches the
 // caller as it was written -- status, headers, body -- instead of being decoded
 // and re-encoded by Go and differing in the places nobody looks.
-func newForward(upstream *url.URL, log *slog.Logger) http.HandlerFunc {
+func newForward(upstream *url.URL, src SiteSource, log *slog.Logger) http.HandlerFunc {
 	if upstream == nil {
 		return nil
 	}
@@ -283,10 +283,36 @@ func newForward(upstream *url.URL, log *slog.Logger) http.HandlerFunc {
 			r.SetURL(upstream)
 			r.Out.Host = upstream.Host
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			// A write that landed is a write this server has not read yet, and
+			// the index behind every read is this server's. The Go handlers
+			// refresh before answering (see [View.Refresh]); a handler that lives
+			// in another process cannot, so the frame does it on the way back.
+			// Without this, a create followed at once by a read answers "no such
+			// content" -- which is exactly what the studio does after a save.
+			if isWrite(resp.Request.Method) && resp.StatusCode < http.StatusMultipleChoices {
+				if refresh := src().Refresh; refresh != nil {
+					if err := refresh(resp.Request.Context()); err != nil {
+						log.Error("refresh after forwarded write failed", "err", err)
+					}
+				}
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			log.Error("upstream did not answer", "url", r.URL.String(), "err", err)
 			fail(w, http.StatusBadGateway, CodeInternal, "the implementation of this endpoint is not answering")
 		},
 	}
 	return proxy.ServeHTTP
+}
+
+// isWrite reports whether a method changes the project, which is when the read
+// model has to be brought up to date before the next question is answered.
+func isWrite(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	return true
 }
