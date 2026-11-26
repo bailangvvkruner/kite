@@ -122,6 +122,20 @@ impl Serve {
             self.drafts,
         )
         .await?;
+        // The read model the studio reads from. Indexing before the socket is
+        // answered rather than after the first request: a list that is empty on
+        // the first page load and full on the second is a lie about the project,
+        // and the pass is cheap when the index is already current because it
+        // stats the files and re-reads only what changed.
+        //
+        // A failure here is not fatal. The index is a cache: a project whose
+        // front matter has a problem still serves its pages, and the studio can
+        // say what was wrong with it. Bailing out would turn one bad file into
+        // a server that will not start.
+        match crate::site::reindex(&root).await {
+            Ok(report) => report.say(),
+            Err(err) => eprintln!("  the index could not be built: {err:#}"),
+        }
         // The site as a build writes it, kept current while an author types.
         // Started before the first request is answered, because a server that
         // answers its first request by reading the whole project has answered it

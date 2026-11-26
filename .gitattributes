@@ -2,3 +2,14 @@
 # script with CRLF line endings does not run.
 internal/kitew/kitew text eol=lf
 internal/kitew/kitew.ps1 text eol=lf
+
+# And the copies the Rust side writes, for the same reason. Without this a
+# checkout on a machine with core.autocrlf=true hands the build a 3377 byte
+# `kitew` instead of a 3279 byte one, so `kite init` writes CRLF into a site on
+# the developer's machine and LF on everyone else's -- the test that compares
+# the bytes against `internal/kitew` is what caught it, and it only fails on a
+# machine that has autocrlf on.
+rust/crates/kite-cli/src/starter/kitew text eol=lf
+rust/crates/kite-cli/src/starter/kitew.ps1 text eol=lf
+rust/crates/kite-cli/src/starter/deploy.yml text eol=lf
+rust/crates/kite-cli/src/starter/scheduled.yml text eol=lf

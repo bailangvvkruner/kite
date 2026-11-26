@@ -1799,6 +1799,7 @@ dependencies = [
  "flate2",
  "hmac",
  "kite-core",
+ "kite-index",
  "kite-site",
  "minijinja",
  "notify",
@@ -1826,6 +1827,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "kite-site",
+ "serde_json",
+ "serde_yaml",
  "thiserror",
  "tokio",
  "turso",

@@ -9,7 +9,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub mod dump;
+pub mod metajson;
 pub mod verify;
+pub mod write;
 
 /// The read model's schema, shared with the Go implementation by inclusion.
 pub const SCHEMA: &str = include_str!("../../../../internal/index/schema.sql");
@@ -26,6 +28,9 @@ pub enum Error {
 
     #[error("path is not valid UTF-8: {}", .0.display())]
     NonUtf8Path(PathBuf),
+
+    #[error("{}: {}", .0.display(), .1)]
+    Io(PathBuf, std::io::Error),
     #[error("{table}.{column}: default {default} is not text, and the dump has no token for it")]
     UnprintableDefault {
         table: String,
@@ -172,6 +177,93 @@ impl Index {
         &self.conn
     }
 
+    /// Applies the read model's schema, which is the Go side's own `schema.sql`.
+    ///
+    /// Every statement is `if not exists`, so this is safe to run on a database
+    /// that already has it: opening a project's index is not the moment to
+    /// decide whether it needs creating.
+    pub(crate) async fn apply_schema(&self) -> Result<()> {
+        self.conn.execute_batch(SCHEMA).await?;
+        Ok(())
+    }
+
+    /// The value recorded under a key in `meta`, or none when no key is there.
+    pub(crate) async fn meta(&self, key: &str) -> Result<Option<String>> {
+        let mut rows = self
+            .conn
+            .query("select value from meta where key = ?", params([text(key)]))
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "insert into meta (key, value) values (?, ?)
+                 on conflict (key) do update set value = excluded.value",
+                params([text(key), text(value)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn execute(&self, sql: &str) -> Result<()> {
+        self.conn.execute(sql, ()).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn execute_params(&self, sql: &str, params: Vec<turso::Value>) -> Result<()> {
+        self.conn.execute(sql, params).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn query(&self, sql: &str) -> Result<turso::Rows> {
+        Ok(self.conn.query(sql, ()).await?)
+    }
+
+    pub(crate) async fn query_params(
+        &self,
+        sql: &str,
+        params: Vec<turso::Value>,
+    ) -> Result<turso::Rows> {
+        Ok(self.conn.query(sql, params).await?)
+    }
+
+    /// Removes a file's row and the item it carried.
+    pub(crate) async fn delete_by_path(&self, path: &str) -> Result<()> {
+        // The terms go first: the table is keyed by content id, so the id has
+        // to be read before the row that holds it is gone.
+        let mut rows = self
+            .conn
+            .query(
+                "select id from contents where path = ?",
+                params([text(path)]),
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get::<String>(0)?);
+        }
+        for id in ids {
+            self.conn
+                .execute(
+                    "delete from terms where content_id = ?",
+                    params([text(&id)]),
+                )
+                .await?;
+        }
+        self.conn
+            .execute("delete from contents where path = ?", params([text(path)]))
+            .await?;
+        self.conn
+            .execute("delete from files where path = ?", params([text(path)]))
+            .await?;
+        Ok(())
+    }
+
     /// Every table the read model defines, sorted by name.
     pub async fn tables(&self) -> Result<Vec<Table>> {
         let mut rows = self
@@ -239,9 +331,88 @@ impl Index {
     }
 }
 
+/// A text value, spelled once so that a call site reads as the argument list
+/// it is rather than as a conversion.
+pub(crate) fn text(value: &str) -> turso::Value {
+    turso::Value::Text(value.to_owned())
+}
+
+/// An argument list.
+///
+/// The driver takes a `Vec<Value>`, which is what this is, but writing
+/// `vec![text("a")]` at every call site reads as an allocation rather than as
+/// the arguments of the statement; here the array is the call site's own.
+pub(crate) fn params<const N: usize>(values: [turso::Value; N]) -> Vec<turso::Value> {
+    values.into_iter().collect()
+}
+
+/// The statements a schema file holds, in order, with comments dropped.
+///
+/// `schema.sql` is the Go side's own file and carries a `--` comment above
+/// almost every statement, one of which holds a semicolon. Splitting on the
+/// semicolon alone would therefore cut a statement in half at the point a
+/// comment happens to describe it.
+///
+/// This is not what applies the schema -- `execute_batch` does, so that the
+/// file runs as the one file it is -- but it is how the shape of that file is
+/// checked, and a test that knows how many statements it holds is what notices
+/// a table being added on one side only.
+#[cfg(test)]
+fn statements(schema: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for line in schema.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("--") || trimmed.is_empty() {
+            continue;
+        }
+        current.push_str(line);
+        current.push('\n');
+        if trimmed.ends_with(';') {
+            let statement = current.trim().trim_end_matches(';').trim().to_owned();
+            if !statement.is_empty() {
+                out.push(statement);
+            }
+            current.clear();
+        }
+    }
+    let tail = current.trim().trim_end_matches(';').trim().to_owned();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_schema_splits_into_whole_statements() {
+        let parts = statements(SCHEMA);
+        // Two pragmas, four tables and six indexes.
+        assert_eq!(parts.len(), 12, "{}", parts.join("\n---\n"));
+        assert!(parts[0].starts_with("PRAGMA journal_mode"), "{}", parts[0]);
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.contains("CREATE TABLE IF NOT EXISTS contents")),
+            "the contents table is missing"
+        );
+        // No statement is left holding a semicolon, or it is two.
+        assert!(
+            parts.iter().all(|p| !p.trim_end().ends_with(';')),
+            "a statement kept its semicolon"
+        );
+    }
+
+    // The comment above the last index holds a semicolon, which is exactly what
+    // a split that ignored comments would cut the file at.
+    #[test]
+    fn a_semicolon_in_a_comment_does_not_cut_a_statement() {
+        let parts = statements("-- a comment; with a semicolon\nselect 1;\n");
+        assert_eq!(parts, vec!["select 1".to_owned()]);
+    }
 
     #[test]
     fn null_and_the_empty_string_are_different_tokens() {

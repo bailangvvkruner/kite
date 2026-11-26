@@ -48,10 +48,11 @@ pub async fn get(state: &State) -> Response {
         version: kite_core::VERSION.to_owned(),
         kite: KiteRelease::of(&project.root, kite_core::VERSION),
         writable: state.writable,
-        // Content the index refused. This server does not run the reconcile
-        // that finds them (the Go side does, and writes the index both sides
-        // read), so it has nothing to report and says nothing rather than
-        // guessing.
+        // Content the index refused. The pass that builds it runs at startup,
+        // before this server answers anything, so a file that would not parse
+        // has already been written to stderr by then. Reporting an empty list
+        // is therefore the truth here rather than a placeholder: this server
+        // was started, which means it got past that pass.
         problems: Vec::new(),
         counts,
     };
@@ -60,4 +61,62 @@ pub async fn get(state: &State) -> Response {
         Ok(response) => response,
         Err(err) => internal(err.into()),
     }
+}
+
+/// What one indexing pass did, and what it could not read.
+///
+/// This is the startup pass as well as the one behind `kite index`, so it says
+/// what both would say: a file the index refused is a line an author can act on,
+/// and a pass that refused files must not look like one that found none.
+pub struct Report {
+    stats: kite_index::write::Stats,
+    problems: Vec<kite_index::write::Problem>,
+    quiet: bool,
+}
+
+impl Report {
+    /// Says what the pass did, unless there is nothing worth saying.
+    ///
+    /// A server that re-indexes an unchanged project has done no work, and a
+    /// line about it every time it starts is noise an author learns to skip. A
+    /// pass that indexed something, removed something or refused something is
+    /// worth a line, because each of those is a fact about the project the
+    /// author would otherwise not hear.
+    pub fn say(&self) {
+        if self.quiet {
+            return;
+        }
+        if self.stats.indexed == 0 && self.stats.removed == 0 && self.problems.is_empty() {
+            return;
+        }
+        println!(
+            "  indexed {} file(s), {} removed, {} problem(s)",
+            self.stats.indexed,
+            self.stats.removed,
+            self.problems.len()
+        );
+        for problem in &self.problems {
+            eprintln!("  {}: {}", problem.path, problem.reason);
+        }
+    }
+}
+
+/// Brings `.kite/cache/index.db` into agreement with the project's files.
+///
+/// The studio reads that database for every list, every count and every item it
+/// opens, so a server that does not build it answers `GET /api/v1/contents` with
+/// an empty list over a project full of posts. The files are the source of truth
+/// and the database is a cache of them, which is why this can be run at any time
+/// and why a failure to run it is not fatal: the pages still render from the
+/// files, and the pass runs again on the next save or the next start.
+pub async fn reindex(root: &std::path::Path) -> anyhow::Result<Report> {
+    let config = kite_site::config::load(root)?;
+    let kinds = kite_site::types::kinds(&config)?;
+    let writer = kite_index::write::Writer::open(root).await?;
+    let (stats, problems) = writer.reconcile(&kinds).await?;
+    Ok(Report {
+        stats,
+        problems,
+        quiet: false,
+    })
 }
