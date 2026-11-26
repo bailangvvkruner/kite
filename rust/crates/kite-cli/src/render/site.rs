@@ -50,6 +50,11 @@ pub struct Site {
     /// Static files already read, by the path they were read from. Emptying the
     /// cache when the site is read again is the whole of the invalidation.
     files: RwLock<HashMap<PathBuf, Arc<crate::render::static_files::Found>>>,
+    /// The weight of everything in `files`, so that the budget is for the whole
+    /// of the site's static files rather than for each of them.
+    kept: std::sync::atomic::AtomicU64,
+    /// Where a static file may be found, worked out once.
+    roots: OnceLock<Vec<crate::render::static_files::Root>>,
     /// The path the site lives under, as in `https://example.com/blog`: empty
     /// for a site at the root of its host.
     prefix: String,
@@ -554,6 +559,8 @@ impl Site {
             published: OnceLock::new(),
             extras: OnceLock::new(),
             files: RwLock::new(HashMap::new()),
+            kept: std::sync::atomic::AtomicU64::new(0),
+            roots: OnceLock::new(),
             prefix,
             style,
             build_year,
@@ -614,6 +621,16 @@ impl Site {
         &self,
     ) -> &RwLock<HashMap<PathBuf, Arc<crate::render::static_files::Found>>> {
         &self.files
+    }
+
+    /// How much of the site's static files is being held.
+    pub(crate) fn kept(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.kept
+    }
+
+    /// Where a static file may be found.
+    pub(crate) fn roots(&self) -> &OnceLock<Vec<crate::render::static_files::Root>> {
+        &self.roots
     }
 
     /// The project as it is configured, for the files beside the pages: the

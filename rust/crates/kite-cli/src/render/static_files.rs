@@ -82,10 +82,20 @@ impl Found {
     }
 }
 
-/// The largest file kept between requests. Above it a read is cheaper than the
-/// memory, because such a file is asked for once and its bytes are copied to
-/// the client anyway.
-const KEPT: u64 = 1 << 20;
+/// How much of the project's static files is kept between requests.
+///
+/// The budget is for the whole of them rather than for each: what makes a read
+/// worth avoiding is that the same file answers many requests, and a
+/// photograph's address is linked from every page that shows it. Sizing the
+/// limit per file got the one case that matters most backwards -- a picture
+/// larger than the limit was read again on every request, which is the read
+/// this cache exists to avoid.
+///
+/// What is not kept is a file that would take the total past the budget, and
+/// it is dropped rather than evicting something: a project whose pictures
+/// exceed it is served from the disk, correctly and slowly, and guessing which
+/// picture an author will ask for next is not a guess worth making.
+const KEPT: u64 = 32 << 20;
 
 impl Site {
     /// The file the site has at this path, when the path names one a build
@@ -136,9 +146,15 @@ impl Site {
             return Some(Arc::clone(found));
         }
         let found = Arc::new(read(path, rel)?);
-        if found.body.len() as u64 <= KEPT
-            && let Ok(mut files) = self.files().write()
+        // Counted before it is stored, and only stored if the whole of the kept
+        // files still fits: the read has already been paid for either way, and
+        // what is being decided is whether the next one is.
+        let weight = found.body.len() as u64;
+        if let Ok(mut files) = self.files().write()
+            && self.kept().load(std::sync::atomic::Ordering::Relaxed) + weight <= KEPT
         {
+            self.kept()
+                .fetch_add(weight, std::sync::atomic::Ordering::Relaxed);
             files.insert(path.to_path_buf(), Arc::clone(&found));
         }
         Some(found)
@@ -146,16 +162,24 @@ impl Site {
 
     /// The files in the project's `static/`, which is the one root a project
     /// owns itself.
-    fn static_roots(&self) -> Vec<Root> {
-        let mut roots = vec![Root::Plain(self.root().join("static"))];
-        let theme = theme::DIR;
-        let name = &self.config().theme.name;
-        if name != theme::BUILTIN {
-            let dir = self.root().join(theme).join(name);
-            roots.push(Root::Plain(dir.join("static")));
-            roots.push(Root::Under(dir.join("assets"), "assets"));
-        }
-        roots
+    ///
+    /// Worked out once for the site rather than once per request: the answer is
+    /// the same for every request the site answers, and building it means a
+    /// `Vec`, a `PathBuf` for each root, and the joins that go with them --
+    /// three allocations to say what has not changed since the last request
+    /// said it.
+    fn static_roots(&self) -> &[Root] {
+        self.roots().get_or_init(|| {
+            let mut roots = vec![Root::Plain(self.root().join("static"))];
+            let theme = theme::DIR;
+            let name = &self.config().theme.name;
+            if name != theme::BUILTIN {
+                let dir = self.root().join(theme).join(name);
+                roots.push(Root::Plain(dir.join("static")));
+                roots.push(Root::Under(dir.join("assets"), "assets"));
+            }
+            roots
+        })
     }
 
     /// Where a bundle's file lives in the project, when this path is one.
@@ -196,7 +220,7 @@ impl Site {
 
 /// One place files are copied from, and the prefix its paths are published
 /// under.
-enum Root {
+pub(crate) enum Root {
     /// The root itself.
     Plain(PathBuf),
     /// A root whose contents are published under a prefix, as a theme's
@@ -435,7 +459,7 @@ pub(crate) fn served(
 ) -> Response {
     // A `Content-Type` already set is kept and never sniffed; the table answers
     // by the name, which for a site's file is always its extension.
-    let kind = file.content_type.clone();
+    let kind = file.content_type.as_str();
     let encoding = match crate::render::encode::text_like(&file.body_name) {
         true => crate::render::encode::negotiate(text(headers, "accept-encoding")),
         false => crate::render::encode::Encoding::Identity,
@@ -494,9 +518,12 @@ pub(crate) fn served(
     // `If-None-Match`, because a name this file does not have is never this
     // file's name. That is what Go's `ServeContent` does when it has no ETag,
     // and it is why a static file answers no `304` for a name it never had.
-    let stamp = file
-        .modified
-        .and_then(|unix| parse_http_date(http_date(unix).to_str().ok()?));
+    //
+    // The instant a `If-Unmodified-Since` is compared against is the second the
+    // file was written, which is already known: writing it out as a date and
+    // reading the date back would answer the same second, having spent a
+    // format and a parse to say so.
+    let stamp = file.modified;
     if let Some(asked) = non_empty(text(headers, "if-match"))
         && !names_this(asked, named.as_deref())
     {
@@ -719,6 +746,23 @@ mod tests {
         // what makes a static file fail `If-Match` and pass `If-None-Match`.
         assert!(!names_this("\"anything\"", None));
         assert!(names_this("*", None));
+    }
+
+    /// The instant `If-Unmodified-Since` is compared against is the second the
+    /// file was written, which is what writing that second out as a date and
+    /// reading the date back would answer too.
+    ///
+    /// The round trip is what this replaced, and the reason it is worth a test
+    /// is that it is invisible: a date header has one-second resolution, so a
+    /// format-and-parse answers the same second for every file that was written
+    /// outside a leap second.
+    #[test]
+    fn the_instant_a_date_names_is_the_instant_the_file_was_written() {
+        for unix in [0_i64, 1, 1_700_000_000, 1_702_500_123, 2_000_000_000] {
+            let written = http_date(unix);
+            let parsed = parse_http_date(written.to_str().expect("a date header is text"));
+            assert_eq!(parsed, Some(unix), "{unix} written as {written:?}");
+        }
     }
 
     /// A path is read the way Go's `path.Clean` reads it, and one that climbs
