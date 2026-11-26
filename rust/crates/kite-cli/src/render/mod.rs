@@ -119,7 +119,7 @@ fn drawn(
     if encoding != crate::render::encode::Encoding::Identity
         && html.len() >= crate::render::encode::WORTH_COMPRESSING
     {
-        html = crate::render::encode::encode(html, encoding);
+        html = crate::render::encode::encode(&html, encoding);
         compressed = true;
     }
     let mut builder = Response::builder()

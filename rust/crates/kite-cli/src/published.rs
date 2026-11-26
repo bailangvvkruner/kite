@@ -330,6 +330,13 @@ pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
         }
     };
     let within = within.split(['?', '#']).next().unwrap_or(within);
+    // A page is an HTML document, so a name that ends in something else is not
+    // one and is not looked for among the pages. Saying so before opening
+    // anything is the difference between one failed open per request and none:
+    // a feed asked for a hundred times is a hundred paths resolved to nothing.
+    if !names_a_page(within) {
+        return None;
+    }
     for rel in candidates(within, published.style) {
         let file = published.out.join(&rel);
         // Kept from the last time this page was asked for: the site has not
@@ -360,6 +367,25 @@ pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
         return Some(found);
     }
     None
+}
+
+/// Whether an address could name a page of the site.
+///
+/// A page is an HTML document. An address whose last segment names a file of a
+/// kind this site publishes is that file, not a page: no page is ever written
+/// under a stylesheet's or a feed's extension. A name with an extension nothing
+/// recognises is treated as a page, because a slug may carry a dot in it and a
+/// link to one must still reach the page it names.
+fn names_a_page(within: &str) -> bool {
+    let last = within.rsplit('/').next().unwrap_or(within);
+    match last.rsplit_once('.') {
+        Some(_) => {
+            let kind = crate::render::static_files::content_type(last);
+            kind.is_empty() || kind.starts_with("text/html")
+        }
+        // No dot at all is a directory address, which is where a page lives.
+        None => true,
+    }
 }
 
 /// The one file a build could have written for an address.
@@ -404,7 +430,7 @@ pub fn ready(published: &Published) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Published, candidates};
+    use super::{Published, candidates, names_a_page};
     use crate::url::Style;
     use std::path::PathBuf;
 
@@ -427,6 +453,19 @@ mod tests {
             candidates("/posts/a/", Style::Extension),
             vec![PathBuf::from("posts/a.html"), PathBuf::from("posts/a")]
         );
+    }
+
+    #[test]
+    fn a_name_that_is_not_html_is_not_a_page() {
+        assert!(names_a_page("/posts/a/"));
+        assert!(names_a_page(""));
+        assert!(names_a_page("/posts/a.html"));
+        assert!(names_a_page("/posts/a.HTML"));
+        assert!(!names_a_page("/rss.xml"));
+        assert!(!names_a_page("/style.css"));
+        assert!(!names_a_page("/img/photo.png"));
+        // A slug may carry a dot, and a link to one still names a page.
+        assert!(names_a_page("/posts/v1.2-release/"));
     }
 
     #[test]

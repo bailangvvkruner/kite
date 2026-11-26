@@ -521,6 +521,18 @@ go test -count=1 -run Parity -v ./internal/cli/
     三次 `metadata`（D246）。同样地，“这个文件在不在”用 `open` 问，不要先 `metadata` 再 `open`。
 160. **[对拍] `git diff --no-index` 只看 `--stat` 或裸 `diff` 的输出**：`--name-only` 在目录对目录时会把
     **所有**文件列出来，看起来像“61 个文件全变了”（本轮亲眼踩到）。
+161. **[S46] `Bytes` 不是优化，是默认**：正文用 `Vec<u8>` 存就等于声明“每个请求可以独占一份”，
+    于是 `clone()` 会悄悄出现（本轮 1.4MB 的图 760 rps，换 `Bytes` 后 3,529）。`Arc<Vec>` 也够，
+    但范围请求仍要 `to_vec()`。**判断标准**：这个字节串会不会被同一进程的第二处同时用？会就 `Bytes`。
+162. **[S46] “带宽到顶”先证伪再信**：上一轮把 PNG 的 0.99× 写成“带宽到顶”。实际到顶的是我自己的
+    `memcpy`（1.4MB × 2 × 2,564/s = 7.2 GB/s 的拷贝，比那条线本身还贵）。**报性能结论前先问：
+    这个上界是谁的上界？**
+163. **[S46] 内核态零拷贝（`sendfile`/`splice`/`io_uring SEND_ZC`）只对文件 fd 与 socket 之间成立**：
+    正文在内存里的服务（本进程就是，而且是因为从盘读更慢才在内存里）用不上，且要求 Linux。
+    该拿的那份拷贝在用户态，`Bytes` 就拿到了。
+164. **[S46] 能找到的 `open` 都是成本**：`rss.xml` 每请求对 `rss.xml/index.html` 做一次必然失败的
+    `open`，2.7% 的天花板就卡在那里。**回答“它是不是页面”用查表，不用问磁盘**（`names_a_page`）。
+    但表要反向想清楚：“未知扩展名”要是页面，否则 `v1.2-release` 这种 slug 会被告成文件。
 
 ---
 
@@ -3135,8 +3147,52 @@ ndprobe/mediaprobe 全 SAME。
 首页 c=64 12,427→35,968。
 
 **回归**:`go test ./internal/cli/ ./internal/serve/ ./internal/store/... ./internal/index/` 全 ok
-(serve 67.7s,102 条对拍);`kite-cli --bins` **241 passed**(新增 6 条);`kite-site` **143 passed**;
+(serve 68.3s,102 条对拍);`kite-cli --bins` **242 passed**(新增 7 条);`kite-site` **143 passed**;
 clippy `-D warnings` 干净;`cargo fmt --all --check` 空。
+
+### 5.41 S46：用户态零拷贝 —— `Vec<u8>` → `Bytes`
+
+**问的问题**:“都是内存上的功能,做到零拷贝或者内核态就能实现吗?要求 Linux?”
+
+**结论先写**:内核态那条对这里**用不上,而且要求 Linux**(`sendfile`/`splice`/`io_uring IORING_OP_SEND_ZC`);
+真正能拿到的是**用户态**那份拷贝,不需要 Linux。
+
+| 手段 | 平台 | 为什么这里用不上 |
+|---|---|---|
+| `sendfile(2)` | Linux | 它把**文件**送到 socket。我们的正文在内存里（而且正因为从盘上读更慢才在内存里）；盘上那条路径可以 `sendfile`，但它本身是慢的那条 |
+| `splice(2)` | Linux | 同上，而且要一个管道 |
+| `io_uring SEND_ZC` | Linux 6.0+ | tokio 的 io-uring 后端还不成熟；且与 TLS 互斥 |
+| `TransmitFile` | Windows | 同样只对**文件** |
+| **`Bytes` 而不是 `Vec`** | **全部** | 这才是瓶颈:每请求一次 `Vec::clone()` |
+
+**改了什么**:
+
+- `static_files::Found.body` 与 `packed` 的缓存: `Vec<u8>` → `axum::body::Bytes`(axum 转出的 `bytes::Bytes`,
+  不用加依赖)。范围请求从 `body[a..b].to_vec()` 改成 `body.slice(a..b)`。
+- `extras::Extra.body` 与 `Site.extras: BTreeMap<String, Vec<u8>>` 同样改成 `Bytes`。
+- `encode::encode` 从 `Vec<u8>` 收成 `&[u8]`(失败回退从“把原 Vec 退回去”改成 `to_vec()`)。
+- `published::names_a_page()`:地址的**最后一段带扩展名且是站点会发布的类型**(查 MIME 表)时,
+  它不是页面,**不去开任何文件**。之前每请求都对 `rss.xml/index.html` 做一次必然失败的 `open`。
+
+**数字**(同机、release、14 用例交替两轮):
+
+| 用例 | 并发 | Go | 改前 | 改后 |
+|---|---:|---:|---:|---:|
+| PNG 1.4MB | 12 | 2,655 | **760** | **3,529** |
+| 静态 CSS 40KB | 12 | 11,209 | 14,609 | 21,309 |
+| `rss.xml` | 12 | 22,161 | 16,430 | 23,139 |
+| 文章页 | 64 | 645 | 34,692 | 33,122 |
+| 首页 | 64 | 8,484 | 35,968 | 34,878 |
+
+**1.4MB 那张图是这一节的全部理由**:760 → 3,529 rps(1.06 GB/s → 4.94 GB/s)。
+上一节把它写成“0.99×，带宽到顶”——**那是错的**。“到顶”的是我自己的拷贝,不是带宽。
+
+**最终:14/14 全胜**(之前 12 胜 2 平,`rss.xml` 0.97× 是唯一还丢的那一项;修掉那次
+无意义 `open` 后变成 1.04×)。
+
+**遗留**:内核态那条没做,也不需要——剩下的每请求成本是 HTTP 解析、头构造与路由,
+不是字节搬运。真要让 1.4MB 再快一个量级,得换协议(HTTP/2 多路复用)或交给 `sendfile`
+(只在服务 `public/` 里的静态文件时才成立,而那又是一条比内存慢的路)。
 
 **遗留**:页面与静态文件走两条路(页面 `ByName`、静态 `NoStore`),`ETag` 只对页面生效——
 这是有意的,静态文件的 `no-store` 是 Go 的契约;`Published` 的 `files` 上限 32MB,超出后回落读盘;
@@ -3394,6 +3450,9 @@ clippy `-D warnings` 干净;`cargo fmt --all --check` 空。
 | D244 | 12-10 | **`build::perform()` 拆出不打印的入口** | `kite build` 要打印报告，服务器后台重建不能每存一次盘就吐一行。`Written{site,out,prefix,style,next_due,report}` 把“写了什么”与“怎么念出来”分开 |
 | D245 | 12-10 | **`next_due` 进重建循环** | 排期文章在 Go 侧是“每请求现算”自然出现的；一旦站点是构建产物，不同时唤醒就永远不出现。build 已算出这个时刻，只需在 `keep()` 里 `select!` 它 |
 | D246 | 12-10 | **URL → 文件由 `style` 决定，不试三种拼法** | 先写成了“三候选 + 逐个 `is_file()`”，等于每请求 3 次 `metadata`。`style` 在 build 时已知，随 `Written` 带过来，普通情况只试一个名字，且用 `open` 而不是 `metadata`（铁律 #159） |
+| D247 | 12-11 | **正文字节一律 `axum::body::Bytes`** | `Found.body`/`Found.packed`/`Extra.body`/`Site.extras` 全换掉。axum 已经转出 `bytes::Bytes`，不必新增依赖。范围请求从 `body[a..b].to_vec()` 改 `slice()`——一个 `Bytes` 是“一整块内存 + 一个窗口”，开窗口不搬字节 |
+| D248 | 12-11 | **`encode::encode` 收 `&[u8]`** | 原来收 `Vec` 好让 Identity 与失败回退“原样退回”。但两个调用点都先判了 `encoding != Identity`，那两条胳膊根本没人走；改引用后调用点不用再为“字节还在不在我手上”纠结。回退改 `to_vec()` |
+| D249 | 12-11 | **`published::names_a_page()`：查表定“是不是页面”** | 页面只写成 `.html`/`index.html`，所以“最后一段扩展名是站点认识的类型且不是 HTML”就不是页面，**不去 `open`**。之前 `rss.xml` 每请求一次必然失败的 `open`（2.7% 之差就在这里）。反向要求：“未知扩展名”算页面，否则 `v1.2-release` 这类带点 slug 会落到渲染慢路径 |
 
 
 ---
@@ -3798,3 +3857,9 @@ clippy `-D warnings` 干净;`cargo fmt --all --check` 空。
 105. **`git diff --no-index --name-only` 不是差异的可靠判据**：目录对目录时它会把**所有**文件
      列出来（S43–S45 本轮踩过，误以为 61 个文件全变）。用 `--stat` 或裸 `diff`，两者为空才是
      SAME。
+106. **`names_a_page()` 的排除靠 MIME 表，表外一律当页面**（S46）：这是故意的失败方向——
+     猜错只会多开一个文件（慢），猜对就省一次 `open`。如果反过来（未知扩展名当文件），
+     `v1.2-release` 这类 slug 会被静默归到渲染快路径之外（仍正确，但每次多一整个 `Site` 访问）。
+107. **1.4MB 那张图是本轮唯一被“误诊为带宽到顶”的项**（S46）：改前 760 rps = 1.06 GB/s，
+     改后 3,529 = 4.94 GB/s；两次 `memcpy` 被吃掉后剩下的才是真的。**报“到顶”之前先算一下
+     这个数是不是刚好等于 `size × rps × 拷贝份数`。**

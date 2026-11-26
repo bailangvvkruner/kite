@@ -38,7 +38,13 @@ pub struct Found {
     /// is worth anything.
     pub body_name: String,
     /// The bytes as they are on disk.
-    pub body: Vec<u8>,
+    ///
+    /// Shared rather than copied, because the same bytes answer every request
+    /// for the file: handing them to a response is a count going up, and the
+    /// forty kilobytes a stylesheet costs are copied only once, when the socket
+    /// takes them. A `Vec` here would mean one full copy per request to keep
+    /// this one whole.
+    pub body: axum::body::Bytes,
     /// What to say it is, taken from its name; empty leaves it unsaid, and the
     /// transport decides.
     pub content_type: String,
@@ -56,13 +62,13 @@ pub struct Found {
     /// Compressed once, because the same bytes compress to the same bytes: a
     /// stylesheet squeezed on every request is a stylesheet squeezed once per
     /// reader, and squeezing is the most expensive thing this file does.
-    packed: Mutex<HashMap<&'static str, Vec<u8>>>,
+    packed: Mutex<HashMap<&'static str, axum::body::Bytes>>,
 }
 
 impl Found {
     /// The body as `encoding` sends it, compressed the first time it is asked
     /// for.
-    fn packed(&self, encoding: crate::render::encode::Encoding) -> Vec<u8> {
+    fn packed(&self, encoding: crate::render::encode::Encoding) -> axum::body::Bytes {
         let mut packed = self
             .packed
             .lock()
@@ -70,7 +76,7 @@ impl Found {
         if let Some(bytes) = packed.get(encoding.name()) {
             return bytes.clone();
         }
-        let bytes = crate::render::encode::encode(self.body.clone(), encoding);
+        let bytes = axum::body::Bytes::from(crate::render::encode::encode(&self.body, encoding));
         packed.insert(encoding.name(), bytes.clone());
         bytes
     }
@@ -253,7 +259,7 @@ fn read(path: &Path, rel: &str) -> Option<Found> {
     file.read_to_end(&mut body).ok()?;
     Some(Found {
         body_name: rel.to_owned(),
-        body,
+        body: axum::body::Bytes::from(body),
         content_type: content_type(rel),
         modified: changed(&meta),
         stamp: stamped(&meta),
@@ -289,7 +295,7 @@ fn stamped(meta: &std::fs::Metadata) -> Option<u128> {
 /// The table is the Go side's `mime.TypeByExtension` as it answers on the
 /// machines this is built for: a browser decides whether to show a file or
 /// download it by this, so it is part of what a visitor sees.
-fn content_type(rel: &str) -> String {
+pub(crate) fn content_type(rel: &str) -> String {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let ext = match name.rfind('.') {
         Some(at) => name[at..].to_ascii_lowercase(),
@@ -434,9 +440,11 @@ pub(crate) fn served(
         true => crate::render::encode::negotiate(text(headers, "accept-encoding")),
         false => crate::render::encode::Encoding::Identity,
     };
-    // The bytes are copied out of the cache rather than moved: the same bytes
-    // answer the next request, and a copy of forty kilobytes is a few
-    // microseconds against the hundred an open costs.
+    // The bytes are shared with the cache rather than copied out of it: the
+    // same bytes answer the next request, and counting one reference costs
+    // nothing while copying forty kilobytes costs a few microseconds. The copy
+    // that remains is the one the socket does, and it is the only one that has
+    // to happen.
     let mut body = file.body.clone();
     let mut compressed = false;
     if encoding != crate::render::encode::Encoding::Identity
@@ -577,7 +585,9 @@ pub(crate) fn served(
                 span.start + span.length - 1
             ),
         );
-        body = body[span.start..span.start + span.length].to_vec();
+        // A part names a slice of the same bytes rather than a copy of them:
+        // the file is one allocation and a range is a window on it.
+        body = body.slice(span.start..span.start + span.length);
         length = span.length;
     }
     // A file sent compressed is sent whole, and the length of a compression of
@@ -587,7 +597,7 @@ pub(crate) fn served(
         builder = builder.header(header::CONTENT_LENGTH, length.to_string());
     }
     if method == Method::HEAD {
-        body.clear();
+        body = axum::body::Bytes::new();
     }
     builder
         .body(Body::from(body))

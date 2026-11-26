@@ -89,19 +89,22 @@ pub(crate) fn text_like(name: &str) -> bool {
 ///
 /// A failed compression is not a failed request: the bytes as they are answer
 /// the asking too, only larger.
-pub(crate) fn encode(body: Vec<u8>, encoding: Encoding) -> Vec<u8> {
+pub(crate) fn encode(body: &[u8], encoding: Encoding) -> Vec<u8> {
     match encoding {
-        Encoding::Identity => body,
+        // A compression that was not asked for is the bytes themselves. The
+        // callers that can avoid asking for it do, so this arm is the answer to
+        // a question nobody has to ask.
+        Encoding::Identity => body.to_vec(),
         Encoding::Gzip => {
             let mut out = Vec::new();
             let mut writer =
                 flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
             match writer
-                .write_all(&body)
+                .write_all(body)
                 .and_then(|()| writer.finish().map(|_| ()))
             {
                 Ok(()) => out,
-                Err(_) => body,
+                Err(_) => body.to_vec(),
             }
         }
         Encoding::Brotli => {
@@ -111,16 +114,16 @@ pub(crate) fn encode(body: Vec<u8>, encoding: Encoding) -> Vec<u8> {
             // time -- and this runs while a visitor waits.
             let wrote = {
                 let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
-                writer.write_all(&body).and_then(|()| writer.flush())
+                writer.write_all(body).and_then(|()| writer.flush())
             };
             match wrote {
                 Ok(()) => out,
-                Err(_) => body,
+                Err(_) => body.to_vec(),
             }
         }
-        Encoding::Zstd => match zstd::bulk::compress(&body, 5) {
+        Encoding::Zstd => match zstd::bulk::compress(body, 5) {
             Ok(compressed) => compressed,
-            Err(_) => body,
+            Err(_) => body.to_vec(),
         },
     }
 }
@@ -168,7 +171,7 @@ mod tests {
             .repeat(200)
             .into_bytes();
         for encoding in [Encoding::Zstd, Encoding::Brotli, Encoding::Gzip] {
-            let compressed = encode(body.clone(), encoding);
+            let compressed = encode(&body, encoding);
             assert!(
                 compressed.len() < body.len(),
                 "{} made it larger",
@@ -198,7 +201,7 @@ mod tests {
     #[test]
     fn nothing_asked_for_is_nothing_done() {
         let body = b"as it came".to_vec();
-        assert_eq!(encode(body.clone(), Encoding::Identity), body);
+        assert_eq!(encode(&body, Encoding::Identity), body);
     }
 
     use std::io::Read as _;

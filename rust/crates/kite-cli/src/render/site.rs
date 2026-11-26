@@ -46,7 +46,7 @@ pub struct Site {
     /// The feed and the sitemap, built once. They are drawn from the same
     /// pages every time, so a request that rebuilt them would be spending a
     /// millisecond to arrive at the bytes it already had.
-    extras: OnceLock<BTreeMap<String, Vec<u8>>>,
+    extras: OnceLock<BTreeMap<String, axum::body::Bytes>>,
     /// Static files already read, by the path they were read from. Emptying the
     /// cache when the site is read again is the whole of the invalidation.
     files: RwLock<HashMap<PathBuf, Arc<crate::render::static_files::Found>>>,
@@ -605,7 +605,7 @@ impl Site {
     }
 
     /// The feed and the sitemap, if they have been built yet.
-    pub(crate) fn written(&self) -> &OnceLock<BTreeMap<String, Vec<u8>>> {
+    pub(crate) fn written(&self) -> &OnceLock<BTreeMap<String, axum::body::Bytes>> {
         &self.extras
     }
 

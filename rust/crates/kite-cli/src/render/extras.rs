@@ -22,7 +22,10 @@ use crate::render::time;
 
 /// One file of the site that is not a page.
 pub struct Extra {
-    pub body: Vec<u8>,
+    /// The bytes a build would write, shared rather than copied: the same feed
+    /// answers every request for it, and a name that costs nothing to hand over
+    /// is what makes an XML file as cheap to send as an empty answer.
+    pub body: axum::body::Bytes,
     pub content_type: &'static str,
 }
 
@@ -37,13 +40,16 @@ impl Site {
     /// Kept once built: the feed and the sitemap are the same bytes for as long
     /// as the site is, and the price of drawing them is not one a reader of
     /// either should pay twice.
-    pub(crate) fn extras(&self) -> &BTreeMap<String, Vec<u8>> {
+    pub(crate) fn extras(&self) -> &BTreeMap<String, axum::body::Bytes> {
         self.written().get_or_init(|| {
             let config = self.config();
             let planned = self.planned();
             let mut files = BTreeMap::new();
             if config.build.sitemap {
-                files.insert("sitemap.xml".to_owned(), sitemap(self, &planned));
+                files.insert(
+                    "sitemap.xml".to_owned(),
+                    axum::body::Bytes::from(sitemap(self, &planned)),
+                );
             }
             if config.build.feed {
                 // Every name the feed is published under is the same feed, told
@@ -52,7 +58,10 @@ impl Site {
                 let names = std::iter::once("rss.xml".to_owned())
                     .chain(config.build.feed_aliases.iter().cloned());
                 for name in names {
-                    files.insert(name.clone(), feed(self, &planned, &name));
+                    files.insert(
+                        name.clone(),
+                        axum::body::Bytes::from(feed(self, &planned, &name)),
+                    );
                 }
             }
             files
@@ -117,12 +126,13 @@ pub(crate) fn served(file: Extra, head: bool, headers: &HeaderMap) -> Response {
             header::CONTENT_RANGE,
             format!("bytes {}-{last}/{size}", span.start),
         );
-        body = body[span.start..span.start + span.length].to_vec();
+        // A part names a slice of the same bytes rather than a copy of them.
+        body = body.slice(span.start..span.start + span.length);
         length = span.length;
     }
     response = response.header(header::CONTENT_LENGTH, length.to_string());
     if head {
-        body.clear();
+        body = axum::body::Bytes::new();
     }
     response
         .body(Body::from(body))
