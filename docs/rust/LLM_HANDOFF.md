@@ -616,6 +616,24 @@ go test -count=1 -run Parity -v ./internal/cli/
     在这台机器上写出去的是带 CRLF 的 shell 脚本，在别人机器上是 LF**。
     一个文件被两处嵌入（Go 的 embed、Rust 的 `include_str!`），`.gitattributes`
     就得盖住两处。
+186. **[S51] 一个 SQLite 文件只有一个写入者，而且必须是应答 API 的那一侧**：
+    双写不会“偶尔冲突”，它会把库写坏——`database disk image is malformed (11)`、
+    `SQLITE_BUSY (5)`，Turso 没有 `busy_timeout`，两边都不会退让。判断谁拥有索引，
+    不能看标志位的名字，要看**这个进程是怎么起来的**：被 `--exit-with-stdin` 起时
+    它是在替别人应答读写，所以它不写。
+187. **[S51] 读句柄的生命周期就是一次查询**：Turso 的只读 `Database` 仍会映射
+    `-shm`，它活多久，那个写者就等多久。`ReadModel` 只存路径，每次开→查→drop。
+    只有这样才能让 Go 与 Rust 同时活在一个库上：不是共享连接，是**轮流开门**。
+188. **[S51] `index.db` 可以是 4KB 不动，真相全在 `index.db-wal`**：看吞吐、看数据、
+    看时间戳都得看边车文件。一次“我写了但读不到”的排查，最可能的结果是写进去了
+    而 WAL 没被映射到。
+189. **[S51] 一个“写完立刻读”的调用是行为契约的一部分**：Go 的去抖是 120ms，
+    Rust 是 250ms——于是 `textOf(id)` 在前者能过、在后者 404。这不是性能取舍，
+    是两实现给同一客户端两个答案。改齐之前先想清楚是哪个更对，而不是只把测试
+    的超时改大。
+190. **[S51] 其他用例都通过 API 写时，不会有人发现索引没重建**：整个 e2e 目录里，
+    只有“在 API 之外写盘”这一条路径会走到 watcher 后面那次 reconcile。写这类
+    测试时不要为了快点通过而加去抖特判——那正好把要证的东西证反了。
 
 ---
 
@@ -3688,6 +3706,134 @@ Go 的 `internal/index/index.go` 开头就写死了这个身位:文件是唯一�
 
 ---
 
+### 5.45 S50：把数据库层整个换成 Turso，索引器自己写一遍
+
+（S50 详录见 git `e605f1d` 与会话记录；此处只记结论。）
+
+Turso（Rust 版 SQLite）替掉了原来的只读 rusqlite。索引器写在 `kite-index` 的
+`write` 模块，schema 直接 `include_str!` Go 的 `schema.sql`——一个列在任一边变了
+就是编译失败或 dump 差异，而不是默默漂移。四张表全量 dump 对拍（去掉
+`indexed_at_ns`）逐字节一致，8 个端点逐字节相同。
+
+### 5.46 S51：谁来写这个库 —— 一个单一写入者，与一次被误解的 e2e
+
+这一轮要做的是一件很窄的事：把 `reindex` 接进 `serve` 的保存与监听路径，让
+**写盘之后索引跟着变**。做到最后它变成了一次关于**谁拥有一个 SQLite 文件**的
+调查，而调查本身的产物比最初的目标有用。
+
+#### 第一步：能看见，但看不见得够快
+
+接法是直觉的：`published::rebuild()` 在构建站点之前先 reconcile。手动验证一遍
+——独立 `kite serve`，写 4 个文件，列表 2→6，编辑/删除同步。没问题。
+
+然后写了 `web/e2e/watching.spec.ts` 三条：写盘出现 / 编辑改名 / 删除消失。三条
+全红，而失败的形状很怪：页面停在 `32 items`，可服务器日志里明明有
+`rebuilt 46 file(s) in 71.3ms from=rust`。
+
+插桩查下去，第一个发现是**我的前提错了**：`DISK 32 / API 32 / MISSING`（空）——
+磁盘上的目录数、索引里的条数、一条不缺。没有 “启动时丢了一条”。
+
+第二个发现是**功能是好的**：把等待换成轮询，`POLL 0` 就已经 33 条且含新文章。
+所以问题不在索引，在**测试假设了页面会自己变**。后台列表页不轮询，它是一次
+绘制的一个答案。
+
+第三个发现是：**去抖 250ms 比 Go 的 120ms 长**。`site.textOf(id)` 是写完立刻
+`GET /contents/{id}`，在 Go 下网络往返刚好超过 120ms 所以过得去，在 Rust 下
+250ms 窗口里读到旧索引——e2e 报 `GET /contents/...: 404`。这不是性能取舍，是
+同一个客户端问两台服务器该得到同一个答案（D276）。
+
+#### 第二步：把去抖改对齐，回归反而变多
+
+改成 120ms，editor 的 9 个用例里仍有 2 个 404。因为 Rust 的 reindex 比 Go
+慢一点，120ms 之后还有一段构建时间。
+
+真正的答案不在窗口里：**e2e 的 `--impl=rust` 模式下，写 API 仍在 Go**。
+`POST /contents` 和 `PUT /contents/{id}` 在 Rust 的路由表里但 handler 未实现，
+所以 Go 写文件、Go 提供列表……而**读**走 Rust。我为了“避免双写”把 Go 的
+`reconcile` 关掉了，于是写完文件之后没有任何一方在修索引——只有 Rust 的
+watcher，而那是我刚刚又在 `--exit-with-stdin` 里关掉的东西。
+
+**这就是不一致的全部来源：写的人不修索引，修索引的人不写。**
+
+#### 第三步：双写是真的会弄坏库
+
+第一次的修法相反：让 Rust 无条件独占索引。结果：
+
+```
+kite: build: load content: reader: load terms: database disk image is malformed (11)
+```
+
+Go 的 `reconcile` 和 Rust 的 `reindex` 同时打开 `.kite/cache/index.db`。Turso 没有
+`busy_timeout`，两边都不会退让，写坏的是一页。
+
+接着发现更细的一层：**`index.db` 恒为 4096 字节、mtime 数小时不动，而
+`index.db-wal` 长到 733KB**。真相全在边车文件里。Turso 可写打开报
+`permission denied`——`-shm` 被 Go 占着；只读 `read_only(true)` 映射 WAL 能读到
+最新数据（实测 Go 写→Rust API 实时可见 3→4 条）。
+
+再往下是第三个 bug：**只读句柄活过它那一次查询就挡写**。`Database` 被缓存在
+`ReadModel` 里，Go 下一次 reconcile 就报 `database is locked (5) (SQLITE_BUSY)`。
+`experimental_multiprocess_wal(true)` 试过，更糟（500 错误 + 更多 BUSY），回滚。
+
+#### 第四步：定案
+
+三件事同时成立，答案就唯一了：
+
+1. 写 API 还在 Go（`POST/PUT /contents` 未搬）
+2. 索引是 API 的读模型，索引落后 = 后台在撒谎
+3. 一个 SQLite 文件只有一个写入者
+
+于是 **索引归应答 API 的那一侧**。`--impl=rust` 时 API 虽是 Rust 应答，**写**
+却是 Go 做的，所以 Go 拥有索引、Rust 只读。判据不是标志位的语义，而是这个
+进程是怎么起来的：**Go 起子进程时带 `--exit-with-stdin`，独立 `kite serve` 不
+带**。
+
+```rust
+fn owns_the_index(&self) -> bool {
+    !self.exit_with_stdin
+}
+```
+
+`internal/serve/server.go` 的 `reload()` 回到原样（**Go 侧零改动**，之前那处
+`APIUpstream == nil` 的判断是我走错路的痕迹，已删）。
+
+`db.rs` 变成只存路径：
+
+```rust
+pub struct ReadModel { path: PathBuf }
+
+async fn reader(&self) -> Result<Option<Reader>> {
+    if !self.path.is_file() { return Ok(None); }
+    let db = Builder::new_local(path).read_only(true).build()?;
+    Ok(Some(Reader { _db: db, conn }))
+}
+```
+
+`Reader` 随查询 drop。`Stamp`/`stamp_of`/`with_suffix`/缓存的 `Mutex` 全删了——
+它们本来的职责是“检测文件变了就重开”，而“每次读都重开”让这个职责根本不需要
+存在。
+
+#### 第五步：验证
+
+* 两种模式手动复现：独立 Rust serve 3→4；Go+`--impl=rust` 4→5；**无 BUSY、
+  无 malformed**；日志有 `rebuilt 14 file(s) ... from=rust`
+* `kite-index` **28**、`kite-cli --bins` **255**、`kite-site` **144** 全绿
+* clippy `-D warnings` 干净、fmt 干净
+* **e2e 20/21**（唯一红的是 `github.spec.ts` 的 OAuth 链接，即 §7-119 的既有
+  未搬端点，与本轮无关）
+
+#### 为什么 e2e 本身是一条值得留下的测试
+
+这个目录里其他所有用例都**通过 API 写**，于是文件和索引一起动——一个从不
+重建索引的服务器也能全过，它只是把启动时那份列表一直发下去。
+
+在 API 之外写盘才是作者真实会做的事（编辑器、`git pull`、另一台机器），也是
+唯一会走到 watcher 后面那次 reconcile 的路径。所以这三条测试留下来，并且
+**不加去抖特判**：页面重新加载就是用户“再看一眼”的动作，而服务器是同一个
+进程，没有重启、没有清缓存——这才是这一轮要证的东西。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -3964,6 +4110,10 @@ Go 的 `internal/index/index.go` 开头就写死了这个身位:文件是唯一�
 | D270 | 12-16 | **`reconcile` 遇到坏文件记 problem 并继续，不中止** | 与 Go 不同（Go 中止整个 `kite index`），这是有意的：运维上一个坏文件不该让其余所有文章从后台消失。缓存身位正好允许这么做（铁律 #184） |
 | D271 | 12-16 | **索引在 `serve` 里跑在 `State::open` 之后、第一个请求之前** | 后台第一屏就是列表；第一屏空、第二屏满，是在对项目撒谎。失败不致命：front matter 有问题的项目照样要能发页面 |
 | D272 | 12-16 | **`.gitattributes` 必须盖住每一处嵌入点** | `kitew` 被 Go 的 embed 和 Rust 的 `include_str!` 各嵌一次；只给 `internal/kitew/` 写 `eol=lf`，`autocrlf=true` 的机器就把 `starter/` 下的拷出成 CRLF，于是 `kite init` 在两个机器上写两种字节（铁律 #185） |
+| D273 | 12-17 | **一个索引只有一个写入者，且必须是应答 API 的那一侧** | 双写实测不收敛：`database disk image is malformed (11)`、`SQLITE_BUSY (5)`。这不是重试能解决的竞争——Turso 与 Go 的 SQLite 在 Windows 上连同一个 WAL 库的 `-shm` 都共享不了。`--impl=rust` 时写 API 仍在 Go（`POST/PUT /contents` 未搬），所以**Go 拥有索引**，Rust 只读。判据是 `--exit-with-stdin`：Go 起子进程时带它，独立 `kite serve` 不带（铁律 #186） |
+| D274 | 12-17 | **读句柄的生命周期是一次查询，不缓存 `Database`** | Turso 的只读句柄仍映射 `-shm`，活过它那一次查询就让 Go 写入者拿到 `database is locked (5)`。`ReadModel` 只存路径，`reader()` 每次 `Builder::new_local(path).read_only(true)` 开→查→drop（铁律 #187） |
+| D275 | 12-17 | **不用 `experimental_multiprocess_wal`** | 试过：500 错误 + 更多 BUSY，比不用更糟。只读跨实现读 WAL 是可用的正路 |
+| D276 | 12-17 | **watcher 的去抖与 Go 同为 120ms** | 原来是 250ms。`textOf(id)` 这类“写完立刻读”的调用在 250ms 窗口里读到旧索引，e2e 于是 404。不是性能取舍——是同一个客户端问同一个服务器，两个实现该给同一个答案（铁律 #188） |
 
 
 ---
@@ -4418,16 +4568,19 @@ Go 的 `internal/index/index.go` 开头就写死了这个身位:文件是唯一�
      `ReadModel` 查的是空表。写侧已补齐（`write.rs` + `metajson.rs`，四表逐字节对拍），并在
      `serve` 的 `State::open` 之后、第一个请求之前跑（D271）。现在不带 `--write` 也有完整列表，
      与 Go 8/8 端点逐字节相同。
-121. **`serve` 的 `--watch` 还没接到索引器（S50）**：启动时建索引已通，但文件在运行中变了
-     只有 `published` 那条后台重编译会看见，索引不会跟着更新，于是后台列表要等下次重启。
-     需要在 watcher 的回调里调 `Writer::reconcile`（增量，只会重读变了的那几个）。
-122. **Turso 与 Go 不能同时写同一个 `.kite/cache/index.db`**：两个实现都能写（而且结果一样），
-     但 SQLite 库只有一个写入者。现在 `serve --impl=rust` 跑起来就自己写，父进程（Go）如果
-     也在同一目录跑 reconcile 就会撞。需要定策略：启动时检 `kite-index write` 的可行性，
-     或者干脆由 `--impl` 决定谁写（与 §7-61/§7-89/§7-98 同一个问题）。
-123. **`site.problems` 仍恒为空（S50）**：索引器已经知道哪些文件读不了（`Stats.problems`），
+121. ~~**`serve` 的 `--watch` 还没接到索引器（S50）**~~ → **已实现（S51）**：
+     `published::rebuild()` 在构建站点之前调 `site::reindex`，`serve` 启动时也跑一趟。
+     e2e `web/e2e/watching.spec.ts` 三条（写盘出现 / 编辑改名 / 删除消失）全绿。
+122. ~~**Turso 与 Go 不能同时写同一个 `.kite/cache/index.db`**~~ → **已定案（S51，D273）**：
+     **唯一写入者 = 应答 API 的那一侧**。`--impl=rust` 时写 API 仍在 Go，所以 Go 拥有索引、
+     Rust 只读（`owns_the_index()` = `!exit_with_stdin`）。`internal/serve/server.go` 的
+     `reload()` **保持原样**（本轮一度加过 `APIUpstream == nil` 的判断，已删）。
+123. **`site.problems` 仍恒为空（S50 遗留，未动）**：索引器已经知道哪些文件读不了（`Stats.problems`），
      但 `State` 没有存它的地方，`/api/v1/site` 回的还是 `[]`。需要一个
      `Arc<RwLock<Vec<Problem>>>` 或在启动时写进某个可读位置。
-124. **索引器的 mtime 精度没在真机上量过**：`RACY_WINDOW_NS` 取 1s（与 Go 同），
-     但 Windows 的 `FileTime` 粒度是多少、NTFS 会不会把同一秒内的两次写报成同值，没测。
-     判错的后果只是多读一个文件，不是答错。
+124. ~~**索引器的 mtime 精度没在真机上量过**~~ → **已作废（S51）**：`Stamp`/`stamp_of`/
+     `with_suffix` 整套缓存机制已删除，每次读都重新 `Builder::new_local(...).read_only(true)`。
+     没有跨查询的 mtime 判断，也就没有精度问题（代价是每次查询多一次 open，实测不在热路径）。
+125. **`--impl=rust` 下写路径仍全在 Go（S51 新发现）**：`POST /contents`、`PUT /contents/{id}`
+     在 Rust 的 `ROUTES` 表里存在但 handler 返回 501。这是 §7-122 定案的直接原因：只要写
+     还在 Go，索引就得归 Go。搬写路径之前，“两边各写一半”不可能正确。

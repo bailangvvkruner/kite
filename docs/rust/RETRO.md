@@ -3265,17 +3265,107 @@ Go 的 `time.Time` 记住自己被解析时在哪个时区,`Format(RFC3339Nano)`
 那一块延迟了很久,是因为它安静:没有报错、没有 501、没有一行日志。
 **一个回 `{"items":[]}` 的接口,和一个真的没有内容的站,长得一模一样。**
 
+## S51（12-17）：一个 SQLite 文件只能有一个人写，而写的那个人不是我
 
+这一轮本来很小。上一轮结束时「能写」还差最后一环：保存/磁盘变更后索引要更新。
+接法是直觉的——`published::rebuild()` 在构建站点之前先 reconcile，四行代码。
 
+它变成了一个关于所有权的调查。而调查的产物比最初的目标有用。
 
+### 第一个错，是把「看不见」当成「没写入」
 
+e2e 三条测试全红，页面停在 `32 items`。可服务器日志里明明有
+`rebuilt 46 file(s) in 71.3ms from=rust`。
 
+我插桩，打印 `DISK / API / MISSING`。结果是 `32 / 32 / (空)`。
 
+**磁盘上 32 个目录，索引里 32 条，一条不缺。**
 
+我原来写的断言是 `before + 1`，而我以为 `before` 会是 33——我猜错了基线。
+先假设数据错了，再去看为什么错，比先假设判断错要贵得多。**日志说重建了 46 个
+文件，而我说少了一条；两者不可能同时对，而我去查了数字，不是日志。**
 
+### 第二个错，是把「页面没变」当成「服务器没变」
 
+换成轮询，`POLL 0` 就已经 33 条且含新文章。功能是好的。
 
+问题是**测试假设了页面会自己变**。后台列表页不轮询——它是一次绘制的一个
+答案。一个在作者打字时自己刷新的后台，是错的那种帮忙。
 
+改写之后我用了 `page.reload()`。这是对的，而且它不是退让：页面重新加载就是
+用户「再看一眼」的动作，服务器还是同一个进程，没有重启、没有清缓存。**这才是
+这一轮要证的东西**——不是「UI 会自己动」，是「索引跟着磁盘走」。
 
+### 第三个错，才是我真正要找的那个
 
+去抖 250ms 比 Go 的 120ms 长。`site.textOf(id)` 是写完立刻 `GET /contents/{id}`，
+在 Go 下网络往返刚好超过 120ms 所以过得去，在 Rust 下 250ms 窗口里读到旧索引。
 
+改齐成 120ms——回归从 3 个变成 2 个。因为 Rust 的 reindex 比 Go 慢一点，
+120ms 之后还有构建时间。
+
+**真正的答案不在窗口里**：e2e 的 `--impl=rust` 模式下，写 API 仍在 Go。
+`POST /contents`、`PUT /contents/{id}` 在 Rust 的路由表里但 handler 未实现。
+所以 Go 写文件、Go 提供列表……而**读**走 Rust。
+
+而我为了「避免双写」，把 Go 的 `reconcile` 关掉了。
+
+> 写的人不修索引，修索引的人不写。
+
+这就是不一致的全部来源，一句话。而我花了两轮才读到它。
+
+### 双写是真的会弄坏库
+
+反向修法：让 Rust 无条件独占索引。结果：
+
+```
+kite: build: load content: reader: load terms: database disk image is malformed (11)
+```
+
+然后发现更细的一层：**`index.db` 恒为 4096 字节、mtime 数小时不动，而
+`index.db-wal` 长到 733KB**。真相全在边车文件里。Turso 可写打开报
+`permission denied`——`-shm` 被 Go 占着；只读 `read_only(true)` 映射 WAL 能读到
+最新数据。
+
+再往下是第三个 bug：**只读句柄活过它那一次查询就挡写**。`Database` 被缓存在
+`ReadModel` 里，Go 下一次 reconcile 就报 `database is locked (5)`。
+
+`experimental_multiprocess_wal(true)` 我试了。更糟——500 错误 + 更多 BUSY。
+
+### 定案：一个写入者，而且是应答 API 的那一侧
+
+三件事同时成立，答案就唯一了：
+
+1. 写 API 还在 Go
+2. 索引是 API 的读模型，索引落后 = 后台在撒谎
+3. 一个 SQLite 文件只有一个写入者
+
+判据不是标志位的语义，而是**这个进程是怎么起来的**：Go 起子进程时带
+`--exit-with-stdin`，独立 `kite serve` 不带。
+
+```rust
+fn owns_the_index(&self) -> bool {
+    !self.exit_with_stdin
+}
+```
+
+`internal/serve/server.go` 回到原样。**Go 侧零改动。** 之前那处
+`APIUpstream == nil` 的判断，是我走错路的痕迹。
+
+`db.rs` 变成只存路径，`reader()` 每次开→查→drop。`Stamp`/`stamp_of`/
+`with_suffix`/缓存的 `Mutex` 全删了——它们本来的职责是「检测文件变了就重开」，
+而「每次读都重开」让这个职责根本不需要存在。
+
+**删掉一整套机制的快乐，比加上它的时候少有人提。**
+
+### 收成
+
+* 两种模式手动复现：独立 Rust serve 3→4；Go+`--impl=rust` 4→5；无 BUSY、无 malformed
+* `kite-index` **28**、`kite-cli --bins` **255**、`kite-site` **144** 全绿
+* clippy `-D warnings` 干净、fmt 干净
+* **e2e 20/21** —— 唯一红的是 `github.spec.ts` 的 OAuth 链接，§7-119 既有未搬端点
+
+### 一句话
+
+**一个库只能有一个人写。而在你说出「谁写」之前，你连「谁读到了什么」都定义
+不了。**

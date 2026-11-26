@@ -82,6 +82,25 @@ pub struct Serve {
 }
 
 impl Serve {
+    /// Whether this process is the one that owns the project's index.
+    ///
+    /// The index has one writer, because SQLite allows one. Two of them is not
+    /// a race that resolves: the second to arrive is told the database is
+    /// locked, and the row it was writing is simply not there until something
+    /// else rescues it. Under `--impl=rust` the Go server still owns the whole
+    /// write side -- it answers `POST /contents` itself -- so it owns the index
+    /// that the writes and the watcher keep current, and this process only
+    /// reads what Go wrote. A process that reads and writes the same file as
+    /// another one is a process that will corrupt it.
+    ///
+    /// The Go server runs this binary as a child and passes `--exit-with-stdin`
+    /// so the child stops when the parent does. That flag is the whole
+    /// difference between "this is the server" and "this is answering the
+    /// server's API", so it is what decides.
+    fn owns_the_index(&self) -> bool {
+        !self.exit_with_stdin
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
         // A studio with no account on an address other machines can reach has to
         // be answered by something, and refusing was not that answer: a container
@@ -128,20 +147,31 @@ impl Serve {
         // and the pass is cheap when the index is already current because it
         // stats the files and re-reads only what changed.
         //
+        // Not when the Go server started this process to answer its API. Go
+        // owns the write side then -- it answers the saves and runs the
+        // watcher -- so Go owns the index, and a second writer over one SQLite
+        // file leaves neither side able to read it.
+        //
         // A failure here is not fatal. The index is a cache: a project whose
         // front matter has a problem still serves its pages, and the studio can
         // say what was wrong with it. Bailing out would turn one bad file into
         // a server that will not start.
-        match crate::site::reindex(&root).await {
-            Ok(report) => report.say(),
-            Err(err) => eprintln!("  the index could not be built: {err:#}"),
+        if self.owns_the_index() {
+            match crate::site::reindex(&root).await {
+                Ok(report) => report.say(),
+                Err(err) => eprintln!("  the index could not be built: {err:#}"),
+            }
         }
         // The site as a build writes it, kept current while an author types.
         // Started before the first request is answered, because a server that
         // answers its first request by reading the whole project has answered it
         // the slow way for no reason: the build that would have happened a
         // moment later can happen while the socket is being bound.
-        crate::published::start(&root, &tokio::runtime::Handle::current());
+        crate::published::start(
+            &root,
+            &tokio::runtime::Handle::current(),
+            self.owns_the_index(),
+        );
         // One line, and early: whatever starts this from a test or a script has
         // to be able to find the port that was picked. The address in it is one
         // that can be dialled, not just the one that was asked to listen: an

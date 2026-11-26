@@ -7,21 +7,25 @@
 //!
 //! Two habits come from the fact that another program owns the file:
 //!
-//! * The handle is opened on first use, not at startup. A project that has
-//!   never been indexed is not an error -- the first save creates the file, and
-//!   a server that cached "there is no index" would go on answering "no such
+//! * The file is opened on first use, not at startup. A project that has never
+//!   been indexed is not an error -- the first save creates the file, and a
+//!   server that cached "there is no index" would go on answering "no such
 //!   item" for the rest of its life.
-//! * The handle is kept only while the file stays the one it was opened from,
-//!   and every request gets its own connection from it. A kept handle does not
-//!   notice another process's writes -- the indexer runs beside this server,
-//!   not inside it -- so the stamp below is what a read is measured against.
+//! * Nothing is kept between reads. A kept handle does not notice another
+//!   process's writes -- the indexer runs beside this server, not inside it --
+//!   and a *writable* kept handle stops those writes from landing at all.
+//!   SQLite keeps its unflushed rows in the write-ahead log beside the
+//!   database, and a writer needs the shared-memory file beside that log to
+//!   itself for a moment. A reader holding either one is a writer that gets
+//!   `SQLITE_BUSY` -- or, on Windows, `permission denied` before it starts.
+//!   So every read opens the index read-only, answers, and drops the handle;
+//!   the open costs a `stat` and a header read, which is nothing next to the
+//!   query, and the indexer is never made to wait for a reader that has
+//!   already gone.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
-use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::query::{Cursor, Page, Query, SortKey};
@@ -81,97 +85,68 @@ pub struct Term {
 /// The read model, as long as there is one.
 pub struct ReadModel {
     path: PathBuf,
-    /// The open handle, and the version of the file it was opened from. Kept
-    /// because opening a database is the expensive half, connecting to it is
-    /// not -- and dropped when the file underneath changes, which is the
-    /// ordinary case: the Go indexer writes it while this server reads it.
-    database: Mutex<Option<(Stamp, Database)>>,
 }
 
-/// What tells one version of the index file from another.
+/// An open read-only index, alive for one query.
 ///
-/// Size and modification time of the database and of its write-ahead log,
-/// because they are what an outside writer is guaranteed to move and a stat of
-/// them costs a fraction of a query. The log is not an optimization here: an
-/// indexer writes a row into the log and leaves the database file untouched
-/// until a checkpoint, so a stamp that watched only the file would call a
-/// freshly written index unchanged.
-///
-/// The file is not ours, so its contents may change between two reads of the
-/// same process, and a handle that did not notice would answer from rows that
-/// were replaced under it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    log_len: u64,
-    log_modified: Option<SystemTime>,
-}
-
-fn stamp_of(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
-    // Absent until the first write that needs one, and that is a version of
-    // the index too: zero and no time is the one every later stamp differs
-    // from.
-    let log = fs::metadata(with_suffix(path, "-wal")).ok();
-    Some(Stamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        log_len: log.as_ref().map_or(0, |m| m.len()),
-        log_modified: log.as_ref().and_then(|m| m.modified().ok()),
-    })
-}
-
-/// with_suffix is the sidecar file SQLite keeps beside a database.
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
+/// The database is held rather than just the connection because dropping the
+/// connection is not enough: Turso keeps one database object per file per
+/// process, so a handle that outlives its answer keeps the file mapped and the
+/// writer waiting. Dropping this drops both.
+pub struct Reader {
+    _db: Database,
+    conn: Connection,
 }
 
 impl ReadModel {
     pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            database: Mutex::new(None),
-        }
+        Self { path }
     }
 
-    /// A connection to the index, or nothing when this project has none yet.
-    async fn connect(&self) -> anyhow::Result<Option<Connection>> {
-        let Some(stamp) = stamp_of(&self.path) else {
+    /// A connection for the length of one read.
+    ///
+    /// Opened, used and dropped inside the call that needed it, rather than
+    /// kept across requests. A read-only handle still maps the shared-memory
+    /// file beside the write-ahead log, and holding that mapping while the Go
+    /// server tries to write costs it a `SQLITE_BUSY` it cannot retry out of:
+    /// reconcile runs once per watcher settle, and a settle that loses its
+    /// write is a save that never reaches the list. Opening a local database
+    /// is a `stat` and a header read, which is the cheap half next to the query
+    /// this is about to run -- so the handle is dropped with the answer, and
+    /// the writer is never made to wait for a reader that has already gone.
+    async fn reader(&self) -> anyhow::Result<Option<Reader>> {
+        // Absent until the first index is written, and a project without one
+        // answers "nothing" rather than opening a database that is not there:
+        // a writable open would create one, and an index that this process
+        // invented is one the real indexer will disagree with.
+        if !self.path.is_file() {
             return Ok(None);
-        };
-        let mut slot = self.database.lock().await;
-        if slot.as_ref().is_none_or(|(kept, _)| *kept != stamp) {
-            // Dropped before opening, not after: this crate keeps one database
-            // object per file for the whole process, so an open handle is
-            // handed back to the next caller whether or not it is still the
-            // file the caller wanted. A handle let go of here is a handle the
-            // open below actually re-reads.
-            *slot = None;
-            let path = self.path.to_str().ok_or_else(|| {
-                anyhow::anyhow!("index path is not utf-8: {}", self.path.display())
-            })?;
-            let db = Builder::new_local(path)
-                .build()
-                .await
-                .map_err(|err| anyhow::anyhow!("open {}: {err}", self.path.display()))?;
-            *slot = Some((stamp, db));
         }
-        let (_, db) = slot.as_ref().expect("just opened");
-        Ok(Some(db.connect().map_err(|err| {
-            anyhow::anyhow!("connect {}: {err}", self.path.display())
-        })?))
+        let path = self
+            .path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("index path is not utf-8: {}", self.path.display()))?;
+        // See `connect`: read only, because the writer is often another
+        // process and always another library.
+        let db = Builder::new_local(path)
+            .read_only(true)
+            .build()
+            .await
+            .map_err(|err| anyhow::anyhow!("open {}: {err}", self.path.display()))?;
+        let conn = db
+            .connect()
+            .map_err(|err| anyhow::anyhow!("connect {}: {err}", self.path.display()))?;
+        Ok(Some(Reader { _db: db, conn }))
     }
 
     /// One item, or nothing when no such id is indexed.
     pub async fn get(&self, id: &str) -> anyhow::Result<Option<Row>> {
-        let Some(conn) = self.connect().await? else {
+        let Some(reader) = self.reader().await? else {
             return Ok(None);
         };
         let sql = format!("SELECT {COLUMNS} FROM contents WHERE id = ?1");
-        let mut rows = conn
+        let mut rows = reader
+            .conn
             .query(sql, (id,))
             .await
             .map_err(|err| anyhow::anyhow!("read {id}: {err}"))?;
@@ -241,7 +216,7 @@ impl ReadModel {
         if ids.is_empty() {
             return Ok(out);
         }
-        let Some(conn) = self.connect().await? else {
+        let Some(reader) = self.reader().await? else {
             return Ok(out);
         };
         let args = ids
@@ -253,7 +228,8 @@ impl ReadModel {
              ORDER BY content_id, taxonomy, position",
             placeholders(ids.len())
         );
-        let mut rows = conn
+        let mut rows = reader
+            .conn
             .query(sql, args)
             .await
             .map_err(|err| anyhow::anyhow!("read terms: {err}"))?;
@@ -273,7 +249,7 @@ impl ReadModel {
     /// One page of a listing: the rows, their taxonomies, and the cursor that
     /// continues the ordering.
     pub async fn list(&self, query: &Query) -> anyhow::Result<Page> {
-        let Some(conn) = self.connect().await? else {
+        let Some(reader) = self.reader().await? else {
             return Ok(Page {
                 rows: Vec::new(),
                 terms: BTreeMap::new(),
@@ -290,7 +266,8 @@ impl ReadModel {
             "SELECT {LIST_COLUMNS} FROM contents{where_sql}{} LIMIT ?",
             order_clause(&query.sort)
         );
-        let mut rows = conn
+        let mut rows = reader
+            .conn
             .query(sql, args)
             .await
             .map_err(|err| anyhow::anyhow!("list contents: {err}"))?;
@@ -326,12 +303,13 @@ impl ReadModel {
     /// It shares [`where_clause`] with [`ReadModel::list`], so a total can
     /// never describe a different set than the rows it is a total of.
     pub async fn count(&self, query: &Query) -> anyhow::Result<i64> {
-        let Some(conn) = self.connect().await? else {
+        let Some(reader) = self.reader().await? else {
             return Ok(0);
         };
         let (where_sql, args) = where_clause(query, false);
         let sql = format!("SELECT count(*) FROM contents{where_sql}");
-        let mut rows = conn
+        let mut rows = reader
+            .conn
             .query(sql, args)
             .await
             .map_err(|err| anyhow::anyhow!("count contents: {err}"))?;
@@ -365,7 +343,7 @@ impl ReadModel {
     /// An empty slug is not a term, which is why it is excluded here as it is in
     /// the Go side's aggregation.
     pub async fn count_terms(&self, taxonomy: &str, query: &Query) -> anyhow::Result<i64> {
-        let Some(conn) = self.connect().await? else {
+        let Some(reader) = self.reader().await? else {
             return Ok(0);
         };
         let (where_sql, mut args) = where_clause(query, false);
@@ -375,7 +353,8 @@ impl ReadModel {
              (SELECT id FROM contents{where_sql}))"
         );
         args.insert(0, Value::Text(taxonomy.to_owned()));
-        let mut rows = conn
+        let mut rows = reader
+            .conn
             .query(sql, args)
             .await
             .map_err(|err| anyhow::anyhow!("count terms: {err}"))?;
@@ -394,7 +373,7 @@ impl ReadModel {
     /// -- a tag cloud built out of one author's lowercase typo is not the
     /// site's word for the tag.
     pub async fn term_counts(&self, taxonomy: &str, query: &Query) -> anyhow::Result<Vec<Term>> {
-        let Some(conn) = self.connect().await? else {
+        let Some(reader) = self.reader().await? else {
             return Ok(Vec::new());
         };
         let (where_sql, mut args) = where_clause(query, false);
@@ -411,7 +390,8 @@ impl ReadModel {
              ON carried.slug = spelled.slug"
         );
         args.insert(0, Value::Text(taxonomy.to_owned()));
-        let mut rows = conn
+        let mut rows = reader
+            .conn
             .query(sql, args)
             .await
             .map_err(|err| anyhow::anyhow!("read terms of {taxonomy}: {err}"))?;

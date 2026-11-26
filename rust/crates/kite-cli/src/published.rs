@@ -37,10 +37,14 @@ use crate::render::static_files::Found;
 /// How long a change waits before it is built.
 ///
 /// Typing a sentence is dozens of saves, and a build per keystroke would spend
-/// more time reading the project than the author spends writing it. A quarter of
+/// more time reading the project than the author spends writing it. An eighth of
 /// a second is longer than any pause between two words and shorter than the time
-/// it takes to look at what was saved.
-const QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+/// it takes to look at what was saved. It is also the Go server's number: a
+/// client that saves a post and asks for it straight away gets the answer it
+/// would have got from the other implementation, and a studio whose index lags a
+/// little longer than the page it is looking at shows a stale list for a second
+/// nobody asked for.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// A published site, as a request sees it.
 pub struct Published {
@@ -246,10 +250,10 @@ pub fn build(root: &Path) -> anyhow::Result<Option<i64>> {
 /// that is not on the site yet -- and that instant is waited for too. Otherwise a
 /// scheduled page would appear only when somebody happened to save a file, which
 /// is not what "scheduled" means.
-pub async fn keep(root: PathBuf, mut changes: tokio::sync::mpsc::Receiver<()>) {
+pub async fn keep(root: PathBuf, mut changes: tokio::sync::mpsc::Receiver<()>, owns_index: bool) {
     // What is left of the wait a build asked for, or nothing when it asked for
     // none.
-    let mut due = rebuild(&root).await;
+    let mut due = rebuild(&root, owns_index).await;
 
     loop {
         // Waiting for the first change of a quiet stretch, or for the site to
@@ -272,12 +276,34 @@ pub async fn keep(root: PathBuf, mut changes: tokio::sync::mpsc::Receiver<()>) {
                 Err(_) => break,
             }
         }
-        due = rebuild(&root).await;
+        due = rebuild(&root, owns_index).await;
     }
 }
 
 /// Builds the project once, and says when it next has to be built by itself.
-async fn rebuild(root: &Path) -> Option<tokio::time::Instant> {
+async fn rebuild(root: &Path, owns_index: bool) -> Option<tokio::time::Instant> {
+    // The index first, because the build reads nothing from it but the studio
+    // reads everything from it, and an author who saves a post and opens the
+    // list looks at the index. Reconcile compares the tree on disk rather than
+    // trusting the events that got us here, so the pass that costs anything is
+    // the one after a real change: a burst of saves is one settle and one
+    // reconcile, and a save that changed nothing re-reads nothing.
+    //
+    // Not when another process owns it. Under `--impl=rust` the Go server is
+    // still the one that answers the saves, so it is the one that reconciles,
+    // and a second writer over one SQLite file leaves neither able to read it.
+    //
+    // A failure is reported and not returned. A project with a file that will
+    // not parse still builds the rest of its pages, and the studio can list
+    // what did index -- the same reason `serve` carries on when the pass at
+    // startup fails.
+    if owns_index {
+        match crate::site::reindex(root).await {
+            Ok(report) => report.say(),
+            Err(err) => eprintln!("kite: index: {err:#}"),
+        }
+    }
+
     let built = tokio::task::spawn_blocking({
         let root = root.to_path_buf();
         move || build(&root)
@@ -313,7 +339,7 @@ fn at(unix: i64) -> tokio::time::Instant {
 /// site is still drawn for every request, which is slower and no less correct.
 /// What is lost is only the disk pages, and a server that says so once is better
 /// than one that serves them stale.
-pub fn start(root: &Path, runtime: &tokio::runtime::Handle) {
+pub fn start(root: &Path, runtime: &tokio::runtime::Handle, owns_index: bool) {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let watcher = match watch(root, sender) {
         Ok(watcher) => watcher,
@@ -328,7 +354,7 @@ pub fn start(root: &Path, runtime: &tokio::runtime::Handle) {
         // it reports, and the loop would wait forever for a change that can no
         // longer arrive.
         let _watching = watcher;
-        keep(root, receiver).await;
+        keep(root, receiver, owns_index).await;
     });
 }
 
