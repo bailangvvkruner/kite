@@ -44,6 +44,13 @@ pub struct Found {
     pub content_type: String,
     /// When it was last written, in seconds since the epoch.
     pub modified: Option<i64>,
+    /// When it was last written, to the nanosecond.
+    ///
+    /// A second is the unit a date header is written in, and a file written
+    /// twice in one second is two files a header cannot tell apart. What names
+    /// this version of the file is this, which is why a page can be sent with a
+    /// name a reader may hand back.
+    pub stamp: Option<u128>,
     /// The body as each compression sends it, by the encoding's name.
     ///
     /// Compressed once, because the same bytes compress to the same bytes: a
@@ -213,6 +220,16 @@ fn join(root: &Path, rel: &str) -> PathBuf {
     root.join(rel)
 }
 
+/// One file, read from disk, when it is one.
+///
+/// This is what a page the build wrote is answered with: the bytes on disk, the
+/// name they are described by, and the instant they were written. Nothing is
+/// kept here -- a published site is the build's cache, and copying its pages
+/// into a second one would be a cache of a cache.
+pub(crate) fn found(path: &Path, rel: &str) -> Option<Found> {
+    read(path, rel)
+}
+
 /// Reads one file, when it is one: a directory is not a file a build copies,
 /// and a file that cannot be read is answered as absent rather than as an
 /// error, because the next root may have it.
@@ -239,6 +256,7 @@ fn read(path: &Path, rel: &str) -> Option<Found> {
         body,
         content_type: content_type(rel),
         modified: changed(&meta),
+        stamp: stamped(&meta),
         packed: Mutex::new(HashMap::new()),
     })
 }
@@ -250,6 +268,20 @@ fn changed(meta: &std::fs::Metadata) -> Option<i64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|elapsed| elapsed.as_secs() as i64)
+}
+
+/// When a file was last written, to the nanosecond.
+///
+/// The same instant the seconds above say, said finely enough to tell two
+/// writes in one second apart. A platform that keeps no such record makes the
+/// two edits one file, which is the worst it can do: a reader that asked
+/// whether it still holds the one it has is told it might.
+fn stamped(meta: &std::fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_nanos())
 }
 
 /// What a file is, from its name.
@@ -355,6 +387,26 @@ fn clean(path: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
+/// What a reader is allowed to do with what it was given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freshness {
+    /// A file the site publishes as it is.
+    ///
+    /// Go answers these `no-store`, and a byte-for-byte port answers them the
+    /// same way: a copy a browser kept would be a stylesheet the author has
+    /// since replaced, and the Go side decided that the price of asking again
+    /// is worth paying on every load.
+    NoStore,
+    /// A page a build wrote, which is a file like any other.
+    ///
+    /// It has a name — how long it is and the instant it was written — and a
+    /// date, so a reader may keep it and ask whether it still is that file.
+    /// The answer is a `304` when it is, which is two dozen bytes instead of
+    /// twenty kilobytes, and the site is none the staler for it: a page whose
+    /// file changed has another name.
+    ByName,
+}
+
 /// Answers for one file, the way Go's `serveStatic` answers for one.
 ///
 /// The shape of the answer is Go's, in this order:
@@ -369,7 +421,12 @@ fn clean(path: &str) -> Option<String> {
 /// A range is answered as a part of the *compressed* bytes, which is what Go
 /// does and what a browser expects: the encoding is a layer over the file, and
 /// the range names the bytes of the layer the browser reads.
-pub(crate) fn served(file: &Found, method: &Method, headers: &HeaderMap) -> Response {
+pub(crate) fn served(
+    file: &Found,
+    method: &Method,
+    headers: &HeaderMap,
+    freshness: Freshness,
+) -> Response {
     // A `Content-Type` already set is kept and never sniffed; the table answers
     // by the name, which for a site's file is always its extension.
     let kind = file.content_type.clone();
@@ -395,10 +452,25 @@ pub(crate) fn served(file: &Found, method: &Method, headers: &HeaderMap) -> Resp
     // the `200` would have had, less the ones it takes away -- and less the one
     // that says ranges are taken, which Go sets only once it is going to send
     // something.
+    let kept = match freshness {
+        Freshness::NoStore => NO_STORE,
+        // Kept, but checked before it is used: the check is what turns a
+        // twenty-kilobyte page into a two-dozen-byte answer.
+        Freshness::ByName => "no-cache",
+    };
+    let named = match (freshness, file.stamp) {
+        (Freshness::ByName, Some(stamp)) => Some(format!("W/\"{:x}-{stamp:x}\"", file.body.len())),
+        // A file with no instant to be named by, and a file that was not given
+        // a name to be asked by, are both answered by their date.
+        _ => None,
+    };
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CACHE_CONTROL, NO_STORE)
+        .header(header::CACHE_CONTROL, kept)
         .header(header::VARY, "Accept-Encoding");
+    if let Some(name) = &named {
+        builder = builder.header(header::ETAG, name.clone());
+    }
     if !kind.is_empty() {
         builder = builder.header(header::CONTENT_TYPE, kind);
     }
@@ -409,15 +481,16 @@ pub(crate) fn served(file: &Found, method: &Method, headers: &HeaderMap) -> Resp
         builder = builder.header(header::CONTENT_ENCODING, encoding.name());
     }
 
-    // Go's `ServeContent` has no ETag of its own for a plain file, so the two
-    // preconditions that turn on one -- `If-Match` and `If-None-Match` -- never
-    // match anything, which is what makes the first fail and the second pass.
-    // `If-Modified-Since` turns on the modification time, which is here.
+    // The two conditions that turn on a name. A file that was not given one --
+    // everything a site publishes as it is -- fails `If-Match` and passes
+    // `If-None-Match`, because a name this file does not have is never this
+    // file's name. That is what Go's `ServeContent` does when it has no ETag,
+    // and it is why a static file answers no `304` for a name it never had.
     let stamp = file
         .modified
         .and_then(|unix| parse_http_date(http_date(unix).to_str().ok()?));
     if let Some(asked) = non_empty(text(headers, "if-match"))
-        && !asks_for_anything(asked)
+        && !names_this(asked, named.as_deref())
     {
         return builder
             .status(StatusCode::PRECONDITION_FAILED)
@@ -434,13 +507,16 @@ pub(crate) fn served(file: &Found, method: &Method, headers: &HeaderMap) -> Resp
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     // What a `304` says: nothing about the body, since it has none, and the
-    // date only when it is the only thing a cache could tell it by. Go's
+    // date and the name only when they are what a cache could tell it by. Go's
     // `writeNotModified` is the list.
     let untouched = || {
         let mut builder = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::CACHE_CONTROL, NO_STORE)
+            .header(header::CACHE_CONTROL, kept)
             .header(header::VARY, "Accept-Encoding");
+        if let Some(name) = &named {
+            builder = builder.header(header::ETAG, name.clone());
+        }
         if let Some(modified) = file.modified {
             builder = builder.header(header::LAST_MODIFIED, http_date(modified));
         }
@@ -449,9 +525,7 @@ pub(crate) fn served(file: &Found, method: &Method, headers: &HeaderMap) -> Resp
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     };
     if let Some(asked) = non_empty(text(headers, "if-none-match")) {
-        // A name this file does not have is never this file's name, so the
-        // condition holds and nothing is skipped; `*` names whatever is here.
-        if asks_for_anything(asked) {
+        if names_this(asked, named.as_deref()) {
             return untouched();
         }
     } else if let Some(asked) = non_empty(text(headers, "if-modified-since"))
@@ -525,6 +599,30 @@ fn asks_for_anything(list: &str) -> bool {
     list.trim_start().starts_with('*')
 }
 
+/// Whether a list of names includes this file's.
+///
+/// `*` is every name there is. A file without a name of its own — everything a
+/// site publishes as it is — is named by nothing, which is what a condition that
+/// asks for one is told.
+///
+/// The comparison holds on to the quotes: a name is a token as written, and a
+/// list of them is compared as a list of them. A weak name (`W/"…"`) is the
+/// same name as the strong one here, because what a compression does to the
+/// bytes is not a different file.
+fn names_this(list: &str, name: Option<&str>) -> bool {
+    if asks_for_anything(list) {
+        return true;
+    }
+    let Some(name) = name else {
+        return false;
+    };
+    let bare = name.strip_prefix("W/").unwrap_or(name);
+    list.split(',').any(|wanted| {
+        let wanted = wanted.trim();
+        wanted == name || wanted.strip_prefix("W/").unwrap_or(wanted) == bare
+    })
+}
+
 /// A header's value, when it has one.
 fn non_empty(value: &str) -> Option<&str> {
     match value.is_empty() {
@@ -596,6 +694,22 @@ fn http_date(unix: i64) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is matched as the token it was written as, and a name a file does
+    /// not have never matches.
+    #[test]
+    fn a_condition_names_this_file_or_it_does_not() {
+        let name = Some("W/\"5a0a-18eb7c48ccdab0ac\"");
+        assert!(names_this("W/\"5a0a-18eb7c48ccdab0ac\"", name));
+        assert!(names_this("\"5a0a-18eb7c48ccdab0ac\"", name));
+        assert!(names_this("W/\"1-2\", W/\"5a0a-18eb7c48ccdab0ac\"", name));
+        assert!(names_this("*", name));
+        assert!(!names_this("W/\"5a0a-18eb7c48ccdab0ad\"", name));
+        // A file with no name of its own is named by nothing but `*`, which is
+        // what makes a static file fail `If-Match` and pass `If-None-Match`.
+        assert!(!names_this("\"anything\"", None));
+        assert!(names_this("*", None));
+    }
 
     /// A path is read the way Go's `path.Clean` reads it, and one that climbs
     /// above the site names no file at all.

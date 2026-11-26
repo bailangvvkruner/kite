@@ -20,8 +20,8 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.39（S42）与 §7。
-> 一句话现状（S42 结束）：`--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.40（S43–S45）与 §7。
+> 一句话现状（S43–S45 结束）：`--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
 > `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`serveMade`（模板生成图）、
 > 插件 assets 根、用户插件 hooks。读取面十六条（`/setup` `/site` `/auth/session` `/account`
 > `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
@@ -31,6 +31,9 @@
 > 服务对拍 **102 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
 > 内容模型 **`order: weight`** 已落地；
 > 整站输出 **`kite build`** 八站对拍全同（site2 只有 D173 一处）；
+> **`kite serve` 现在是一个反向代理式的服务器**：后台重建器把站写成 `public/`（与 `kite build` 逐字节相同），
+> 页面从已发布的字节发出（`ETag` + `304`），构建失败时回落渲染；
+> 性能 **12 胜 2 平 0 负**（文章页 c=64 33,182 rps vs Go 853）；
 > CLI 已搬 **`version` / `build` / `serve` / `new` / `doctor` 五条**（S42），剩 ~17 条；
 > e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
 > 下一步：CLI 其余命令，`kite index` 卡在“谁是 indexer”（§7-61）。
@@ -43,6 +46,7 @@
 | R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层；剩 `PUT /github`、`POST /site/pin`、`POST /export` |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
+| R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
 | R7 CLI | **进行中** | `version`/`build`/`serve`/`new`/`doctor` 已搬，剩 ~17 条 |
 | R8–R9 | 未开始 | |
 
@@ -496,6 +500,27 @@ go test -count=1 -run Parity -v ./internal/cli/
 152. **[cli] clap 的参数错**与 cobra **不同形**（`error: …` + usage，exit=2 vs `kite: accepts 2 arg(s), received 1`，exit=1）。
     这是一条**已知不同**，与 help 同类（D7）：本文档不假装一致，但**业务拒绝**（未知名单、slug 冲突、
     重复 id、项目外运行）必须逐字一致。
+153. **[serve] 页面一旦是构建产物，“每个请求重画”就是另一个东西**：`Site::answer` 是“现在这个项目长什么样”，
+    `public/x/index.html` 是“上一次构建认为它长什么样”。两者只有在构建是最新的时才相同，而那正是
+    重建循环存在的理由。任何“让页面快一点”的改动都要先问：它属于哪一边？
+154. **[serve] 从盘上读字节不比在内存里拼模板快**（实测，D240）。`open+read+close` 是三次系统调用，
+    而模板渲染用的模型早就在内存里且已解析。**“预渲染到磁盘”只在有两个前提下才快：留住了读过的字节，
+    且失效由构建而不是由请求决定**。没有这两个前提时，磁盘是一个更慢的内存。
+155. **[serve] 失效只有一个写入者时就不要写失效逻辑**：`Published` 的 `files` 表随 `Published` 一起被
+    构建替换，所以**没有任何一条代码在判断“这一页是否过期”**。任何“按 mtime 比对”或“定期清理”
+    的加入，都是在把一个不存在的问题变成存在的问题。
+156. **[serve] watcher 只能看输入，不能看项目**：递归看项目根等于把 `public/`、`.kite/`、`.git/` 都当成输入，
+    构建自己就能触发下一次构建。判定“一次构建要读哪些目录”的答案，与 `stamp()` 要折叠的目录集合
+    必须是**同一个集合**，两者漏一个就会出现“文件变了但服务器不知道”。
+157. **[serve] 同一份文件可以有两种缓存语义，但必须显式分开**：静态文件 `no-store` 是 Go 的契约（逐字节对拍
+    不能动），页面 `no-cache` + `ETag` 是用户拍板的偏离（D242）。用 `Freshness` 枚举把这件事写在类型里，
+    比在 `served()` 里 `if` 一个布尔好：读代码的人一眼能看到两件事是**刻意不同**的。
+158. **[serve] 构建失败时不要坚持服务旧站点**：`forget()` 让它回落到“画出现在这份项目”。保留上一份
+    “好”站点看起来更安全，实际上是在让作者看不到自己刚做的事（D243）。
+159. **[serve] 已知答案的路由不要逐个试**：`style` 在构建时就已经确定，让请求去试三种拼法等于每请求
+    三次 `metadata`（D246）。同样地，“这个文件在不在”用 `open` 问，不要先 `metadata` 再 `open`。
+160. **[对拍] `git diff --no-index` 只看 `--stat` 或裸 `diff` 的输出**：`--name-only` 在目录对目录时会把
+    **所有**文件列出来，看起来像“61 个文件全变了”（本轮亲眼踩到）。
 
 ---
 
@@ -515,7 +540,8 @@ rust/
       src/build.rs           `kite build`：读站 → 拒 problems → 暂存目录换入 → 整片目录（S41）
       src/new.rs             `kite new <kind> <title>`：settle 名字 → ULID → 写一份新内容（S42）
       src/doctor.rs          `kite doctor [--fix-ids]`：扫描报告 + 补身份 + 锁/包/包装器体检（S42）
-      src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（签不出登录就不该开窗）
+      src/published.rs       已发布的站：`Published{root,out,prefix,style,files}`、后台重建循环（debounce 250ms + `next_due`）、URL → 文件（S43–S45）
+      src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（签不出登录就不该开窗）；启动后台重建器
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
       src/api.rs             `/api/v1` 的路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
       src/contents.rs        `GET /contents` 与 `/contents/{id}`：State（项目 + 索引 + writable + account）、投影、三种 400 形状、500 兜底
@@ -3037,6 +3063,87 @@ ndprobe/mediaprobe 全 SAME。
 
 ---
 
+## 5.40 S43–S45：把构建产物直接发出去 —— “后台重编译,前台只读字节”
+
+**为什么是这一块**。S42 之后 Rust 侧的 `kite serve` 已经比 Go 快一个数量级,但它是**进程内渲染器**:
+每个请求都要 `Site::shared` → 命中缓存 → `theme.draw()` 拼整页 → 协商压缩。用户的目标不是“更快”,是
+“后台 markdown 预渲染 + 前台近似反向代理”。这两件事不一样:
+
+```
+之前：请求 → 内存里的 Site → 模板拼装 → 压缩 → 返回      （每请求都花 ~148µs CPU）
+现在：请求 → public/ 里的字节 → 压缩 → 返回              （稳态零系统调用）
+      content 变了 → 后台 build → public/ 换一份 → 缓存随站点一起换
+```
+
+**三个部件**,各自可单独验收:
+
+1. **`published.rs`(S43)** —— 一个 `OnceLock<RwLock<Option<Arc<Published>>>>`,装着
+   `{root, out, prefix, style, files}`。`keep()` 是一个 tokio 循环:启动时先 build 一次,之后每
+   一次 watcher 事件 debounce 250ms 再 build;build 还报 `next_due`,所以**排期到点的文章会自己
+   出现**,不需要有人恰好存一次盘。build 失败时 `forget()`,请求回落到渲染——作者刚写坏的页面
+   他看得见,而不是看着旧版本。
+2. **`render::page` 的两条路(S44)** —— `published_page()` 先问 `Published::page_file()`,
+   命中就直接 `static_files::served(..., Freshness::ByName)`;未命中才走原来的渲染。页面的
+   URL → 文件映射靠 `style`(directory / extension)决定,普通情况**只试一个名字**。
+3. **`Freshness`(S45)** —— `served()` 多一个参数:`NoStore`(静态文件,Go 的原语义)与
+   `ByName`(页面,`Cache-Control: no-cache` + `ETag: W/"<len>-<mtime_ns>"`)。
+   `If-None-Match` 命中答 304(二十几字节),`If-Match` 不中答 412。
+
+**本轮推翻过的两个设计**(都记进了 D 号):
+
+- **“每次请求从 public/ 读文件”更慢**(D240)。同一个二进制、同一个页、同一台机:
+  读盘 14,805 rps,c=64 时 16,585;渲染 16,838 / 24,003。原因是 `open+read+close` 三次系统调用
+  比“在已解析模型上拼模板”更贵——**这正是 RETRO #135 那条“163 字节的响应慢在五次系统调用”的重演**。
+  修法不是回退,是把“读过的那一页”留在 `Published` 里:**build 是唯一的失效器**,换站点就换
+  整张表,于是既没有失效判断,也没有每请求的系统调用。修完 34,692 rps(c=64)。
+- **watcher 范围原本是项目根递归**(D241)。它把 `public/`、`.kite/`、`.git/` 都算成输入,于是
+  build 写 `public/` 就会触发下一次 build。收窄到 `kite.yaml` + `content` + `themes` + `i18n` +
+  `static` + `layouts`;`stamp()` 同步加上 `static`/`layouts`(它原本就漏了这两个)。
+
+**对拍**:
+
+| 项 | 结果 |
+|---|---|
+| 服务器后台重建的 `public/` vs `kite build --output` | **逐字节相同**(61 文件) |
+| 服务出的页面 vs Go 服务出的页面 | 去掉 Go 注入的 live-reload `<script>` 后 **home/list/404 逐字节相同**;`posts/everything` 差高亮分词(D173) |
+| `style.css` / `rss.xml` / `sitemap.xml` | SAME |
+| 整站口径 site1/orderprobe/base1/ndprobe/mediaprobe | SAME;site2 仅 `posts/everything/index.html`(D173,非回归) |
+| 改一篇 → 1.6s 内页面变化 | 是;连改 6 次 → 只重建 1 次 |
+| 新建一个没有 `id` 的页面 | build 拒绝、`forget()`、回落渲染,页面仍答 200 |
+| 稳态 10 秒空闲 | 重建计数 0(不自激) |
+| 新项目首启 | 恰好 1 次重建(不是 2 次) |
+
+**性能**(同机、release、14 用例 × 2 轮交替取快者):
+
+| 用例 | 并发 | Go | Rust | 倍数 |
+|---|---:|---:|---:|---:|
+| 文章页 | 1 | 62 | 12,910 | **210×** |
+| 文章页 | 12 | 523 | 25,671 | **49.1×** |
+| 文章页 | 64 | 653 | 33,182 | **50.8×** |
+| 首页 | 1 | 1,637 | 13,334 | **8.15×** |
+| 首页 | 12 | 7,256 | 25,354 | **3.49×** |
+| 首页 | 64 | 8,439 | 35,968 | **4.26×** |
+| 静态 CSS 40KB | 12 | 11,621 | 19,791 | 1.70× |
+| 静态 CSS 40KB | 64 | 11,290 | 28,903 | 2.56× |
+| CSS gzip | 12 | 9,239 | 21,143 | 2.29× |
+| CSS br | 12 | 6,152 | 20,312 | 3.30× |
+| PNG 1.4MB | 12 | 2,485 | 2,472 | 0.99×(带宽到顶) |
+| `rss.xml` | 12 | 22,363 | 22,283 | 1.00× |
+| 404 页 | 12 | 9,788 | 17,314 | 1.77× |
+
+**12 胜 2 平 0 负**。相对 S42 的纯渲染口径:文章页 c=1 6,733→12,910,c=64 13,075→33,182;
+首页 c=64 12,427→35,968。
+
+**回归**:`go test ./internal/cli/ ./internal/serve/ ./internal/store/... ./internal/index/` 全 ok
+(serve 67.7s,102 条对拍);`kite-cli --bins` **241 passed**(新增 6 条);`kite-site` **143 passed**;
+clippy `-D warnings` 干净;`cargo fmt --all --check` 空。
+
+**遗留**:页面与静态文件走两条路(页面 `ByName`、静态 `NoStore`),`ETag` 只对页面生效——
+这是有意的,静态文件的 `no-store` 是 Go 的契约;`Published` 的 `files` 上限 32MB,超出后回落读盘;
+`serve` 仍不读 `public/` 里**非页面**的文件(图片仍从 `static/`/bundle 内存读)。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -3280,6 +3387,13 @@ ndprobe/mediaprobe 全 SAME。
 | D237 | 12-09 | **`item::decode` 的错前缀用 `locator`，不用 `path`** | Go `Codec.Decode(t, loc, data)` 报 `%s: %w` 用的是 locator；bundle 下 `content/posts/x` 与 `content/posts/x/index.md` 是两个名字，前者才是条目的地址（铁律 #151） |
 | D238 | 12-09 | **YAML 语法错的具体措辞不追平（已知不同）** | 它来自 `yaml.v3` / `serde_yaml` 内部，前缀与“被拒绝”已一致；追平等于维一张无穷的错误文本表。与 help/usage 同类（D7、铁律 #152） |
 | D239 | 12-09 | **`--json` 一律 `to_string_pretty` + `\n`，不用 `to_vec`** | Go `writeJSON` 是 `json.NewEncoder(w)` + `SetIndent("", "  ")`，每层两个空格、末尾一个换行。紧凑 JSON “读得出”但不是同一份字节（铁律 #148） |
+| D240 | 12-10 | **读过的页留在 `Published` 里，build 是唯一的失效器** | 每请求从 `public/` 读比内存渲染**更慢**（14,805 vs 16,838；c=64：16,585 vs 24,003）：`open+read+close` 三次系统调用比在已解析模型上拼模板贵，与 RETRO #135 同因。留一页的代价与 `Site.files` 完全同类，而失效不需要判断：换站点就换整张表（铁律 #155） |
+| D241 | 12-10 | **watcher 只看 6 个输入，不看项目根** | 看根递归等于把 `public/`、`.kite/`、`.git/` 都算成输入，build 写 `public/` 会触发下一次 build。`stamp()` 同步补上 `static`/`layouts`（它原本就漏了，watcher 是唯一通知渠道）（铁律 #156） |
+| D242 | 12-10 | **页面与静态文件用不同的 `Freshness`** | 页面：`Cache-Control: no-cache` + `ETag: W/"<len>-<mtime_ns>"` → 304；静态：`no-store`（Go 的原语义，逐字节对拍不能动）。**这是对 Go 的已知偏离**：Go 的页也是 `no-store`（铁律 #157） |
+| D243 | 12-10 | **build 失败时 `forget()`，回落渲染** | 上一版“保留上一份好站点”会让作者看到自己刚改掉的旧页面。回落到渲染后他看见的是现在这份项目（与 Go 一致）；代价是一次 `Site::shared`，而那是出错路径（铁律 #158） |
+| D244 | 12-10 | **`build::perform()` 拆出不打印的入口** | `kite build` 要打印报告，服务器后台重建不能每存一次盘就吐一行。`Written{site,out,prefix,style,next_due,report}` 把“写了什么”与“怎么念出来”分开 |
+| D245 | 12-10 | **`next_due` 进重建循环** | 排期文章在 Go 侧是“每请求现算”自然出现的；一旦站点是构建产物，不同时唤醒就永远不出现。build 已算出这个时刻，只需在 `keep()` 里 `select!` 它 |
+| D246 | 12-10 | **URL → 文件由 `style` 决定，不试三种拼法** | 先写成了“三候选 + 逐个 `is_file()`”，等于每请求 3 次 `metadata`。`style` 在 build 时已知，随 `Written` 带过来，普通情况只试一个名字，且用 `open` 而不是 `metadata`（铁律 #159） |
 
 
 ---
@@ -3668,3 +3782,19 @@ ndprobe/mediaprobe 全 SAME。
     已有一半在 API 层（`/apps` 七条已搬），可以复用 `apps::install`。
 99. **`new` 的 kind 默认值未单测**（S42）：Go `new` 不带 kind 时取配置的第一个 kind，
     Rust 侧对齐了但没写单测；`doctor` 只有 `--json`/`--fix-ids` 两个开关，已全覆盖。
+100. **页面 `Cache-Control` 与 Go 不同（S45，D242，已知偏离）**：Go 的页答 `no-store`，
+     Rust 答 `no-cache` + `ETag`，于是 `If-None-Match` 能拿到 304。这是用户拍板的“页面层偏离、
+     API 层继续逐字节”。静态文件仍是 `no-store`，没有偏离。
+101. **`serve` 只从 `public/` 取页面，不取静态文件**（S44）：图片/CSS 仍走
+     `Site::static_file`（内存 `Found` 缓存），不读 `public/`。好处是静态文件那条本来已是最快
+     的路；代价是 `public/` 里的字节与服务器发出的字节在大文件上可能来自两个不同的读。
+102. **`Published.files` 上限 32MB**（S44）：超出后按键不缓存、回落读盘（仍正确，只是慢）。
+     未测：一个页超 32MB 的站会把内存吃满吗（单页上限靠 `KEPT_BYTES` 的整张表算，不是单文件）。
+103. **`static/` 里的 `.html` 会被当成页面**（S44）：如果作者手写
+     `static/posts/x/index.html`，它会与渲染出的页同名。当前 `public/` 优先，但因为 build 也是
+     “页面覆盖 static”，两边答案相同；未单独验证过。
+104. **后台重建的 `next_due` 未做端到端验证（S45）**：只验了“重建循环会 `select!` 这个时刻”
+     的代码形状，没造一个“10 秒后到期”的站看它自己出现。
+105. **`git diff --no-index --name-only` 不是差异的可靠判据**：目录对目录时它会把**所有**文件
+     列出来（S43–S45 本轮踩过，误以为 61 个文件全变）。用 `--stat` 或裸 `diff`，两者为空才是
+     SAME。

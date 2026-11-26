@@ -415,7 +415,14 @@ pub fn page(
 ) -> Response {
     match state.previews.serve(token, path) {
         Served::Missing => no_such_preview(),
-        Served::File(file) => crate::render::static_files::served(&file, method, headers),
+        Served::File(file) => crate::render::static_files::served(
+            &file,
+            method,
+            headers,
+            // A preview is a site an author is still deciding on, and is never
+            // one a browser may keep.
+            crate::render::static_files::Freshness::NoStore,
+        ),
         Served::Page { found, html } => {
             let status = match found {
                 true => StatusCode::OK,

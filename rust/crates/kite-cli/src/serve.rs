@@ -73,6 +73,12 @@ impl Serve {
             waiting.then(crate::setup::Setup::new),
         )
         .await?;
+        // The site as a build writes it, kept current while an author types.
+        // Started before the first request is answered, because a server that
+        // answers its first request by reading the whole project has answered it
+        // the slow way for no reason: the build that would have happened a
+        // moment later can happen while the socket is being bound.
+        crate::published::start(&root, &tokio::runtime::Handle::current());
         // One line, and early: whatever starts this from a test or a script has
         // to be able to find the port that was picked. The address in it is one
         // that can be dialled, not just the one that was asked to listen: an

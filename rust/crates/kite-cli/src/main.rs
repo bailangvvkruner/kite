@@ -48,6 +48,7 @@ mod previews;
 // What a package says it needs of Kite, in the version ranges a theme or a
 // plugin writes.
 mod project;
+mod published;
 mod requires;
 // Where the content has got to: the repository, and what a publish would carry.
 mod publish;

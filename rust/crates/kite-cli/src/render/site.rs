@@ -239,16 +239,16 @@ fn watch(root: &Path) {
     };
     {
         use notify::Watcher as _;
-        for folder in ["", "content", "themes", "i18n"] {
-            let path = if folder.is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(folder)
-            };
-            // A project without a themes folder of its own is a project using
-            // the built-in one, and watching a folder that is not there is not
-            // an error worth reporting.
-            let _ = watcher.watch(&path, notify::RecursiveMode::Recursive);
+        // The project itself is not watched, only the five things a site is
+        // drawn from. Watching the whole tree would make this server the
+        // reason it re-reads: a build writes `public/`, a publish writes
+        // `.git/`, and the index is kept in `.kite/` -- all of them inside the
+        // project, none of them an input. A project without a folder of its
+        // own is a project that has none of it, so a missing one is not an
+        // error worth reporting.
+        let _ = watcher.watch(&root.join("kite.yaml"), notify::RecursiveMode::NonRecursive);
+        for folder in ["content", "themes", "i18n", "static", "layouts"] {
+            let _ = watcher.watch(&root.join(folder), notify::RecursiveMode::Recursive);
         }
     }
     let _ = WATCHING.set(watcher);
@@ -275,7 +275,16 @@ fn stamp(root: &Path) -> u64 {
     };
 
     let mut paths = vec![(root.join("kite.yaml"), None)];
-    let mut folders = vec![root.join("content"), root.join("themes"), root.join("i18n")];
+    // The same five things the watcher watches, so that a change it could not
+    // report is still noticed here: a site is drawn from its configuration, its
+    // content, its themes, its strings, its `static/` and its own layouts.
+    let mut folders = vec![
+        root.join("content"),
+        root.join("themes"),
+        root.join("i18n"),
+        root.join("static"),
+        root.join("layouts"),
+    ];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
@@ -621,6 +630,12 @@ impl Site {
     /// The path the site lives under, as in `https://example.com/blog`.
     pub(crate) fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// How the site spells its pages, which is what a request needs in order to
+    /// know which one file to look for.
+    pub(crate) fn style(&self) -> Style {
+        self.style
     }
 
     /// The pages a build would write, in the order it writes them.

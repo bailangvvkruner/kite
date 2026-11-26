@@ -23,10 +23,38 @@ use axum::response::{IntoResponse, Response};
 
 /// Answers one page of the site, or the site's own 404 page.
 ///
-/// The project is read per request: a page is what the disk says now, which is
-/// the same promise the Go server makes when it watches the project, and the
-/// only way a page the studio just saved is on the site at all.
+/// The page comes from the build first: when a server has a site written to
+/// disk, a request for a page it holds is a read and a header, and nothing is
+/// drawn. A page the build has not written — a project that was never built, a
+/// server whose first rebuild has not finished, an address nothing is
+/// published at — is drawn from the project, which is the slower path and the
+/// reason the faster one is allowed to be trusted.
 pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Response {
+    if let Some(response) = published_page(root, path, method, headers) {
+        return response;
+    }
+    render_page(root, path, method, headers)
+}
+
+/// The page a build wrote, when one is there for this address.
+pub fn published_page(
+    root: &Path,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let published = crate::published::of(root)?;
+    let opened = crate::published::page_file(&published, path)?;
+    Some(static_files::served(
+        &opened,
+        method,
+        headers,
+        static_files::Freshness::ByName,
+    ))
+}
+
+/// One page of the site, drawn from the project as the disk holds it now.
+fn render_page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Response {
     let site = match site::Site::shared(root) {
         Ok(site) => site,
         // A project whose `kite.yaml` will not parse is not served as a site;
@@ -49,7 +77,12 @@ pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Re
         if site.within(path).is_some() {
             // Then the files a build would copy.
             if let Some(file) = site.static_file(path) {
-                return static_files::served(&file, method, headers);
+                return static_files::served(
+                    &file,
+                    method,
+                    headers,
+                    static_files::Freshness::NoStore,
+                );
             }
         } else if path == "/" {
             // A site published under a path is served under it too, so a link

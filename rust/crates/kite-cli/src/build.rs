@@ -62,7 +62,7 @@ pub struct Build {
 
 /// What a build did, in the shape both a reader and a deploy are given it.
 #[derive(Debug, Default, Serialize)]
-struct Report {
+pub(crate) struct Report {
     targets: usize,
     rendered: usize,
     skipped: usize,
@@ -81,6 +81,18 @@ struct Report {
     /// What in a site that built would still trip up its readers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+}
+
+impl Report {
+    /// How a server says a rebuild went, in one line.
+    ///
+    /// The count is the one a build reports, because it is the one that says
+    /// whether anything was written at all: a save that changed nothing but a
+    /// trailing newline still rebuilds, and a reader who is told the number can
+    /// see that for themselves.
+    pub(crate) fn line(&self) -> String {
+        format!("{} file(s) in {}", self.files, self.took)
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -102,10 +114,49 @@ fn build(cmd: &Build, json: bool) -> anyhow::Result<ExitCode> {
     // build started from `content/posts` renders the same site as one started
     // at the top.
     let root = crate::project::find_root(&std::env::current_dir()?)?;
-    let site = Site::open_for_build(&root, cmd.drafts)?;
     // Said before the build starts, not after: the note is about which Kite
     // would deploy this site, which is worth knowing while the build runs.
     pin_notice(&root);
+    let written = perform(&root, cmd.output.as_deref().map(Path::new), cmd.drafts)?;
+    present(written, cmd.verify, json)
+}
+
+/// What one build wrote, and the project it read to write it.
+///
+/// The site is carried rather than dropped because `--verify` draws it a second
+/// time, and because a server that rebuilds in the background has to be told
+/// the same two things a reader of the report is: where the site went, and what
+/// path it is published under.
+pub(crate) struct Written {
+    /// The project, read once.
+    pub site: Site,
+    /// The directory the site was published to, absolute.
+    pub out: PathBuf,
+    /// The path the site is published under, as in `/blog`; empty at a host's
+    /// own root.
+    pub prefix: String,
+    /// What was written, in the shape both a reader and a deploy are given it.
+    pub report: Report,
+    /// How the site spells its pages, which is what a request needs in order to
+    /// know which one file to look for.
+    pub style: crate::url::Style,
+    /// When a scheduled page falls due, if one does.
+    ///
+    /// A site is built once, and a page dated later is not in it. What keeps the
+    /// site from being frozen at that moment is this: the build knows when the
+    /// next page becomes public, and whoever keeps the site current can wait
+    /// until then rather than until somebody happens to save a file.
+    pub next_due: Option<i64>,
+}
+
+/// Builds the project at `root` and says what it wrote.
+///
+/// Nothing is printed: this is what a server calls to rebuild a site the author
+/// just changed, and a build report per save would be noise in a terminal that
+/// is meant to be showing the server. The one-line summary a server does want is
+/// on the report.
+pub(crate) fn perform(root: &Path, output: Option<&Path>, drafts: bool) -> anyhow::Result<Written> {
+    let site = Site::open_for_build(root, drafts)?;
     // A build refuses a project it cannot fully see: publishing a site with
     // half its content missing says nothing about the half that is gone.
     let problems = site.problems();
@@ -113,49 +164,57 @@ fn build(cmd: &Build, json: bool) -> anyhow::Result<ExitCode> {
         anyhow::bail!("{}", problems.join("\n"));
     }
 
-    let out = match &cmd.output {
-        Some(written) => PathBuf::from(written),
+    let out = match output {
+        Some(written) => written.to_path_buf(),
         None => root.join(&site.config().build.output),
     };
-    check_out_dir(&root, &out, &site)?;
+    check_out_dir(root, &out, &site)?;
 
     let started = Instant::now();
     let mut staging = Staging::begin(&out)?;
-    match render(&site, &mut staging) {
-        Ok(stats) => {
-            // Read before the staging directory stops being one: what the
-            // report counts is the files of the build that wrote them.
-            let files = staging.files().len();
-            staging.commit()?;
-            let report = Report {
-                targets: stats.targets,
-                rendered: stats.rendered,
-                skipped: stats.skipped,
-                extra: stats.extra,
-                files,
-                output: out.to_string_lossy().into_owned(),
-                took: duration(started.elapsed().as_nanos()),
-                next_due: stats
-                    .next_due
-                    .map(|at| {
-                        crate::render::time::instant(at)
-                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                    })
-                    .unwrap_or_default(),
-                warnings: warnings(&site),
-                ..Report::default()
-            };
-            // Only a build that wrote its output is remembered as having
-            // written it: the record is what lets the next build replace this
-            // directory without asking whether it is Kite's to replace.
-            let _ = record_output(&root, &out);
-            present(report, cmd.verify, &site, &out, json)
-        }
+    let stats = match render(&site, &mut staging) {
+        Ok(stats) => stats,
         Err(err) => {
             let _ = staging.discard();
-            Err(err)
+            return Err(err);
         }
-    }
+    };
+    // Read before the staging directory stops being one: what the report
+    // counts is the files of the build that wrote them.
+    let files = staging.files().len();
+    staging.commit()?;
+    let report = Report {
+        targets: stats.targets,
+        rendered: stats.rendered,
+        skipped: stats.skipped,
+        extra: stats.extra,
+        files,
+        output: out.to_string_lossy().into_owned(),
+        took: duration(started.elapsed().as_nanos()),
+        next_due: stats
+            .next_due
+            .map(|at| {
+                crate::render::time::instant(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            })
+            .unwrap_or_default(),
+        warnings: warnings(&site),
+        ..Report::default()
+    };
+    let next_due = stats.next_due;
+    // Only a build that wrote its output is remembered as having written it:
+    // the record is what lets the next build replace this directory without
+    // asking whether it is Kite's to replace.
+    let _ = record_output(root, &out);
+    let prefix = site.prefix().to_owned();
+    let style = site.style();
+    Ok(Written {
+        site,
+        out,
+        prefix,
+        style,
+        next_due,
+        report,
+    })
 }
 
 /// Writes every file of the site, and says what was written.
@@ -298,19 +357,14 @@ fn media(site: &Site) -> anyhow::Result<BTreeMap<String, String>> {
 
 /// Reports a build, and runs it again when `--verify` asked for proof that it
 /// is reproducible.
-fn present(
-    mut report: Report,
-    verify: bool,
-    site: &Site,
-    out: &Path,
-    json: bool,
-) -> anyhow::Result<ExitCode> {
+fn present(mut written: Written, verify: bool, json: bool) -> anyhow::Result<ExitCode> {
     if verify {
-        let (diverged, scratch) = verify_build(site, out)?;
-        report.verified = true;
-        report.diverged = diverged;
+        let (diverged, scratch) = verify_build(&written.site, &written.out)?;
+        written.report.verified = true;
+        written.report.diverged = diverged;
         let _ = std::fs::remove_dir_all(scratch);
     }
+    let report = &written.report;
 
     if json {
         // Go's encoder writes two spaces a level and escapes the three
@@ -318,7 +372,7 @@ fn present(
         // makes its output and this one the same bytes. Those characters
         // cannot appear in JSON outside a string, so the escaping is safe to
         // do to the whole document.
-        let text = serde_json::to_string_pretty(&report)?;
+        let text = serde_json::to_string_pretty(report)?;
         println!(
             "{}",
             text.replace('&', "\\u0026")
@@ -326,7 +380,7 @@ fn present(
                 .replace('>', "\\u003e")
         );
     } else {
-        print_build(&report);
+        print_build(report);
         for warning in &report.warnings {
             eprintln!("warning: {warning}");
         }

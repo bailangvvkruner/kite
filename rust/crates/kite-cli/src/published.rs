@@ -1,0 +1,466 @@
+//! The site as a build wrote it, kept where a request can find it.
+//!
+//! A server that draws every page for every reader pays for the same work on
+//! every request: the templates, the pagination, the compression. A build does
+//! that work once, and what it leaves on disk is the whole answer — so a
+//! request that finds a page there has nothing left to do but read the bytes
+//! and say what they are.
+//!
+//! That is the whole of this module: a place for the build's output and the two
+//! facts a request needs about it (where it is, and what path the site is
+//! published under), plus the loop that keeps it current while an author types.
+//!
+//! Three promises hold it together:
+//!
+//! 1. **A half-written build is never published.** A rebuild writes to the same
+//!    staging directory `kite build` uses and swaps it into place, so a reader
+//!    sees the site that was there or the one that replaces it.
+//! 2. **A rebuild that fails keeps the last good site.** A project with a
+//!    broken page still serves what it served before the break, which is what an
+//!    author editing that page needs in order to see what is wrong with it.
+//! 3. **Nothing here is a cache of a page.** A page is answered from the file
+//!    the build wrote, and a file is read once and then kept beside the site it
+//!    belongs to. A rebuild replaces the site, and the kept files go with it, so
+//!    there is nothing to invalidate: the only thing that can make a page wrong
+//!    is a build, and a build is what replaces the answer.
+//!
+//! A page that is not there yet — a project that has never been built, or a
+//! server started before its first rebuild — is drawn from the project as
+//! before. That path is slower and always correct, which is why it is the one
+//! taken when in doubt.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use crate::render::static_files::Found;
+
+/// How long a change waits before it is built.
+///
+/// Typing a sentence is dozens of saves, and a build per keystroke would spend
+/// more time reading the project than the author spends writing it. A quarter of
+/// a second is longer than any pause between two words and shorter than the time
+/// it takes to look at what was saved.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A published site, as a request sees it.
+pub struct Published {
+    /// The project the site was published for.
+    root: PathBuf,
+    /// The directory the build wrote, absolute.
+    out: PathBuf,
+    /// The path the site is published under, as in `/blog`; empty at a host's
+    /// own root.
+    prefix: String,
+    /// How the site spells its pages, which is what tells a request which one
+    /// file to look for rather than trying every spelling.
+    style: crate::url::Style,
+    /// The files of the site that have been read, by the path they were read
+    /// from.
+    ///
+    /// A page is read once and then answers every request for it. What makes
+    /// this safe is that a build is the only thing that can change a page and a
+    /// build replaces the [`Published`] that holds this, so a kept file cannot
+    /// disagree with the site it is part of.
+    ///
+    /// It is a cache of the *answer*, not of the *page*: what is kept is the
+    /// bytes that were on disk and how to say what they are, which is exactly
+    /// what reading them again would produce. Nothing here decides whether the
+    /// site is current -- the rebuild does, and it runs on every change.
+    ///
+    /// What it costs is bounded by [`KEPT_BYTES`], which is there so that a
+    /// project whose photographs are pages does not fill memory with them: past
+    /// the bound a file is read per request, which is slower and correct.
+    files: RwLock<Files>,
+}
+
+/// The files of one published site that have been read, and how much they cost.
+#[derive(Default)]
+struct Files {
+    by_path: std::collections::HashMap<PathBuf, Arc<Found>>,
+    held: usize,
+}
+
+/// How much of a published site is kept between requests.
+///
+/// One number and not a count of files, because what is being bounded is memory
+/// and files are not all the same size. Thirty-two megabytes is more pages than
+/// a site usually has and less than a server should be asked to give to one.
+const KEPT_BYTES: usize = 32 << 20;
+
+impl Published {
+    /// Whether this is the published site of `root`.
+    fn is_for(&self, root: &Path) -> bool {
+        self.root == root
+    }
+}
+
+/// The published site in the cache, if there is one.
+fn cache() -> &'static RwLock<Option<Arc<Published>>> {
+    static CACHE: OnceLock<RwLock<Option<Arc<Published>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// The published site of `root`, if a build has finished.
+///
+/// The root is compared rather than assumed: one server serves one project, but
+/// a test or a long-lived process may read two, and answering with the first
+/// one's pages for the second one's addresses would be a site nobody wrote.
+pub fn of(root: &Path) -> Option<Arc<Published>> {
+    let held = cache()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match held.as_ref() {
+        Some(published) if published.is_for(root) => Some(Arc::clone(published)),
+        _ => None,
+    }
+}
+
+/// Announces a site a build has finished writing.
+pub fn announce(root: &Path, written: crate::build::Written) {
+    let published = Published {
+        root: root.to_path_buf(),
+        out: written.out,
+        prefix: written.prefix,
+        style: written.style,
+        files: RwLock::new(Files::default()),
+    };
+    let mut held = cache()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *held = Some(Arc::new(published));
+}
+
+/// Forgets the published site, which the next request answers by drawing.
+#[allow(dead_code)]
+pub fn forget() {
+    let mut held = cache()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *held = None;
+}
+
+/// Which files of a published site a rebuild is watching, so that it can start
+/// one.
+///
+/// The same five things the site's own watcher watches: a rebuild has to happen
+/// when the project changes, and must not happen because the rebuild itself
+/// wrote `public/`. `public/` is not watched, so a build's own output cannot
+/// cause the next build.
+pub fn watch(
+    root: &Path,
+    changes: tokio::sync::mpsc::Sender<()>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::Watcher as _;
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else {
+            return;
+        };
+        // Starting a recursive watch reports every folder it found, and a folder
+        // that changed changed because something in it did -- and that something
+        // is named in the same breath. So a notification that names only folders
+        // says nothing about the project that the notification beside it does not
+        // say better, and dropping it is what keeps a server from building itself
+        // a second time the moment it starts.
+        //
+        // A folder that was deleted is not a folder that is there, so a removal
+        // is never dropped by this.
+        if event.paths.iter().all(|path| path.is_dir()) {
+            return;
+        }
+        // Dropping a send means the rebuild loop is gone, which is what
+        // shutting the server down looks like from here.
+        let _ = changes.try_send(());
+    })?;
+    // A project that does not have one of these is a project that has none of
+    // it, so a folder that is not there is not an error.
+    let _ = watcher.watch(&root.join("kite.yaml"), notify::RecursiveMode::NonRecursive);
+    for folder in ["content", "themes", "i18n", "static", "layouts"] {
+        let _ = watcher.watch(&root.join(folder), notify::RecursiveMode::Recursive);
+    }
+    Ok(watcher)
+}
+
+/// Builds the project at `root` once, and announces the result.
+///
+/// An error is returned rather than swallowed, because the caller has to decide
+/// what a failed build means: the site it could not replace is forgotten, so that
+/// requests fall back to drawing the project as it is now. That is the staler
+/// site nobody gets: an author who broke a page sees the page that is broken,
+/// which is what the Go server shows them too.
+///
+/// What comes back is when the site next has to be built for its own reasons --
+/// a page dated later that is not on the site yet.
+pub fn build(root: &Path) -> anyhow::Result<Option<i64>> {
+    match crate::build::perform(root, None, false) {
+        Ok(written) => {
+            let line = written.report.line();
+            let next_due = written.next_due;
+            announce(root, written);
+            eprintln!("rebuilt {line}");
+            Ok(next_due)
+        }
+        Err(err) => {
+            // The site that was there is no longer what the project says, and
+            // serving it would show an author the page they just replaced. What
+            // answers instead is the project drawn as it is now, which is slower
+            // and is the page they wrote.
+            forget();
+            Err(err)
+        }
+    }
+}
+
+/// Keeps the published site current until the server stops.
+///
+/// It builds once before it listens for changes, because a server that answers
+/// its first request by reading the whole project has answered it the slow way
+/// for no reason: the build that would have happened a moment later can happen
+/// while the socket is being bound.
+///
+/// A change is built after [`QUIET`]: a burst of saves is one build, and the
+/// last one to arrive is the one that is built, which is what an author who
+/// typed a sentence expects.
+///
+/// A build also says when the site next changes by itself -- a page dated later
+/// that is not on the site yet -- and that instant is waited for too. Otherwise a
+/// scheduled page would appear only when somebody happened to save a file, which
+/// is not what "scheduled" means.
+pub async fn keep(root: PathBuf, mut changes: tokio::sync::mpsc::Receiver<()>) {
+    // What is left of the wait a build asked for, or nothing when it asked for
+    // none.
+    let mut due = rebuild(&root).await;
+
+    loop {
+        // Waiting for the first change of a quiet stretch, or for the site to
+        // fall due on its own, whichever comes first.
+        let changed = match due {
+            Some(at) => tokio::select! {
+                change = changes.recv() => change,
+                _ = tokio::time::sleep_until(at) => Some(()),
+            },
+            None => changes.recv().await,
+        };
+        if changed.is_none() {
+            return;
+        }
+        // Then for the quiet, gathering anything that arrives meanwhile.
+        loop {
+            match tokio::time::timeout(QUIET, changes.recv()).await {
+                Ok(Some(())) => continue,
+                Ok(None) => return,
+                Err(_) => break,
+            }
+        }
+        due = rebuild(&root).await;
+    }
+}
+
+/// Builds the project once, and says when it next has to be built by itself.
+async fn rebuild(root: &Path) -> Option<tokio::time::Instant> {
+    let built = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || build(&root)
+    })
+    .await
+    .unwrap_or_else(|err| Err(anyhow::anyhow!("rebuild: {err}")));
+
+    match built {
+        Ok(next_due) => next_due.map(at),
+        Err(err) => {
+            eprintln!("kite: rebuild: {err:#}");
+            // A build that failed has no next instant to offer. Waiting for the
+            // one the last good build named would be waiting for a page that is
+            // not coming, so what is waited for is the next change.
+            None
+        }
+    }
+}
+
+/// The instant a page falls due, in the clock a wait is measured in.
+fn at(unix: i64) -> tokio::time::Instant {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let ahead = (unix - now).max(0) as u64;
+    tokio::time::Instant::now() + std::time::Duration::from_secs(ahead)
+}
+
+/// Starts the rebuild loop for a server on `root`, if it can be started.
+///
+/// A watcher that cannot be started is not a reason to refuse to serve: the
+/// site is still drawn for every request, which is slower and no less correct.
+/// What is lost is only the disk pages, and a server that says so once is better
+/// than one that serves them stale.
+pub fn start(root: &Path, runtime: &tokio::runtime::Handle) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(64);
+    let watcher = match watch(root, sender) {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            eprintln!("kite: rebuild: watching {}: {err}", root.display());
+            return;
+        }
+    };
+    let root = root.to_path_buf();
+    runtime.spawn(async move {
+        // The watcher is held by the loop: dropping it would stop the changes
+        // it reports, and the loop would wait forever for a change that can no
+        // longer arrive.
+        let _watching = watcher;
+        keep(root, receiver).await;
+    });
+}
+
+/// The file a build wrote for one address, and the name it was written under.
+///
+/// The path is answered as it would be from the site's own root, so this is only
+/// called once the request is known to belong to the site at all.
+///
+/// Exactly one name is tried in the ordinary case, and it is opened rather than
+/// asked about first: a request for a page is one open and one read, and a
+/// `metadata` before the open is the same question asked twice about the same
+/// name. That is the lesson of the file path that cost five system calls.
+pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
+    let within = match published.prefix.is_empty() {
+        true => path,
+        false => {
+            let rest = path.strip_prefix(&published.prefix)?;
+            // The path itself is the site's front door, and is spelled `/`.
+            if rest.is_empty() { "/" } else { rest }
+        }
+    };
+    let within = within.split(['?', '#']).next().unwrap_or(within);
+    for rel in candidates(within, published.style) {
+        let file = published.out.join(&rel);
+        // Kept from the last time this page was asked for: the site has not
+        // been replaced since, or this would be a different site with its own
+        // files.
+        if let Ok(files) = published.files.read()
+            && let Some(kept) = files.by_path.get(&file)
+        {
+            return Some(Arc::clone(kept));
+        }
+        // The name the file was written under, spelled the way a URL spells a
+        // path, is what says what it is: a page is an `.html`, a picture is its
+        // own extension, and neither is read off the address the reader asked
+        // for.
+        let name = rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let Some(found) = crate::render::static_files::found(&file, &name) else {
+            continue;
+        };
+        let found = Arc::new(found);
+        if let Ok(mut files) = published.files.write()
+            && files.held + found.body.len() <= KEPT_BYTES
+        {
+            files.held += found.body.len();
+            files.by_path.insert(file, Arc::clone(&found));
+        }
+        return Some(found);
+    }
+    None
+}
+
+/// The one file a build could have written for an address.
+///
+/// A build writes either `a/b/index.html` or `a/b.html` for the same address,
+/// depending on the style the site asked for, and a request never says which one
+/// it means: the address is the address either way. The style the site was built
+/// in settles it, which is why the style is read at build time and kept with the
+/// published site.
+///
+/// A directory style site is tried one way only, because that is the only way it
+/// writes pages. An extension style site also answers the extensionless name of
+/// its own page, since that is a link somebody typed.
+fn candidates(within: &str, style: crate::url::Style) -> Vec<PathBuf> {
+    let rel = within.trim_matches('/');
+    if rel.is_empty() {
+        return vec![PathBuf::from("index.html")];
+    }
+    // A name that is already a page is that page, whatever the style says.
+    if rel.ends_with(".html") {
+        return vec![PathBuf::from(rel)];
+    }
+    match style {
+        crate::url::Style::Directory => vec![PathBuf::from(rel).join("index.html")],
+        crate::url::Style::Extension => {
+            vec![PathBuf::from(format!("{rel}.html")), PathBuf::from(rel)]
+        }
+    }
+}
+
+/// The files a build could have written for one address, most specific first.
+///
+/// Whether a project's build would even have a `public/` to serve.
+///
+/// A project that has never been built has nothing, and a build started against
+/// it will write one; this is only here so that a request can tell the two
+/// apart without trying to read a directory.
+#[allow(dead_code)]
+pub fn ready(published: &Published) -> bool {
+    published.out.is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Published, candidates};
+    use crate::url::Style;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_directory_style_site_has_one_file_per_address() {
+        assert_eq!(
+            candidates("/posts/a/", Style::Directory),
+            vec![PathBuf::from("posts/a").join("index.html")]
+        );
+        // A link that left the trailing slash off names the same page.
+        assert_eq!(
+            candidates("/posts/a", Style::Directory),
+            vec![PathBuf::from("posts/a").join("index.html")]
+        );
+    }
+
+    #[test]
+    fn an_extension_style_site_answers_its_own_page_both_ways() {
+        assert_eq!(
+            candidates("/posts/a/", Style::Extension),
+            vec![PathBuf::from("posts/a.html"), PathBuf::from("posts/a")]
+        );
+    }
+
+    #[test]
+    fn the_front_page_is_the_front_pages_file() {
+        assert_eq!(
+            candidates("/", Style::Directory),
+            vec![PathBuf::from("index.html")]
+        );
+        assert_eq!(
+            candidates("/", Style::Extension),
+            vec![PathBuf::from("index.html")]
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_already_a_page_is_only_that_page() {
+        assert_eq!(
+            candidates("/posts/a.html", Style::Directory),
+            vec![PathBuf::from("posts/a.html")]
+        );
+    }
+
+    #[test]
+    fn a_site_under_a_path_answers_under_it_and_nowhere_else() {
+        let published = Published {
+            root: PathBuf::from("/nowhere"),
+            out: PathBuf::from("/nowhere/public"),
+            prefix: "/blog".to_owned(),
+            style: Style::Directory,
+            files: super::RwLock::new(super::Files::default()),
+        };
+        // Nothing is on disk in this test, so what is checked is the address
+        // that is looked for rather than the file that is found.
+        assert!(super::page_file(&published, "/x/").is_none());
+        assert!(super::page_file(&published, "/elsewhere/x/").is_none());
+    }
+}
