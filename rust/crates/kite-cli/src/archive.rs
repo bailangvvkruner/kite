@@ -112,6 +112,169 @@ pub fn ignored(name: &str) -> bool {
     archived(name).is_empty()
 }
 
+/// The instant every file of a packed archive carries.
+///
+/// A zip header holds an mtime, and a packer that wrote the clock would make
+/// the same files pack to different bytes every time -- so a checksum could
+/// never name a version, and a release could never be compared with the archive
+/// it was built from. This is the instant Go's packer writes.
+const PACKED_AT: (u16, u16) = (0x2821, 0x0000); // 2000-01-01 00:00:00, in MS-DOS's form
+
+/// Writes a theme or a plugin as the zip archive a release carries: its files,
+/// named with forward slashes, under one folder called `top`, in name order.
+///
+/// The same files always pack to the same bytes, because nothing about the
+/// packing depends on when it happened: the names are sorted, every entry
+/// carries the same instant, every entry is deflated the same way, and the
+/// container's own fields hold what the entries turned out to be rather than
+/// what a word was reserved for.
+///
+/// The container is written here rather than through a zip crate because the
+/// reader above is written here too, and one pair that agrees with the Go side
+/// byte for byte is a stronger claim than two crates that agree with each other.
+pub fn pack(top: &str, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    // The one extra field a Go-packed entry carries: the modification time as a
+    // Unix timestamp, which the archive's own 16-bit field cannot hold past
+    // 2107 and does not carry a zone for. Its tag is 0x5455, and it holds one
+    // flag byte and one 32-bit time.
+    let mut extra = vec![0x55u8, 0x54];
+    put16(&mut extra, 5); // the field's own length
+    extra.push(0x01); // the time is here, not only in a central record
+    put32(&mut extra, 946_684_800); // 2000-01-01T00:00:00Z, in seconds
+
+    // What each entry's central record has to say, kept as it is written: the
+    // central directory repeats the local header's fields, and writing them
+    // twice from two places is how they come to disagree.
+    struct Central {
+        name: Vec<u8>,
+        crc: u32,
+        method: u16,
+        compressed: u32,
+        uncompressed: u32,
+        offset: u32,
+    }
+    let mut central = Vec::with_capacity(files.len());
+
+    for (name, data) in files {
+        let full = format!("{top}/{name}");
+        let name_bytes = full.as_bytes();
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let deflated = deflate(data);
+        // A file that deflates to more than it weighs is stored instead: the
+        // reader accepts both, and a package of one-line files should not be
+        // bigger than the files.
+        let (method, body) = match deflated.len() < data.len() {
+            true => (8u16, deflated),
+            false => (0u16, data.clone()),
+        };
+
+        // The sizes and the checksum are not in the header but after the body,
+        // which is what a streaming packer writes: it cannot know them until the
+        // bytes have gone through the deflater. Bit 3 of the flags says so.
+        put32(&mut out, 0x0403_4b50); // local file header
+        put16(&mut out, 20); // version needed to extract: 2.0
+        put16(&mut out, 0x0008); // flags: the sizes follow the body
+        put16(&mut out, method);
+        put16(&mut out, PACKED_AT.1); // time
+        put16(&mut out, PACKED_AT.0); // date
+        put32(&mut out, 0); // crc, to come
+        put32(&mut out, 0); // compressed size, to come
+        put32(&mut out, 0); // uncompressed size, to come
+        put16(&mut out, name_bytes.len() as u16);
+        put16(&mut out, extra.len() as u16);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&extra);
+        out.extend_from_slice(&body);
+
+        // The descriptor that carries what the header left out: its own
+        // signature, then the same three fields.
+        put32(&mut out, 0x0807_4b50);
+        put32(&mut out, crc);
+        put32(&mut out, body.len() as u32);
+        put32(&mut out, data.len() as u32);
+
+        central.push(Central {
+            name: name_bytes.to_vec(),
+            crc,
+            method,
+            compressed: body.len() as u32,
+            uncompressed: data.len() as u32,
+            offset,
+        });
+    }
+
+    let start = out.len() as u32;
+    for one in &central {
+        put32(&mut out, 0x0201_4b50); // central directory header
+        put16(&mut out, 20); // version made by: 2.0, MS-DOS
+        put16(&mut out, 20); // version needed to extract
+        put16(&mut out, 0); // flags
+        put16(&mut out, one.method);
+        put16(&mut out, PACKED_AT.1);
+        put16(&mut out, PACKED_AT.0);
+        put32(&mut out, one.crc);
+        put32(&mut out, one.compressed);
+        put32(&mut out, one.uncompressed);
+        put16(&mut out, one.name.len() as u16);
+        put16(&mut out, extra.len() as u16);
+        put16(&mut out, 0); // comment length
+        put16(&mut out, 0); // disk number
+        put16(&mut out, 0); // internal attributes
+        // The mode a packer of the Go side gives every entry: a plain file,
+        // readable by anyone.
+        put32(&mut out, 0o100_644 << 16);
+        put32(&mut out, one.offset);
+        out.extend_from_slice(&one.name);
+        out.extend_from_slice(&extra);
+    }
+    let size = out.len() as u32 - start;
+
+    put32(&mut out, 0x0605_4b50); // end of central directory
+    put16(&mut out, 0); // disk number
+    put16(&mut out, 0); // disk with the central directory
+    put16(&mut out, central.len() as u16);
+    put16(&mut out, central.len() as u16);
+    put32(&mut out, size);
+    put32(&mut out, start);
+    put16(&mut out, 0); // comment length
+    Ok(out)
+}
+
+fn put16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Deflates bytes the way a zip entry holds them: raw deflate, no wrapper.
+fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut writer = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    match std::io::Write::write_all(&mut writer, data) {
+        Ok(()) => writer.finish().unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The CRC a zip entry carries: the same polynomial the reader checks against.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let carry = crc & 1 != 0;
+            crc >>= 1;
+            if carry {
+                crc ^= 0xedb8_8320;
+            }
+        }
+    }
+    !crc
+}
+
 /// The name of a file in an archive with forward slashes, or nothing when it is
 /// one of the things a computer adds on its own.
 fn archived(name: &str) -> String {
@@ -540,5 +703,42 @@ mod tests {
 
         let files = unpack(&out, "theme", "theme.yaml", 1 << 20, 10).expect("reads");
         assert_eq!(files["theme.yaml"], body);
+    }
+
+    #[test]
+    fn what_is_packed_unpacks_to_the_same_files() {
+        let mut files = BTreeMap::new();
+        files.insert("theme.yaml".to_owned(), b"name: paper\n".to_vec());
+        // One file long enough to deflate and one too short to gain from it, so
+        // that both the stored and the deflated entries are read back.
+        files.insert(
+            "layouts/baseof.html".to_owned(),
+            b"<html></html>\n".repeat(50),
+        );
+        files.insert("static/a.css".to_owned(), b"a{}".to_vec());
+
+        let archive = pack("paper", &files).expect("packs");
+        let back = unpack(&archive, "theme", "theme.yaml", 1 << 20, 10).expect("unpacks");
+        assert_eq!(back, files);
+    }
+
+    #[test]
+    fn the_same_files_always_pack_to_the_same_bytes() {
+        // A release's checksum names a version, which it can only do if the same
+        // files pack to the same bytes: no clock and no file system order may
+        // reach the archive.
+        let files: BTreeMap<String, Vec<u8>> = [
+            ("b.txt".to_owned(), b"second\n".to_vec()),
+            ("a.txt".to_owned(), b"first\n".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let once = pack("paper", &files).expect("packs");
+        let again = pack("paper", &files).expect("packs");
+        assert_eq!(once, again);
+
+        // And the order the files were handed over in is not part of it.
+        let reversed: BTreeMap<String, Vec<u8>> = files.into_iter().rev().collect();
+        assert_eq!(pack("paper", &reversed).expect("packs"), once);
     }
 }

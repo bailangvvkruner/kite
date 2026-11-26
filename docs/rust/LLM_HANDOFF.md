@@ -20,8 +20,8 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.48（S53）与 §7。
-> 一句话现状（S53 结束，2026-12-19）：**从空文件夹到发布，一条 Rust 的路已经不缺环节**。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.50（S55）与 §7。
+> 一句话现状（S55 结束，2026-12-19）：**从空文件夹到发布、再到打自己的主题和插件，一条 Rust 的路已经不缺环节**。
 > `--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
 > `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`/api/v1/openapi.json`（§7-82）、
 > `serveMade`（模板生成图）、插件 assets 根、用户插件 hooks。读取面十六条（`/setup` `/site` `/auth/session` `/account`
@@ -38,9 +38,9 @@
 > **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，表单填完就地写项目，
 > 产物与 Go 逐字节相同，建完同进程接着服务真站；
 > 性能 **14 胜 0 负**（文章页 c=64 33,182 rps vs Go 853）；
-> CLI 已搬 **`version` / `build` / `serve` / `run` / `new` / `init` / `doctor` 七条**，剩 ~12 条；
-> e2e 全量 **20 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：`kite serve` 的 flag 面（§7-115/116）搬完之后，`serve` 可以整体换成 Rust 二进制。
+> CLI 已搬 **`version` / `build` / `serve` / `run` / `new` / `init` / `doctor` 七条 + `theme`/`plugin` 的 `new`/`pack` 四条**，剩 ~12 条；
+> e2e 全量 **20 passed / 1 failed**（唯一那条是 `github.spec.ts` 的 OAuth 链接，§7-119）；
+> 下一步：`theme`/`plugin` 剩下的子命令（list/add/remove/use/verify），再往下是其余 CLI。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -51,7 +51,7 @@
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
-| R7 CLI | **进行中** | `version`/`build`/`serve`/`new`/`doctor` 已搬，剩 ~17 条 |
+| R7 CLI | **进行中** | `version`/`build`/`serve`/`run`/`new`/`init`/`doctor` + `theme`/`plugin` 的 `new`/`pack` 已搬，剩 ~12 条 |
 | R8–R9 | 未开始 | |
 
 ---
@@ -690,6 +690,24 @@ go test -count=1 -run Parity -v ./internal/cli/
 202. **[S54] 对拍脚本两边给一样的 flag 值**：`reload-off` 用例一开始只给 Go 传
     `--live-reload=false`、Rust 传空数组，而 Rust 刚好也默认 true 了，于是出现
     “go 56817 vs rs 59745”这种方向相反的 DIFF。**差异报告的方向是线索，不是答案。**
+203. **[S55] 压缩后的字节不是约定，解开之后拿到什么才是**：同一个目录，Go 的
+    `compress/flate` 和 `flate2`（miniz_oxide）打出 3696 vs 3343 字节，第一处差异
+    就在第一个条目的体（头部 56 字节全同）。zip 规定了字节怎么解，没规定字节怎么
+    产生。所以对拍不是比归档的 sha256，而是**两边互相解对方的包**（Rust→Go 的
+    `archive.Unpack`、Go→Rust 的 `unpack`，8 个文件逐个字节相同）。
+    **判断一个格式是不是约定，看它有没有余地。**
+204. **[S55] 一个不确定的打包，索引就对不上**：Go 的 `packedAt` 是常量
+    `2000-01-01T00:00:00Z`，注释里写得很清楚——同文件同字节，sha256 才能命名一个
+    版本。Rust 侧也必须写死，并且**不依赖任何顺序**：文件名排序 × 目录递归排序 ×
+    常量时间。一条单测钉三件事：两次打包字节相同、倒序插的同一个 map 也相同。
+205. **[S55] 文件名是比文件内容更硬的约定**：`theme new` 的 starter 里我把
+    Go 的 `layouts/baseof.html` 写成了 `base.html`，内容一字不差。渲染器是按**名字**
+    找模板的，所以这一处错比任何一处内容错都严重。**搬一个 starter，先对文件清单，
+    再对内容。**
+206. **[S55] 一个名字不是同一个语义**：`theme new` 的非法名字文案我第一版写成
+    “use lowercase letters, …”，因为那个名字复用了 `kind::valid_theme_name`（它确实
+    要求小写，那是项目配置的规则）。`theme new` 接受的目录名不限大小写。
+    对拍抓到两条红。**复用校验函数之前，先确认两处要的是同一个东西。**
 
 ---
 
@@ -4228,6 +4246,143 @@ KITE_BIN=<rust release>/kite.exe   # 不经 --impl，没有 Go 外壳
 
 ---
 
+### 5.50 S55：`theme`/`plugin` —— “包”是一个约定，压缩字节不是
+
+S54 结束时纯血 e2e 18/21，红的两条是 `apps.spec.ts`。它们在 Go 下 2/2 绿，用的
+只有四条命令：
+
+```
+kite theme  new <name>        kite theme  pack <dir> --output <zip>
+kite plugin new <id>          kite plugin pack <dir> --output <zip>
+```
+
+所以这一轮的目标不是“把 theme 命令搬全”，而是**把包这个约定钉住**：一个作者
+在两边敲同一条命令，得到的目录一样；两边打出的包，另一边装得上。
+
+#### 第一步：pack 是写一个 zip，而不是引一个库
+
+Rust 侧读 zip 是手写的（`archive.rs` 的 `unpack`：找中央目录、走它、用 `flate2`
+解压，刻意不信任任何声明）。写也照这个做法写：
+
+* 局部头 → 体 → **data descriptor**（flags 位 3），因为流式打包在吐出字节之前
+  不知道大小和 CRC；
+* 每条带一个 `0x5455` 扩展时间戳（Unix 秒），因为 zip 自己的 16 位日期到 2107
+  年就溢出，而且不带时区；
+* 中央目录逐条重复同样的字段，偏移量从本地头起算。
+
+**为什么手写而不是引 `zip` crate**：读的是自己写的，写的也是自己写的，一个
+“互相同意”的对比，比两个 crate “彼此同意”更强——后者只证明了两个 crate 一致，
+而这里要证明的是**和 Go 的包能互换**。
+
+#### 第二步：一个不确定的打包不是打包
+
+Go 的 `archive.pack.go` 里有一句注释：`packedAt` 是**每一个条目**都带的同一个
+时刻，`2000-01-01T00:00:00Z`，“so that the same files always pack to the same
+bytes and a checksum names a version”。
+
+这句话是约定的一半：**索引按 sha256 认一个版本**（`apps.spec.ts` 自己算
+`sha256(data)` 塞进假索引）。一个把时钟写进包里的打包器，每次打出来的 sha256 都
+不一样，索引就对不上。
+
+所以 Rust 侧也写死 `PACKED_AT`，并且**不依赖任何顺序**：
+
+| 面 | 做法 |
+|---|---|
+| 条目顺序 | 文件先按名字排序（`BTreeMap` 天生如此，`package_files` 再显式 `sort`） |
+| 目录递归 | `walk` 把每个目录的子项 `sort` 之后再进 |
+| 时间 | 常量，不是一个读时钟的调用 |
+| 压缩 | 同一个文件 → 同一个 deflate（`flate2` 的同一个级别） |
+
+一条单测钉住这件事（`the_same_files_always_pack_to_the_same_bytes`）：同一个
+`BTreeMap` 打两次字节相同，**倒序插进去的同一个 map 也相同**。
+
+#### 第三步：压缩字节不是约定——这条要写下来
+
+第一次对拍，两边打同一个目录：
+
+```
+rs=3343 bytes   go=3696 bytes   same=False
+sha256 rs=7c1e0e95…   go=8e901a4d…
+```
+
+第一处差异在**第 57 字节**，也就是第一个条目的体：头部 56 字节逐字节相同，包括
+我不确定的那几个（`0x0008` flags、`0x5455` 扩展、mode 位），但从 deflate 输出
+开始就分叉了。
+
+原因是 Go 的 `compress/flate` 和 zlib（`flate2` 背后是 miniz_oxide）**是两个
+不同的压缩器**：同一个输入、同一个级别，输出流不同而解压结果相同。这不是 bug，
+是格式允许的：zip 规定了字节怎么解，没规定字节怎么产生。
+
+于是这条要写成铁律：**约定是“解开之后拿到什么”，不是“压缩后的字节”**。
+验证方式也随之改变——不是比 zip 的 sha256，而是**两边互相解对方的包**：
+
+```
+Rust 打的 → Go 的 archive.Unpack  → 8 个文件，字节数逐个相同  ✓
+Go 打的   → Rust 的 unpack        → 同样 8 个文件           ✓
+```
+
+要做到这一步，Rust 的打包必须**真的合法**，不是“自己能读回来”：`Expand-Archive`
+（Windows 的析出）也要能解开它。它解开了，8 个文件全在。
+
+#### 第四步：`theme new` 的模板是文案，也是约定
+
+Go 的 starter 有 8 个文件（`theme.yaml` + 5 个 layout + `i18n/en.yaml` +
+`static/style.css`）。我按 Go 的原文抄了 5 个，**自己改了第 6 个的名字**：
+`base.html` 而不是 `baseof.html`。
+
+对拍立刻抓到（文件清单少一个多一个）。`baseof.html` 是 Hugo 的名字，也是 Go 侧
+的渲染器实际去找的名字——**文件名的约定比文件内容的约定更硬**，因为渲染器是按
+名字找的。改回来之后 8 个文件全部逐字节相同（含 `theme.yaml` 的缩进和空行）。
+
+`theme.yaml` 里那一行 `default: "#2f6fdb"` 落进 Rust 的 raw string 时把字符串
+提前结束了（`r#"` 遇到 `"#`），编译器报 `expected ';', found '2f6fdb'`。修法是
+`r##"…"##`，这也是 rustfmt 不会替你发现的坑。
+
+#### 第五步：文案必须逐字对上
+
+第一个版本里我写了：
+
+```
+kite: "Paper Theme" cannot name a theme: use lowercase letters, digits, dots, - and _
+                                        ^^^^^^^^^
+```
+
+Go 没有 `lowercase` 这个词。对拍抓到了（`23/23` 里红两条）。这里的教训不是
+“抄错了”，而是**不要去复用一个名字对、语义不同的校验函数**：
+`kind::valid_theme_name` 是给项目配置用的（它确实要求小写），而 `theme new`
+接受的目录名不限大小写。铁律 #192 的变体——一次只动一个变量，**一个名字不是
+一个语义**。
+
+#### 验证：23 个断言，两条轴
+
+脚本 `D:\aaa\tmp\pack-cmp.ps1`（两侧各自的目录，读同一份输出）：
+
+| 轴 | 断言数 | 内容 |
+|---|---|---|
+| starter 写的文件 | 10 | `theme new` 8 个 + `plugin new` 2 个，逐字节 |
+| 包解开后的文件 | 10 | 两边各自打的包解开，逐字节 |
+| 拒绝的文案 | 3 | 无 version / 两个非法名字，stderr 逐字节 |
+| **合计** | **23/23 same** | |
+
+单测：`kite-cli --bins` **272**（+5：`what_is_packed_unpacks_to_the_same_files`、
+`the_same_files_always_pack_to_the_same_bytes`、starter 两个、license 一个）。
+clippy `-D warnings` 干净、fmt 干净。
+
+#### 纯血 e2e：20/21
+
+```
+KITE_BIN=<rust release>/kite.exe
+```
+
+**20 passed**。`apps.spec.ts` 两条从红转绿（“installs a theme from the index and
+updates it”、“asks before a plugin's update loads from another site”）。
+
+剩下的那一条是 `github.spec.ts` 的 OAuth 链接（§7-119），从 S40 就红，与这一轮
+无关。**这是第一次纯血二进制跑出与 Go 同分的结果**（Go 21/21 里有这一条绿，因为
+Go 那边 `PUT /github` 已搬而 connect 的那一半没搬——§7-80）。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -4513,6 +4668,9 @@ KITE_BIN=<rust release>/kite.exe   # 不经 --impl，没有 Go 外壳
 | D279 | 12-19 | **live-reload 的注入在框架层（`Pages::injected`），不在 renderer** | 页面在 Rust 里有三个来源：build 写盘的、请求时现画的、404。三处都是**浏览器在读**，所以注入点必须比它们都高；放在 renderer 里就只能盖住现画的那一条。只对 `text/html` 注入也是同一个理由：`rss.xml` 里一段 `<script>` 不是脚本，是内容 |
 | D280 | 12-19 | **`Events` 手写 `futures_core::Stream`，不为一条流引入 `tokio-stream`/`async-stream`** | 它只做三件事：先发一句 greeting、在 `Receiver` 有信号时发一帧 reload、空闲到 25s 发一句 ping。用两个依赖去表达这个，是把一个可读的状态机换成一个宏。依赖只加 `futures-core`（lock 里已有） |
 | D281 | 12-19 | **写后重建请求携带回执，handler 等唯一 builder 的下一次 pass** | S52 已实测过“写 handler 内联 rebuild”的后果：两个 builder 在同一个 `public/` 上交错写，`watching.spec.ts` 每次红得不一样。但只发信号不等也不行——`editor.spec.ts` 会因为读不到刚存的 id 而 404。把 `oneshot::Sender` 放进 channel 消息里，去抖窗口内把所有等者的回执收进一个 `Vec`、一次 build 后统回：**一个 builder、一个 schedule，且一个保存被回答时磁盘已经进了站** |
+| D282 | 12-19 | **zip 的压缩字节不是约定，解开之后拿到什么才是** | Go 的 `compress/flate` 与 `flate2` 对同一个输入产生不同字节（3696 vs 3343），而两边都能解开。zip 规定了怎么解，没规定怎么产生。所以 `theme pack`/`plugin pack` 的对拍**不比归档的 sha256**，而是两边互相解对方的包并比解开后的文件。代价：归档的字节不同，；收获：两边打出的包能互相安装（已实测 Rust→Go 与 Go→Rust 双向 8/8、2/2） |
+| D283 | 12-19 | **pack 的 zip 容器自己写，不引 `zip` crate** | 读的 `unpack` 已经自己写了（刻意不信任何声明：大小按字节数、路径查越界、非普通文件拒）。写的如果引一个 crate，就变成“两个 crate 彼此同意”，而这单要证明的是“与 Go 的包能互换”。容器写出 data descriptor（flags 位 3）+ `0x5455` 扩展时间戳，因为流式打包在吐字节前不知道大小和 CRC |
+| D284 | 12-19 | **打包的每一个不确定源都要么写死要么排序** | `packedAt` 是常量（Go 侧就是），条目名排序、目录递归排序、压缩级别固定。一条单测钉三件事：两次打包字节相同、倒序插的同一个 map 也相同。理由在 Go 的注释里：sha256 要能命名一个版本 |
 
 
 
@@ -5009,3 +5167,13 @@ KITE_BIN=<rust release>/kite.exe   # 不经 --impl，没有 Go 外壳
      Rust 的 serve 在 S48 已测到 **14/14 反超**，不存在“把它搬过来才能追上”的必要；
      `--pprof` 是 Go runtime 的可观测面，Rust 对应物是 perf/flamegraph，不是同一个东西。
      **待定**：是文档化不搬，还是改叫 `--cache` 也接上来。
+129. **`theme`/`plugin` 还剩 11 个子命令（S55 新开）**：`pack`/`new` 四条已搬（e2e 只用这四条）。
+     剩下：`theme list/add/remove/use/verify`（5）、`plugin list/add/remove/switch（on/off）/verify`（6）。
+     其中的 `add`/`remove`/`switch` 是**写磁盘 + 改 `kite.yaml`** 的那一半，
+     与 studio 的 `apps` 页做的是同一件事；`list`/`verify` 是只读面。
+     搬运顺序建议：先 `list`/`verify`（只读，无副作用，对拍容易），
+     再 `use`/`remove`（改配置），最后 `add`（要接 index 与 `kite.lock`）。
+130. **`pack` 的字节与 Go 不同（S55 已知，非缺陷）**：同一个目录两边打出 3343 vs 3696 字节，
+     sha256 不同，而解开后的文件逐个字节相同。这是 D282 的后果，不是残留 bug。
+     如果将来有一个**按归档 sha256 校验发布**的外部流程，它会只认其中一边——到那时才需要
+     决定“谁的 deflate”。在那之前，互换性（D282 的实测）就是判据。

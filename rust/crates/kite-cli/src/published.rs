@@ -464,10 +464,7 @@ pub async fn rebuild_and_wait() -> bool {
         let Some(requests) = held.as_ref() else {
             return false;
         };
-        if requests
-            .try_send(Changed { done: Some(sender) })
-            .is_err()
-        {
+        if requests.try_send(Changed { done: Some(sender) }).is_err() {
             return false;
         }
     }

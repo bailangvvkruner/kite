@@ -43,6 +43,7 @@ mod doctor;
 // A body of parts: the one shape an upload arrives in.
 mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
+mod packcmd;
 mod plugin;
 // What a draft will look like, drawn by the same renderer a build uses.
 mod preview;
@@ -115,6 +116,18 @@ enum Cmd {
 
     /// Start writing: serve the site, drafts included, and open it
     Run(serve::Run),
+
+    /// Work with the themes a site can be drawn with
+    Theme {
+        #[command(subcommand)]
+        cmd: packcmd::ThemeCmd,
+    },
+
+    /// Work with the plugins a site can be extended with
+    Plugin {
+        #[command(subcommand)]
+        cmd: packcmd::PluginCmd,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -176,5 +189,7 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
+        Cmd::Theme { cmd } => packcmd::run_theme(cmd, cli.json),
+        Cmd::Plugin { cmd } => packcmd::run_plugin(cmd, cli.json),
     }
 }
