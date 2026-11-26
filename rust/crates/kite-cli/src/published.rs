@@ -173,7 +173,7 @@ pub fn forget() {
 /// cause the next build.
 pub fn watch(
     root: &Path,
-    changes: tokio::sync::mpsc::Sender<()>,
+    changes: tokio::sync::mpsc::Sender<Changed>,
 ) -> notify::Result<notify::RecommendedWatcher> {
     use notify::Watcher as _;
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -194,7 +194,7 @@ pub fn watch(
         }
         // Dropping a send means the rebuild loop is gone, which is what
         // shutting the server down looks like from here.
-        let _ = changes.try_send(());
+        let _ = changes.try_send(Changed::default());
     })?;
     // A project that does not have one of these is a project that has none of
     // it, so a folder that is not there is not an error.
@@ -250,10 +250,23 @@ pub fn build(root: &Path) -> anyhow::Result<Option<i64>> {
 /// that is not on the site yet -- and that instant is waited for too. Otherwise a
 /// scheduled page would appear only when somebody happened to save a file, which
 /// is not what "scheduled" means.
-pub async fn keep(root: PathBuf, mut changes: tokio::sync::mpsc::Receiver<()>, owns_index: bool) {
+pub async fn keep(
+    root: PathBuf,
+    mut changes: tokio::sync::mpsc::Receiver<Changed>,
+    owns_index: bool,
+    hub: Option<Arc<crate::reload::Hub>>,
+) {
     // What is left of the wait a build asked for, or nothing when it asked for
     // none.
     let mut due = rebuild(&root, owns_index).await;
+    // The first build is not a change an open page has to be told about: there
+    // was no page before it, and a browser that loaded one has loaded the site
+    // this build wrote. So it is announced as the number it is and then
+    // broadcast, which is what tells a page that connected a moment too early
+    // -- before the build, after the greeting -- that it is behind.
+    if let Some(hub) = &hub {
+        hub.broadcast();
+    }
 
     loop {
         // Waiting for the first change of a quiet stretch, or for the site to
@@ -261,22 +274,41 @@ pub async fn keep(root: PathBuf, mut changes: tokio::sync::mpsc::Receiver<()>, o
         let changed = match due {
             Some(at) => tokio::select! {
                 change = changes.recv() => change,
-                _ = tokio::time::sleep_until(at) => Some(()),
+                _ = tokio::time::sleep_until(at) => Some(Changed::default()),
             },
             None => changes.recv().await,
         };
-        if changed.is_none() {
+        let Some(first) = changed else {
             return;
+        };
+        // Then for the quiet, gathering anything that arrives meanwhile. Every
+        // one of those is waiting on the same build, so none of them is
+        // answered before it: the last save of a burst is in the page the first
+        // one waits for.
+        let mut waiting = Vec::with_capacity(8);
+        if let Some(done) = first.done {
+            waiting.push(done);
         }
-        // Then for the quiet, gathering anything that arrives meanwhile.
         loop {
             match tokio::time::timeout(QUIET, changes.recv()).await {
-                Ok(Some(())) => continue,
+                Ok(Some(more)) => {
+                    if let Some(done) = more.done {
+                        waiting.push(done);
+                    }
+                }
                 Ok(None) => return,
                 Err(_) => break,
             }
         }
         due = rebuild(&root, owns_index).await;
+        if let Some(hub) = &hub {
+            hub.broadcast();
+        }
+        // Answered after the broadcast, so a page that reloads on the news finds
+        // the site the news is about.
+        for done in waiting {
+            let _ = done.send(());
+        }
     }
 }
 
@@ -339,23 +371,109 @@ fn at(unix: i64) -> tokio::time::Instant {
 /// site is still drawn for every request, which is slower and no less correct.
 /// What is lost is only the disk pages, and a server that says so once is better
 /// than one that serves them stale.
-pub fn start(root: &Path, runtime: &tokio::runtime::Handle, owns_index: bool) {
+/// The same loop, and what to wake when a build has replaced the site.
+///
+/// The hub is how an open page learns that the page it is looking at is not
+/// what the disk says any more. A server started without live reload passes
+/// none, and pays nothing for the possibility.
+pub fn start_telling(
+    root: &Path,
+    runtime: &tokio::runtime::Handle,
+    owns_index: bool,
+    hub: Option<Arc<crate::reload::Hub>>,
+) {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
-    let watcher = match watch(root, sender) {
+    let watcher = match watch(root, sender.clone()) {
         Ok(watcher) => watcher,
         Err(err) => {
             eprintln!("kite: rebuild: watching {}: {err}", root.display());
             return;
         }
     };
+    // The same channel the watcher writes to, kept so that the side that
+    // answers a save can ask for the rebuild the watcher would have asked for
+    // a moment later.
+    if let Ok(mut held) = REQUESTS.lock() {
+        *held = Some(sender);
+    }
     let root = root.to_path_buf();
     runtime.spawn(async move {
         // The watcher is held by the loop: dropping it would stop the changes
         // it reports, and the loop would wait forever for a change that can no
         // longer arrive.
         let _watching = watcher;
-        keep(root, receiver, owns_index).await;
+        keep(root, receiver, owns_index, hub).await;
     });
+}
+
+/// What a request to the rebuild loop asks for.
+///
+/// A change that arrived from the file system is only a hint: the loop is going
+/// to build anyway, and nobody is waiting. A change that arrived from a write
+/// handler carries an address to answer on, because that handler has to answer
+/// a request with the project as the disk now holds it -- an author who saves
+/// and immediately opens the page must not be shown the one from before.
+///
+/// Both are the same message so that there is one queue, one builder and one
+/// schedule: a save that arrived while a build was already running joins that
+/// build rather than starting a second one over the same output directory.
+#[derive(Debug, Default)]
+pub struct Changed {
+    /// Where to say the build this change was folded into has finished. `None`
+    /// for a change nobody is waiting on.
+    pub done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Where [rebuild_and_wait] sends its request, for the server that is running.
+///
+/// One per process, because there is one server per process: this is not how a
+/// library would hold it, and it is what a program with one server can afford.
+static REQUESTS: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<Changed>>> =
+    std::sync::Mutex::new(None);
+
+/// Asks the rebuild loop to build, and waits for the build that carries the
+/// change to finish.
+///
+/// The write path needs this and cannot do it itself. A handler that rebuilt
+/// the site inline would be a second builder writing `public/` at the same
+/// moment as the watcher's, and two builders over one output directory interleave
+/// their writes -- measured: it made a passing test fail differently on every
+/// run. Sending on the watcher's own channel is the same request the file
+/// system makes when it notices the save, arriving a debounce earlier, so there
+/// is still exactly one builder and exactly one schedule.
+///
+/// The wait is what makes a save visible. The Go server reconciles and replans
+/// inline, so a request answered after a save is answered from the save. Here
+/// the build belongs to one loop, so what a handler does instead of building is
+/// wait for that loop's next pass -- the same pass the watcher's notification
+/// would have caused, and not a second builder.
+///
+/// A build that fails still answers: the handler is not the one that reports a
+/// broken project, and refusing to answer a save because a page elsewhere will
+/// not parse would hide the save that worked. What the author is told is that
+/// the request was stored; what the next page shows is the truth about the rest.
+///
+/// A server started without a watcher has nothing to ask, which is what `false`
+/// says: its pages are drawn per request and are never stale.
+pub async fn rebuild_and_wait() -> bool {
+    let (sender, done) = tokio::sync::oneshot::channel();
+    {
+        let Ok(held) = REQUESTS.lock() else {
+            return false;
+        };
+        let Some(requests) = held.as_ref() else {
+            return false;
+        };
+        if requests
+            .try_send(Changed { done: Some(sender) })
+            .is_err()
+        {
+            return false;
+        }
+    }
+    // A loop that went away drops the sender without answering, which is the
+    // server shutting down rather than a build that failed.
+    done.await.is_ok()
 }
 
 /// The file a build wrote for one address, and the name it was written under.

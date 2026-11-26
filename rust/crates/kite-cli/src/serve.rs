@@ -34,6 +34,10 @@ impl Run {
             port: self.port,
             write: true,
             drafts: true,
+            admin: true,
+            watch: true,
+            live_reload: true,
+            quiet: false,
             open: !self.no_open,
             exit_with_stdin: false,
             omit_index: false,
@@ -56,12 +60,46 @@ pub struct Serve {
     #[arg(short = 'p', long, default_value_t = 1717)]
     port: u16,
 
-    /// store what the studio sends, instead of only showing the site
+    /// reload the site when the project changes
     ///
-    /// Passed down by the Go server when it hands the API over, so that a
-    /// writable deployment stays writable. This binary refuses the writes
-    /// themselves until they are ported; the flag answers whether the
-    /// deployment takes them, which is what the studio asks.
+    /// Off means a page is drawn for every request, which is slower and is
+    /// never stale. A deployment that builds in CI has nothing to watch, and a
+    /// watcher left running there is a thread reading a disk nobody writes.
+    ///
+    /// On by default and turned off by saying `--watch=false`, which is how the
+    /// Go side spells a default-true flag: there is no `--no-watch`, and a
+    /// habit learned against one binary has to work against the other.
+    ///
+    /// `default_missing_value` is what makes that work: a bool flag that takes
+    /// a value requires one in clap, so `--watch` alone would be an error
+    /// where Go reads it as `--watch=true`. `num_args(0..=1)` with a missing
+    /// value of `true` is the same flag spelled the same way.
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    watch: bool,
+
+    /// refresh open pages after a change
+    ///
+    /// The script that listens is injected into served pages, so a page
+    /// carrying it is not the bytes a build wrote: it is the build's page plus
+    /// the one thing a browser needs to reload itself. Off is what makes a
+    /// served page identical to the file on disk, which is what the parity
+    /// tests compare.
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    live_reload: bool,
+
+    /// store what the studio sends, instead of only showing the site
     #[arg(long)]
     write: bool,
 
@@ -74,9 +112,21 @@ pub struct Serve {
     #[arg(long)]
     drafts: bool,
 
+    /// serve the read model API and the studio
+    ///
+    /// A deployment that only serves pages does not need either, and the API is
+    /// the half that can write: on an address anybody can reach, a missing
+    /// flag is a missing door.
+    #[arg(long)]
+    admin: bool,
+
     /// open the site in a browser
     #[arg(long)]
     open: bool,
+
+    /// only log warnings and errors
+    #[arg(short = 'q', long)]
+    quiet: bool,
 
     /// stop when the process that started this one is gone
     ///
@@ -217,16 +267,38 @@ impl Serve {
                 Err(err) => eprintln!("  the index could not be built: {err:#}"),
             }
         }
+        // The reload hub, when a page may be told the site changed under it.
+        // Built before the rebuild loop starts, because the loop is what wakes
+        // it: a hub made after the first build would greet the first page with
+        // a generation that had already happened.
+        let hub = self.live_reload.then(crate::reload::Hub::new);
         // The site as a build writes it, kept current while an author types.
         // Started before the first request is answered, because a server that
         // answers its first request by reading the whole project has answered it
         // the slow way for no reason: the build that would have happened a
         // moment later can happen while the socket is being bound.
-        crate::published::start(
-            &root,
-            &tokio::runtime::Handle::current(),
-            self.owns_the_index(),
-        );
+        //
+        // A server that may not watch still builds: `--watch` is about
+        // following the disk after that, and a site that was built once is
+        // what a deployment serves.
+        if self.watch {
+            crate::published::start_telling(
+                &root,
+                &tokio::runtime::Handle::current(),
+                self.owns_the_index(),
+                hub.clone(),
+            );
+        } else {
+            // Built once, in the background, so that starting a server is not
+            // a wait: the pages are up as soon as the socket is, and the ones
+            // the build has not written yet are drawn until it does.
+            let built = root.clone();
+            tokio::runtime::Handle::current().spawn_blocking(move || {
+                if let Err(err) = crate::published::build(&built) {
+                    eprintln!("kite: build: {err:#}");
+                }
+            });
+        }
         // One line, and early: whatever starts this from a test or a script has
         // to be able to find the port that was picked. The address in it is one
         // that can be dialled, not just the one that was asked to listen: an
@@ -243,16 +315,152 @@ impl Serve {
             // carries on.
             open_browser(&told_where(&self.addr, local.port()));
         }
-        // The admin's files first; everything else is the API or a 404. The
+        // The reload hub's other half: what a request is answered by. The same
+        // hub the rebuild loop broadcasts on, so a page that loads now is
+        // greeted with the number of changes this server has announced so far
+        // and knows whether it is behind.
+        let pages = Pages {
+            drafts: self.drafts,
+            admin: self.admin,
+            hub,
+        };
+        // The admin's files first; everything else is the API or a page. The
         // request comes along because two routes answer about it rather than
         // about the project: `GET /auth/session` reads the cookie, and a save
         // reads the body it stores.
         let api = move |request: axum::extract::Request| {
             let state = std::sync::Arc::clone(&state);
-            async move { crate::api::handle(state, request).await }
+            let pages = pages.clone();
+            async move { pages.answer(state, request).await }
         };
-        axum::serve(listener, crate::web::router().fallback(api)).await?;
+        // Without an admin there is no studio to mount, and the Go side does
+        // not mount one either: `/admin/` then falls through to the site, which
+        // has no page there and answers its own 404. A deployment that serves
+        // pages only is a static host with a renderer behind it.
+        let router = match self.admin {
+            true => crate::web::router().fallback(api),
+            false => axum::Router::new().fallback(api),
+        };
+        axum::serve(listener, router).await?;
         Ok(())
+    }
+}
+
+/// What a request outside the API is answered by, and what it carries.
+///
+/// A value rather than a set of arguments because the fallback closure is
+/// called once per request and has to own all of it: the drafts flag, whether
+/// there is an admin to answer, and the hub a page reloads from.
+#[derive(Clone)]
+struct Pages {
+    drafts: bool,
+    admin: bool,
+    hub: Option<std::sync::Arc<crate::reload::Hub>>,
+}
+
+impl Pages {
+    async fn answer(
+        self,
+        state: std::sync::Arc<crate::contents::State>,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        // The stream a page reloads from, which exists only when live reload
+        // does: a path nobody mounted is a path that falls through to the
+        // site, and the site has no page there.
+        if let Some(hub) = self.hub.clone()
+            && request.uri().path() == crate::reload::PATH
+            && request.method() == axum::http::Method::GET
+        {
+            return crate::reload::stream(hub).await;
+        }
+        // With no admin there is no API and no studio: a deployment that only
+        // serves pages answers a path nobody wrote with the site's own 404
+        // page, which is what a static host would do.
+        if !self.admin {
+            return self.page(state, request).await;
+        }
+        let drawn = {
+            let (parts, body) = request.into_parts();
+            if parts.uri.path().starts_with(crate::api::PREFIX) {
+                return crate::api::handle(state, axum::extract::Request::from_parts(parts, body))
+                    .await;
+            }
+            crate::render::page(
+                state.live.root(),
+                parts.uri.path(),
+                &parts.method,
+                &parts.headers,
+                self.drafts,
+            )
+        };
+        self.injected(drawn).await
+    }
+
+    async fn page(
+        self,
+        state: std::sync::Arc<crate::contents::State>,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        let (parts, _) = request.into_parts();
+        let drawn = crate::render::page(
+            state.live.root(),
+            parts.uri.path(),
+            &parts.method,
+            &parts.headers,
+            self.drafts,
+        );
+        self.injected(drawn).await
+    }
+
+    /// The reload script, when there is a hub to reload from.
+    ///
+    /// Done to the finished answer rather than inside the renderer, because a
+    /// page may come from three different places -- the files a build wrote,
+    /// the project drawn per request, and the site's own 404 -- and all three
+    /// are documents a browser is looking at.
+    ///
+    /// A page carrying the script is sent as it is, which is what the Go side
+    /// does too and for a reason: what a reload must refresh is not a thing to
+    /// compress once and hand out many times, and a page carrying the script is
+    /// different for every generation of the site anyway.
+    async fn injected(self, response: axum::response::Response) -> axum::response::Response {
+        if self.hub.is_none() {
+            return response;
+        }
+        // Only a page: a feed and an image are bytes, and appending a script to
+        // either is a file the author did not write.
+        let is_page = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html"));
+        if !is_page {
+            return response;
+        }
+        let status = response.status();
+        let mut headers = response.headers().clone();
+        let Ok(body) = axum::body::to_bytes(response.into_body(), usize::MAX).await else {
+            return crate::web::not_found();
+        };
+        // Nothing under the banner yet: the indexer's problem list is what the
+        // Go server shows here, and this binary does not keep one where a
+        // running server can read it.
+        let page = crate::reload::inject(body.to_vec(), &[]);
+        // The length said above is the length before the script, so it is
+        // replaced rather than trusted: a browser that kept the old one would
+        // cut the script off the end of the document.
+        headers.remove(axum::http::header::CONTENT_ENCODING);
+        headers.remove(axum::http::header::TRANSFER_ENCODING);
+        headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            page.len().to_string().parse().expect("a length"),
+        );
+        let mut answer = axum::response::Response::builder()
+            .status(status)
+            .body(axum::body::Body::from(page))
+            .unwrap_or_else(|_| crate::web::not_found());
+        *answer.headers_mut() = headers;
+        answer
     }
 }
 

@@ -1797,6 +1797,7 @@ dependencies = [
  "comrak",
  "ed25519-dalek",
  "flate2",
+ "futures-core",
  "hmac",
  "kite-core",
  "kite-index",

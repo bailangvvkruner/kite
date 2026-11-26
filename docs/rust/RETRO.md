@@ -3577,3 +3577,140 @@ Go 的 `firstRun` 调的是 `init` 的 `plan`/`create`——不是相似的一�
 ### 一句话
 
 **“第一次”不该需要“已经有了”。**
+
+---
+
+## S54 - serve 的 flag 面：把那个"外壳"写进历史
+
+### 这一轮想做的事
+
+`kite serve` 是最后一个必须有 Go 的命令。不是因为功能缺，是因为**缺那 6 个 flag**：
+
+```
+kite serve --admin --write --drafts --port 0 --live-reload=false --watch=true
+```
+
+这是 `web/e2e/site.ts` L205-218 每天在跑的东西。只要这些 flag 在 Rust 里不存在，
+e2e 就只能通过 `--impl=rust` 让 Go 起子进程——而那个外壳本身就是"还不是纯血"的证据。
+
+### 第一个真差异：默认值不是小事
+
+对拍第一份结果，`/` 是 `go 59745B vs rs 56817B`。差 2928 字节。
+
+我以为是 HTML 渲染差。实际是那段 live-reload 脚本：Go 的 `--watch`/`--live-reload`
+默认 **true**，clap 的 bool 默认 false。于是同一个命令、同一份站点、同一个请求，
+两个实现回了两份字节——而这两份字节的差不是一个标签，是整个 `<script>`。
+
+改法是三层：
+
+```rust
+#[arg(long, default_value_t = true,
+      num_args = 0..=1, default_missing_value = "true",
+      action = clap::ArgAction::Set)]
+```
+
+这三样缺一样都不行：少了 `default_value_t` 是错的默认值；少了 `Set` 就收不了
+`=false`；少了 `num_args`/`default_missing_value`，`--watch` 单独出现会报
+"a value is required"——而 Go 把它读成 `--watch=true`。
+
+**这是铁律 #196 的变体。** 上次是忘了 `#[arg(skip)]`，bool 变位置参数，
+release 下安静地吃掉第一个参数。这次是默认值让 bool 变"必带值"。
+clap 里的 bool flag 始终有三件事要同时说对，而且每件事的错法都不一样。
+
+### 第二个真差异：`--admin=false` 是"不挂载"，不是"隐藏界面"
+
+`--admin=false` 时 `/admin/`：Go 404、Rust 画了站点的 404 页。
+
+不是 handler 逻辑的差，是**装配位置**的差。Go：
+
+```go
+if s.opts.Admin {
+    mux.Handle(web.Path+"/", web.Handler())
+}
+mux.HandleFunc("/", s.handle)
+```
+
+Rust：`crate::web::router()` 无条件挂着，所以 `/admin/` 根本没落到站点。
+
+修法就一行——但意义不是一行：
+
+```rust
+let router = match self.admin {
+    true  => crate::web::router().fallback(api),
+    false => axum::Router::new().fallback(api),
+};
+```
+
+**装配期决定的路由，不要改成运行期分支。** 一旦写进 handler，就会有人问
+"为什么 admin 关掉还有 admin 的路由表"。
+
+### 第三个真差异，也是最贵的：写完立刻读
+
+这一条差点被我记成"已知问题"。
+
+S52 的时候我试过在写 handler 里直接 `published::rebuild`，结果 `watching.spec.ts`
+从 3/3 变 1/3，而且**每次红的不一样**。那次结论是"不能在写路径里 build"。
+
+S54 第一版照这个结论做：写 handler `try_send(())` 到 watcher 的同一条 channel。
+方向对了，但**不等**。于是纯血 e2e 里：
+
+```
+Error: GET /contents/01M8CFMGHJDCN9WZ7VPXV9MYEW: 404
+```
+
+保存返回 201，紧接着读那个 id，404。而 Go 是 200：
+
+```go
+func (s *Server) refresh(ctx context.Context) error {
+    if err := s.Reload(ctx); err != nil { return err }
+    s.hub.broadcast()
+    return nil
+}
+```
+
+Go 的 refresh 是**同步**的，还有一把 `reloading` 互斥锁。所以"做不到内联 build"
+这个结论是**对的但不完整**：内联不行，是因为会有两个 builder；该做的是
+**让写 handler 等那个唯一 builder**。
+
+```rust
+pub struct Changed {
+    pub done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+```
+
+文件系统来的 `done: None`（没人等），写 handler 来的 `done: Some(tx)`。
+`keep()` 在去抖窗口里把所有等者的回执收进一个 `Vec`，一次 build 后统一回。
+一个 builder、一个 schedule，"保存被回答时磁盘已经进了站"。
+
+### 纯血验收
+
+不带 Go，`KITE_BIN` 直接指向 Rust：
+
+**18/21**。红的三条：
+
+| 测试 | 原因 |
+|---|---|
+| `github.spec.ts` | 既有（§7-119） |
+| `apps.spec.ts` ×2 | `theme new` / `plugin` 子命令未搬 |
+
+前一轮是 20/21（带 Go 外壳）。这里的 18/21 **不是退步**：前一轮那 20 里有
+2 个 apps 用例是 Go 的 `theme`/`plugin` 在跑，Rust 二进制根本没有这两个子命令。
+换成纯血之后，缺的东西第一次显出来了。
+
+而 `apps` 两条在 Go 下 2/2 绿——所以它们是"Rust 还缺命令"，不是环境问题。
+
+### 这一轮的元教训
+
+**"已知问题"里藏着两种东西：一种是想清楚的，一种是没想完的。**
+
+S52 那次实测是真的（两个 builder 交错写），但由此得出的"不能在写路径里等"
+是错的。真相是：不能在写路径里 **build**，但可以、而且必须等 **那个 builder**。
+
+区分办法很朴素：**问题被记成"待试方向"还是"结论"？**
+"两个 builder 交错写"是观察，是结论；"写 handler 不能等"是推论，不该算结论。
+我在 §7-127 里写了三条"待试方向"，其中方向②（"让 watcher 暴露一个立刻跑一次的
+通道"）就是这一轮做的——它缺的只是**回执**，不是方向。
+
+### 一句话
+
+**"不能内联"不等于"不能同步"。**

@@ -195,7 +195,34 @@ pub async fn handle(
         return refusal;
     }
     let query = parts.uri.query().unwrap_or_default().to_owned();
-    answer(state, parts.method, &path, &query, &parts.headers, body).await
+    // Whether this request is one that changes the project, which is what
+    // decides whether the site has to be built again afterwards.
+    let writes = parts.method != Method::GET && parts.method != Method::HEAD;
+    let response = answer(
+        state.clone(),
+        parts.method,
+        &path,
+        &query,
+        &parts.headers,
+        body,
+    )
+    .await;
+    // A save is answered from the project as the disk now holds it, so the page
+    // an author asks for a moment later has to be there. Asking the rebuild
+    // loop is the same request the watcher makes when it notices the save,
+    // arriving a debounce earlier -- and it is still one builder, writing one
+    // directory, on one schedule. What is waited for is that builder's next
+    // pass, because the response is a promise the request after this one relies
+    // on: the studio saves a post and then reads it back by id, and an id the
+    // index does not know yet is a 404 on a post that exists.
+    //
+    // Only a write, and only one that stored something: a request that was
+    // refused changed nothing, and building for it would read the whole project
+    // to produce the bytes that are already on disk.
+    if writes && response.status().is_success() {
+        crate::published::rebuild_and_wait().await;
+    }
+    response
 }
 
 async fn answer(

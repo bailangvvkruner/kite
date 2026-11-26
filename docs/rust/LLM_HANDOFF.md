@@ -672,6 +672,24 @@ go test -count=1 -run Parity -v ./internal/cli/
     只在一个构造点（`newRunCmd`）为 true。判断“哪个命令有这个行为”要看 commandShape
     的构造点，不要看命令名像不像——一个“看站”的命令不该在作者没要求的地方造一个站。
     与 #193 同族：**行为归属要去读构造点，不要去读名字。**
+199. **[S54] clap 里一个默认 true 的 bool flag 需要三件事同时说对**：
+    `default_value_t = true` 让默认值对，`ArgAction::Set` 让它能收 `=false`，
+    而少了 `num_args = 0..=1` + `default_missing_value = "true"` 时
+    `--watch` 单独出现会报“a value is required”。#196 是漏 `#[arg(skip)]` 变成
+    位置参数，这条是变成“必带值”。**bool flag 在 clap 里不是一件事。**
+200. **[S54] “写完立刻读”要的是回执，不是内联 rebuild**：S52 试过在写 handler
+    里直接 `published::rebuild`，两个 builder 在同一个 `public/` 上交错写，
+    `watching.spec.ts` 每次红得不一样。正确形状是**把回执地址放进那条 channel 的
+    消息里**（`Changed { done: Option<oneshot::Sender<()>> }`），handler `await` 唯一
+    builder 的下一次 pass。一个 builder、一个 schedule，同时保住
+    “一个保存被回答时磁盘已经进了站”。
+201. **[S54] `--admin=false` 是“不挂载”，不是“隐藏界面”**：Go 在 `Handler()` 里
+    条件 `mux.Handle`，所以 `/admin/` 会落到站点并答它的 404；Rust 如果在 handler
+    里判断，`web::router()` 仍然挂着，返回的是站点画的 404 页。
+    **装配期决定的路由，不要改成运行期分支。**
+202. **[S54] 对拍脚本两边给一样的 flag 值**：`reload-off` 用例一开始只给 Go 传
+    `--live-reload=false`、Rust 传空数组，而 Rust 刚好也默认 true 了，于是出现
+    “go 56817 vs rs 59745”这种方向相反的 DIFF。**差异报告的方向是线索，不是答案。**
 
 ---
 
@@ -4057,6 +4075,159 @@ Go 在建站后 5 秒 `Shutdown`，然后同进程转去服务真站。Rust 用
 
 ---
 
+### 5.49 S54：`serve` 的 flag 面 —— 把“迁移专用外壳”走进历史
+
+前五十三轮之后，`kite serve` 是唯一还必须有 Go 的地方，而它缺的**不是功能，是**
+**那 6 个 flag**。e2e 起服务器的命令行是固定的（`web/e2e/site.ts` L205-218）：
+
+```
+kite serve --admin --write --drafts --port 0 --live-reload=false --watch=true
+```
+
+这 6 条里 4 条是“是/否”、一条是端口、一条是开关；Rust 侧只有一台“能画页面”的
+服务器，没有它们。所以这一轮不是搬一个新功能，是**把外壳里那些开关真的实现**：
+有了它们，`KITE_BIN` 直接指向 Rust 二进制就能跑 e2e，`--impl=rust` 这个中介就
+可以删了。
+
+#### 第一步：live reload 是一件事，不是一个框架的插件
+
+Go 侧在 `internal/serve/reload.go`，一面是自己的 hub（`map[chan struct{}]` + 一代
+计数），一面是注入。Rust 侧新写 `reload.rs`，平面对面：
+
+| 面 | 内容 |
+|---|---|
+| 路径 | `/_kite/reload` |
+| 帧 | `event: hello\ndata: {gen}\n\n`、`event: reload\ndata: {gen}\n\n` |
+| 心跳 | 空闲 25s 一句 `: ping\n\n` |
+| 注入位 | `</body>` 之前，`</BODY>` 也认；都没有就追加 |
+
+`Events` 是一个手写的 `futures_core::Stream`（D280）：**为一条流不引入
+`tokio-stream`/`async-stream`**。它自己持 `Receiver<()>` 和 `Instant`，空闲时
+spawn 一个 sleep 把自己叫醒，醒来发一句 ping。依赖只加 `futures-core` 一个。
+
+#### 第二步：注入在哪一层——三处页面，一个位置
+
+页面在 Rust 里有三个来源：build 写盘的、请求时现画的、404。三处都是**浏览器在读**。
+所以在 `Pages::injected()`（框架层）注入，不在 renderer（D279）：
+
+```rust
+if !content_type.starts_with("text/html") { return response; }
+let body = axum::body::to_bytes(body, LIMIT).await?;
+let page = crate::reload::inject(body.into(), &[]);
+// 重算 Content-Length，删掉 Content-Encoding/Transfer-Encoding
+```
+
+只对 `text/html` 做，因为 `rss.xml`/`sitemap.xml`/静态文件里一段 `<script>` 不是
+脚本，是内容。
+
+#### 第三步：写完立刻读——一个回执，而不是一个内联 build
+
+S52 已经试过“写 handler 里直接 `published::rebuild`”，结果是 `watching.spec.ts`
+从 3/3 变 1/3，而且**每次红的不一样**：两个 builder 在同一个 `public/` 上交错写。
+S54 的第一版只 `try_send` 到 watcher 的同一条 channel——方向对了，但**不等**，
+于是 `editor.spec.ts` 红了：
+
+```
+Error: GET /contents/01M8CFMGHJDCN9WZ7VPXV9MYEW: 404
+```
+
+保存的响应回来了，索引还没到。Go 的 `refresh()` 是**同步**的（`s.Reload` + 互斥锁），
+所以同一个客户端问同一个服务器两个实现得到两个答案——铁律 #188 禁止。
+
+修法不是“再内联一次”，而是给那条 channel 的每个消息带一个回执地址（D281）：
+
+```rust
+pub struct Changed {
+    pub done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+```
+
+* 文件系统来的：`done: None`，没人等
+* 写 handler 来的：`done: Some(tx)`，handler `await` 直到这一轮 build 完
+
+`keep()` 在去抖窗口里把**所有**等者的回执收进一个 `Vec`，**一次** build 后统回。
+这保住了 S54-2 那一条：一个 builder、一个 schedule。同时补上了那一句契约：
+**一个保存被回答时，磁盘已经进了站**。
+
+#### 第四步：三个默认值，两种拼法
+
+Go 的 `--watch` / `--live-reload` **默认 true**（`serveCommand` 的
+`defaultWatch`/`defaultReload`）。Rust 的 clap bool 默认 false，所以对拍第一份结果是
+`/` go 59745B vs rs 56817B——差的 2928B 就是那段注入脚本。
+
+改成 `default_value_t = true` 之后**又碰一个坑**：clap 的 `ArgAction::Set` 要求
+**必须给值**，于是 `--watch` 单独出现就报错，而 Go 把它读成 `--watch=true`。
+
+```rust
+#[arg(long, default_value_t = true,
+      num_args = 0..=1, default_missing_value = "true",
+      action = clap::ArgAction::Set)]
+watch: bool,
+```
+
+`num_args(0..=1)` + `default_missing_value` 才是同一个 flag 的同一种拼法。
+**这是铁律 #196 的变体**：上次漏 `#[arg(skip)]` 让 bool 变位置参数，这次是
+默认值让 bool 变必带值。bool flag 在 clap 里始终有三件事要同时说对。
+
+#### 第五步：`--admin=false` 不是“隐藏界面”，是“不挂载”
+
+对拍里唯一剩下的差：`--admin=false` 时 `/admin/` Go 回 **404**，Rust 还画了站点的
+404 页。原因在 `Handler()`：Go 只在 `Admin` 为真时 `mux.Handle(web.Path+"/", ...)`，
+而不是在 handler 里判断。Rust 侧 `crate::web::router()` 是无条件挂的，所以得在
+装配处决定：
+
+```rust
+let router = match self.admin {
+    true  => crate::web::router().fallback(api),
+    false => axum::Router::new().fallback(api),
+};
+```
+
+一个没挂载的路径会落到站点，站点没有那页，于是答自己的 404——这正是静态主机的行为，
+也正是 Go 的行为。
+
+#### 验证：6 个 flag 组合 × 8 条路径
+
+脚本 `D:\aaa\tmp\serve-flags.ps1`（端口 2911/2912，站点从 `site1` 拷贝并清
+`public`/`.kite`）：
+
+| 用例 | Go flag | Rust flag |
+|---|---|---|
+| watch-off | `--watch=false` | 同 |
+| watch-on | `--watch=true` | 同 |
+| reload-on | 默认（true） | 同 |
+| reload-off | `--live-reload=false` | 同 |
+| no-admin | `--admin=false` | 同 |
+| quiet | `-q` | `--quiet` |
+
+八条路径 `/`、`/posts/`、`/rss.xml`、`/sitemap.xml`、`/admin/`、`/api/v1/site`、
+`/api/v1/contents`、`/no-such-page`——**48/48 全 same**，含带注入脚本的 HTML
+逐字节相同。
+
+写后读（`serve-writeread.ps1`）：两侧 `POST /api/v1/contents` → 201，紧接
+`GET /posts/written-then-read/` → **第一次就 200**，`GET /api/v1/contents?kind=post`
+`has-new=True`。§7-127 关闭。
+
+#### 纯血验收：e2e 直接跑 Rust 二进制
+
+```
+KITE_BIN=<rust release>/kite.exe   # 不经 --impl，没有 Go 外壳
+```
+
+**18/21**。红的三条：
+
+| 测试 | 原因 | 归属 |
+|---|---|---|
+| `github.spec.ts` OAuth 链接 | 既有（§7-119） | 非本轮 |
+| `apps.spec.ts` ×2 | `theme new` / `plugin ...` 子命令未搬 | **下一步** |
+
+`apps` 两条在 Go 下 2/2 绿——所以它们是真的“Rust 还缺命令”，不是环境问题。
+
+* `kite-cli --bins` **267**（+6 reload 单测）
+* clippy `-D warnings` 干净、fmt 干净
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -4339,6 +4510,9 @@ Go 在建站后 5 秒 `Shutdown`，然后同进程转去服务真站。Rust 用
 | D276 | 12-17 | **watcher 的去抖与 Go 同为 120ms** | 原来是 250ms。`textOf(id)` 这类“写完立刻读”的调用在 250ms 窗口里读到旧索引，e2e 于是 404。不是性能取舍——是同一个客户端问同一个服务器，两个实现该给同一个答案（铁律 #188） |
 | D277 | 12-18 | **“谁写索引”用显式 `--omit-index`，不用 `--exit-with-stdin` 推断** | 子进程这个身份不能回答它是不是应答者：一个转发所有请求（包括写）的父进程，等于把索引留给了没人。S52 之前 `owns_the_index()` = `!exit_with_stdin`，两者在 e2e 里恰好一致，但都是间接的。`--exit-with-stdin` 退回它的本职（父进程没了就退出）。**行为零变动**，变的是这句话从推断变成声明（铁律 #191） |
 | D278 | 12-19 | **空目录建站归 `kite run`，不归 `kite serve`；它是独立服务器，不是真服务器的一个 mode** | 两条都是“行为归属”的判断。第一条：第一次运行是一个**动作**（作者的第一次），不是服务的一个属性——一个“看站”的命令不该在作者没要求的地方造一个站（铁律 #198）。在 Rust 里它是 `Serve` 上一个 `#[arg(skip)]` 字段，只在 `Run::into_serve` 里置 true，而不是第二个子命令：除这一条行为外，两者完全相同。第二条：真服务器是从一个项目里打开的，而这台的意义恰好在于**还没有项目**——它没有页面层、没有主题、没有 watcher，别的 API 一律 503（不是 501：501 是“没搬”，503 是“现在做不了”）。两条合成一件事：**第一次打开不该要一个已经存在的项目** |
+| D279 | 12-19 | **live-reload 的注入在框架层（`Pages::injected`），不在 renderer** | 页面在 Rust 里有三个来源：build 写盘的、请求时现画的、404。三处都是**浏览器在读**，所以注入点必须比它们都高；放在 renderer 里就只能盖住现画的那一条。只对 `text/html` 注入也是同一个理由：`rss.xml` 里一段 `<script>` 不是脚本，是内容 |
+| D280 | 12-19 | **`Events` 手写 `futures_core::Stream`，不为一条流引入 `tokio-stream`/`async-stream`** | 它只做三件事：先发一句 greeting、在 `Receiver` 有信号时发一帧 reload、空闲到 25s 发一句 ping。用两个依赖去表达这个，是把一个可读的状态机换成一个宏。依赖只加 `futures-core`（lock 里已有） |
+| D281 | 12-19 | **写后重建请求携带回执，handler 等唯一 builder 的下一次 pass** | S52 已实测过“写 handler 内联 rebuild”的后果：两个 builder 在同一个 `public/` 上交错写，`watching.spec.ts` 每次红得不一样。但只发信号不等也不行——`editor.spec.ts` 会因为读不到刚存的 id 而 404。把 `oneshot::Sender` 放进 channel 消息里，去抖窗口内把所有等者的回执收进一个 `Vec`、一次 build 后统回：**一个 builder、一个 schedule，且一个保存被回答时磁盘已经进了站** |
 
 
 
@@ -4825,14 +4999,13 @@ Go 在建站后 5 秒 `Shutdown`，然后同进程转去服务真站。Rust 用
      `internal/serve/impl.go` 起子进程时显式传它。`--exit-with-stdin` 退回它本来的职责
      （父进程没了就退出），不再兼职回答“谁写索引”。**行为零变动**（Go 仍 reconcile），
      变的是这句话从推断变成声明。
-127. **写 handler 不 reconcile（S52 新开，但补法未定）**：Go 的 `apply()` 里有
-     `view.Refresh()`（`internal/api/write.go:171`），写完立刻 `Reload`；Rust 的
-     `create::post`/`update::put`/`trash::change` 都没有对应步骤。后果是**同一个
-     客户端问同一个服务器两个实现得到两个答案**：`POST /contents` 后立即
-     `GET /contents/{id}`，Go 200、Rust 404（铁律 #188 禁止）。
-     S52 试过直接调 `published::rebuild`（reindex + build，加锁串行化），结果
-     `watching.spec.ts` 从 3/3 变 1/3 且**每次红的不一样**——写路径里的 build 与
-     watcher 的 120ms 去抖撞在同一个 `public/` 上。**待试的方向**：
-     ①写路径只 reindex（不 build），页面刷新继续交给 watcher；
-     ②让 watcher 暴露一个“立刻跑一次”的通道，写路径只发信号；
-     ③像 Go 那样给 `State` 一个 `refresh` 回调，但内部用同一把重入锁。
+127. ~~**写 handler 不 reconcile（S52 新开）**~~ → **已关闭（S54，D281）**：
+     修法不是内联 build，也不是只发信号——是给那条 channel 的每个消息带一个
+     `oneshot` 回执，写 handler `await` 唯一 builder 的下一次 pass。实测：
+     两侧 `POST /contents` → 201，紧接 `GET /posts/<slug>/` **第一次就 200**，
+     `?kind=post` 列表 `has-new=True`（`serve-writeread.ps1`）。
+128. **`serve` 还剩三条 flag 未定去留（S54）**：`--cache` / `--cache-query`（Go 的页面缓存，
+     默认 `strict`）与 `--pprof`（Go 专属 127.0.0.1:6060）。前两条是 Go 侧的性能优化，
+     Rust 的 serve 在 S48 已测到 **14/14 反超**，不存在“把它搬过来才能追上”的必要；
+     `--pprof` 是 Go runtime 的可观测面，Rust 对应物是 perf/flamegraph，不是同一个东西。
+     **待定**：是文档化不搬，还是改叫 `--cache` 也接上来。
