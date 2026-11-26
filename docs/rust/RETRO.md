@@ -2934,6 +2934,138 @@ CPU 账本:裸 tokio 17.5 → axum 框架 13.0 → kite 自己 **2.2**。
 `axum-floor` 用 `to_vec()` 那次,kite 显得比空服务还快。一个能让你“赢”的对照组,
 比一个让你输的对照组危险得多。
 
+---
+
+## S49（12-14）：从一个写作的人的位置上走一遍
+
+### 这一轮怎么开始的
+
+性能已经 14/14,峰值 449,726 rps,占 axum 地板的 86.7%。数字上没剩下什么能拿的了。
+用户问了一句变化很大的话:**“现在博客还差什么”**。
+
+我手里的东西很不适合回答它:246 个绿测试、几十份逐字节对拍、一份写到 §5.43 的文档。
+它们全都回答“已经做的那部分对不对”,没有一份回答“从零到发出去这条路通不通”。
+
+所以这一轮不读代码。我打开两个终端,左边 Go,右边 Rust,拿同一个空目录、
+同一份站点,把一个人建博客要做的每一步各跑一遍。
+
+### 先摆名单——然后发现名单不是答案
+
+差异一目了然:Rust 只有 `version/new/doctor/build/serve`,Go 还有
+`init/run/publish/list/index/theme/plugin/apps/ping/github/auth/openapi/import/...`。
+空目录下两个都拒启动,但 Go 有 `init` 能从零建站,Rust 没有。
+**从零建站那条路是断的。**
+
+如果我就停在这里,接下来三个月就是一条一条补命令。名单很好列,也很好交差。
+
+但我在第一步就撞到了一个不乖的东西。不是缺什么,是**已经有的那个做错了**。
+
+### 星号
+
+一个作者的 front matter:
+
+```yaml
+description: Written to stand *alone*.
+```
+
+同一份项目,`kite build` 后用浏览器打开列表页:
+
+- Go:`Written to stand alone.`
+- Rust:`Written to stand *alone*.`
+
+星号露在页面上。再给一条带 `&` 和引号的:
+
+- Go:`Fish & chips and a "quote".`
+- Rust:`Fish &amp;amp; chips and a &amp;quot;quote&amp;quot;.`
+
+读者看到 `&amp;`。
+
+`doctor` 说 `no problems found`。`build` 说 `58 rendered`,退出码 0。
+246 个测试全绿。**而页面上就是有星号。**
+
+这件事我花了一会儿才敢相信:一个把“逐字节对齐”当铁律的移植,把一个 6 个字符的
+标记漏了两个月——因为**没有任何一份测试的输入里,description 带过标记**。
+
+### 修法比 bug 贵
+
+根因很清楚:`described()` 的注释写的是 “what its front matter says, and nothing else”,
+它把原文直接交了。Go 的 `summarize(description, body)` 走 `markdown.Excerpt()`——
+description 与 body 用**同一个读法**,因为它们是同一只手写的。
+
+所以我把 `described()` 改成返回读过的纯文本。
+
+对拍立刻反过来。site2 的 `posts/note-19`:
+
+```
+- <meta name="description" content="Written to stand *alone*.">
++ <meta name="description" content="Written to stand alone.">
+```
+
+**Go 在 meta 标签里保留星号。**
+
+去读 Go:`model.go:194` 的 `Description()` 返回 raw meta;`build.go:766` 才把它
+交给 `markdown.Excerpt()` 去填 `summary.Excerpt`。同一个字段,**两个去处,两种读法**:
+
+- 进 `<meta name="description">` 的是**作者的原话**。那是搜索结果里读者第一眼看到的那句,
+  替他删星号就是改他的字。
+- 进列表页与 feed 的是**读过的纯文本**。那是离开页面被读的地方,标记在那里只会被看见。
+
+最后的形状是两个函数:`described()`(原文,给 meta)与 `summary_of()`(读过的,给列表)。
+
+**第一版改对了页面,改错了同一页的另一处。而这种错,只有把两处都渲染出来并排看才会出现。**
+
+### 一个没人问、但会咬人的问题
+
+顺手补 `serve --drafts` 时,我以为是个小事:底层 `Site::of(root, config, drafts)`
+一直支持,`build --drafts` 一直在用。断的只是中间那段:`Site::shared(root)` 把
+`drafts` 写死成 `false`。
+
+加参数、一路传下去,五分钟。
+
+但代码写到缓存那里停了:`Held` 是 `(PathBuf, u64, Arc<Site>, Instant)`,键是
+`(root, stamp)`。**`drafts` 不在键里。**
+
+后果不是“慢”,是错的:同一个进程里,带不带 `--drafts` 会命中同一份缓存。
+要么把草稿放到公开站上,要么把它从作者眼前藏走——**取决于哪个请求先到**。
+一个由时序决定的提交安全漏洞,加一个 bool 参数就能造出来。
+
+所以 `Held` 多了第三个字段。这和上一轮那些性能发现是同一个形状:
+**决定结果的那个参数,必须进决定结果的的那个地方。**
+
+### 名单又回来了,但它的意思变了
+
+这一轮结束时,名单本身几乎没变:`init` 没有,`publish` 没有,`new` 还不去重 slug,
+`serve` 还缺七个 flag。
+
+但我不再觉得那是这一轮的主菜。**一个每日用的命令里静静写着星号,和一个不存在的 `init`,
+哪一个更伤读者?**
+
+前者。而前者永远不会出现在名单上。
+
+### 一句真话
+
+**测试能守住你已经想到的东西,守不住你想不到的那一类。**
+
+246 个绿测试里,没有一个的 description 带 `*`。不是没人写,是没人**想到要写**。
+而“想到要写”的那个方法不是再写一个测试,是——
+
+**去站在用户的位置上,把东西用一遍。**
+
+第二句:**最危险的修复,是修对了一半。**
+把它改成走的 markdown,列表对了,meta 错了。如果我就坐一个小站对拍,
+两者都带描述而且句式相近,我会以为全对了。是那份 57 个文件的大站里**恰好有一篇**
+的 description 带了星号,才把它抬出来。**语料不够丰富的时候,对拍会骗你。**
+
+第三句:**一个参数到底影不影响结果,不是看它的名字,是看它出现在哪个判断里。**
+`drafts` 这两个月来一直在 `Site::of` 的签名里,一直在 `shown()` 的判断里,
+就只差没进缓存键。而我加它的时候,第一反应是“传下去就行”。
+
+
+
+
+
+
+
 
 
 

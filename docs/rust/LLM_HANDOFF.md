@@ -562,6 +562,24 @@ go test -count=1 -run Parity -v ./internal/cli/
     `wg/wrk` 的 releases **零个二进制**；`ae.c` 在 Windows 上落到 `select()`，
     `FD_SETSIZE` = 64——**连接数硬顶 64**。要量 c=32…512 就得自己写（tokio + 每请求延迟直方图），
     再用第三方（`bombardier`）交叉校准。**不要拿一个上不了并发数的工具报并发结论。**
+173. **[S49] 同一个字段，两个去处，两种读法**：`description` 进 meta 标签是**作者的原话**
+    （`Written to stand *alone*.`，星号保留），进列表和 feed 是**读过的纯文本**
+    （`Written to stand alone.`）。Go 分得很清楚（`Description()` 原文 / `Excerpt()` 读过），
+    Rust 曾把两者并成一个 `described()`。**“这串文本去哪”决定“要不要解析它”**——
+    替作者删星号是改他的字，而不删星号是让标记露在他读者眼前。两个都不算错，
+    **取决于它被写进了哪个标签**。
+174. **[S49] front matter 里的自由文本也是 markdown**：`description` 与 `body`
+    是同一只手写的，带 `*`、`[链接](url)`、`&amp;`。把它当纯文本交出去，页面上就会
+    出现星号和 `[docs](url)`；更阴的是**二次转义**——原文 `&amp;` 经主题的 escaper
+    变成 `&amp;amp;`，读者看到 `&amp;`。**不解析不等于原样，不解析往往会双重处理。**
+175. **[S49] 缓存键里少一个参与决定的参数，就是两个世界共用一个答案**：`Site::shared`
+    的键原本是 `(root, stamp)`；加 `drafts` 参数而不加进键，同一进程里带不带
+    `--drafts` 会命中同一份缓存——**要么把草稿放到公开站上，要么把它从作者眼前藏走**，
+    取决于哪个请求先到。**加参数时先问：这个参数会改变结果吗？会，就进键。**
+176. **[S49] 名单好列，语义要撞**：`doctor` 说 no problems、`build` 说 58 rendered、
+    测试全绿，而页面上就是有星号。**走一遍用户的路**（新建 → 写 → 预览 → 构建 → 发布），
+    每一步把两边渲染成 HTML 并排看，才能撞到这种错。命令清单只能告诉你“少什么”，
+    告诉不了你“已经有的那个做错了什么”。
 
 ---
 
@@ -3410,6 +3428,82 @@ CPU 账本:裸 tokio 17.5 µs → axum 框架 +13.0 µs → **kite 自己的代�
 管线上一段的时间会被下一段的重叠、预取、分支预测改掉,而“把它短路掉以后 rps 掉多少”
 是能直接相减的。
 
+### 5.44 S49：从“一个博客作者”的位置上走一遍 —— 缺的不是命令，是三处语义
+
+用户问的是**“现在博客还差什么”**,所以我没读代码,而是从一个写博客的人的位置上
+把整个流程走了一遍:新建站点 → 写文章 → 本地预览 → 构建 → 发布;每一步都拿
+Go 参考实现 `kite-go.exe` 并排跑同一条命令、同一份项目,比输出、比字节、比状态码。
+
+**先摆清缺的名单**(这是用户能看懂的那一半):Rust 侧只有
+`version/new/doctor/build/serve` 五个子命令,Go 侧还有
+`init/run/publish/list/index/theme/plugin/apps/ping/github/auth/openapi/import/
+wrapper/completion/help`。空目录下两个二进制都拒绝启动(`no kite.yaml found`),
+但 Go 有 `init` 能从零建站,Rust 没有——**从零建站那条路是断的**。
+
+**但名单不是答案。** 真正有害的是我在走流程时撞到的三件事,它们全都是
+**语义**问题,而不是“少了一条命令”:
+
+1. **`description` 没有被当成 markdown 读**(渲染 bug,已修)。
+   一个作者的 front matter 写着 `description: Written to stand *alone*.`。
+   Go 的列表页显示 `Written to stand alone.`,Rust 显示 `Written to stand *alone*.`——
+   星号露在页面上。同一份输入,`&amp;` 还更糟:Rust 输出 `&amp;amp;`,
+   即**二次转义**,读者看到的是 `&amp;`。
+
+   根因是 `described()` 的注释写的是“what its front matter says, **and nothing else**”,
+   于是它把原文直接交了出去。Go 的 `summarize(description, body)` 是
+   `markdown.Excerpt(description)`——**description 与 body 用同一个 markdown 读法**,
+   因为它们是同一只手写的。
+
+2. **但修法不能把两件事并成一件**(这是本条更值钱的一半)。
+   我第一版把 `described()` 改成返回“读成纯文本”的值,结果对拍立刻反过来:
+   site2 的 `posts/note-19` 里,Go 的 `<meta name="description"
+   content="Written to stand *alone*.">` **保留星号**,而我的去掉了。
+
+   Go 把两者分得很清楚(`internal/build/build.go:766`、`internal/render/model.go:194`):
+   - `Description()` → `item.Meta["description"]` 的**原文**。它进的是 meta 标签,
+     是搜索结果里读者第一眼看到的那句话。**替作者删星号就是改他的字。**
+   - `Excerpt()` → `markdown.Excerpt(description)`,即**读过的纯文本**。它进的是
+     列表和 feed,是离开页面被读的地方,标记在那里只会被看见。
+
+   所以最终是两个函数:`described()`(原文,给 meta)与
+   `summary_of()`(读过的,给列表与 feed)。**同一个字段,两个去处,两种读法。**
+
+3. **`kite serve --drafts` 不存在**,而它是“能写博客”的前提(已补)。
+   一个作者在草稿上按保存,然后在浏览器里打开 `content/posts/<slug>/`——
+   Rust 答 404。Go 答 200,19,387 字节。**一篇文章在发布之前根本看不见。**
+
+   底层其实早就有了:`Site::of(root, config, drafts)` 收 `drafts`,
+   `shown()` 按 `IsPublic` 判——`build --drafts` 一直在用它。断的是**中间那段**:
+   `Site::shared(root)` 把 `drafts` 硬编码成 `false`,而 `State` 里根本没有这个字段,
+   `serve` 也没有这个 flag。所以我补的是一条**已有能力没接上线**的链:
+   flag → `State.drafts` → `render::page(.., drafts)` → `Site::shared_with(root, drafts)`
+   → `Site::of(root, config, drafts)`。
+
+   **补这条链时唯一的真陷阱:`drafts` 必须进缓存键。**
+   `Site::shared` 的缓存键原本只有 `(root, stamp)`。只加参数不修改键的话,
+   同一个进程里带不带 `--drafts` 会命中同一份缓存——**要么把草稿放到公开站上,
+   要么把草稿从作者眼前藏起来**,取决于哪个先到。所以 `Held` 从
+   `(PathBuf, u64, Arc<Site>, Instant)` 变成 `(PathBuf, u64, bool, Arc<Site>, Instant)`。
+
+   实测两边逐项一致:不带 flag 时草稿 404;带 flag 时草稿 200(19,035 字节);
+   首页两边**都不**列草稿(首页命中的是构建产物,而构建从不写草稿——这不是 Rust 的缺陷);
+   `/api/v1/contents` 两边草稿各出现 3 次。
+
+**顺手补的两件**:`serve --open`(Go 的 `rundll32 url.dll,FileProtocolHandler` /
+`open` / `xdg-open`,失败只警告,不阻塞服务)与 **`kite run`**——就是
+“serve + drafts + write + open”。`run` 刻意做成 `Run::into_serve()` 而不是
+第二份 `run()` 主体:**两个副本会漂移,而漂移的那个是作者每天用的那个。**
+
+**验证**:`kite-cli --bins` **246 passed**(+3:两个 `described`/`summary_of` 分工、
+一个 skim 的 description-markdown);`kite-site` **144 passed**(+1);
+clippy `-D warnings` 与 `cargo fmt --check` 干净;对拍 **site1 0 / site2 1(仍只有
+D173 高亮分词)/ orderprobe 0 / base1 0**;`excerptprobe` 七条 description 语义
+(emph/strong/code/link/entity/escaped/tildes)**逐字与 Go 相同**;e2e **17/1**(基线)。
+
+**这一轮的方法论**:名单好列,**语义要撞**。`description` 那条只有把两边渲染成
+HTML 放在一起看才会发现——`doctor` 说 `no problems found`,`build` 说
+`58 rendered`,测试全绿,而页面上就是有星号。
+
 ---
 
 ## 6. 决策日志
@@ -3673,6 +3767,10 @@ CPU 账本:裸 tokio 17.5 µs → axum 框架 +13.0 µs → **kite 自己的代�
 | D255 | 12-13 | **`FoundHeaders` 只存算出来的两个头，`Content-Type` 借表** | `etag`/`last_modified` 存 `HeaderValue`（算一次，之后是原子加一）；`content_type` **不进** `FoundHeaders`，改为 `kind_of()` 返回 `&'static str` 直接写进答案。曾把三个头全改成 `String`（理由：拷贝比原子便宜），实测**全面变慢**（CSS 5.31× → 4.38×）—— `String::clone` 是 `malloc`，在二十线程上过分配器 |
 | D256 | 12-13 | **`kind_of()` 从 `'static` 表借用** | `content_type()` 保留为 `String` 包装给少数要 owned 的调用方；热路径（`names_a_page`、`served`）走 `kind_of` 零分配。表内键已小写，表外扩展名当页面（失败方向安全，§7-106） |
 | D257 | 12-13 | **`encode` 的大小写比较就地做** | `negotiate` 用 `holds(value, word)`（`windows().any(eq_ignore_ascii_case)`），`text_like` 用 `TEXT_LIKE: [&str; 12]` + `eq_ignore_ascii_case`；原实现每请求各一次 `to_ascii_lowercase()` 分配 |
+| D258 | 12-14 | **`described()` 返回原文（给 meta），`summary_of()` 返回读过 markdown 的纯文本（给列表与 feed）** | 直接把描述当纯文本交出，页面会露出 `*alone*` 与 `[docs](url)`，且 `&amp;` 被二次转义成 `&amp;amp;`；但把 `described()` 整体改成“读过”又会让 meta 标签里的星号消失——而 Go 保留它。同一个字段两个去处，必须两种读法（铁律 #173） |
+| D259 | 12-14 | **`Site::shared_with(root, drafts)`；`Held` 元组加 `bool`** | 原 `shared()` 把 `drafts` 写死为 `false`，而底层 `Site::of` 一直支持它：断的是中间那段。**这个 bool 必须进缓存键**，否则带不带 `--drafts` 的两个服务器（或同一进程的两种启动）会共用一份站（铁律 #175） |
+| D260 | 12-14 | **`serve --drafts` / `--open`；`kite run` = `Run::into_serve()`** | `run` 写成第二份 `run()` 主体会与 `serve` 漂移，而漂移的那个是作者每天用的。`--open` 在监听器绑定后调用平台命令（`rundll32`/`open`/`xdg-open`），不等子进程、失败只警告，“没有浏览器的机器”仍然能服务 |
+| D261 | 12-14 | **`render::page` 直接收 `drafts`（不保留无参包装）** | 包装函数一旦没人调就是 `dead_code`；而“默认 `false` 的隐式入口”正是遗下 `--drafts` 那个洞的同一个形状。参数显式传到底 |
 
 
 ---
@@ -4103,3 +4201,23 @@ CPU 账本:裸 tokio 17.5 µs → axum 框架 +13.0 µs → **kite 自己的代�
      但没有造那种站验证过超过上限后的行为（只是不再写回，不是错）。
 114. **同一份 `rss.xml` 在 Go 服务“预热”前后差 16%（S48）**：重启后 75,362，连跑一阵后 87,290。
      没查清是 GC 稳定、还是文件缓存/端口重用；所以**每轮对比两侧都要重启**（铁律 #171）。
+115. **`serve --drafts` 与 `--open` 已补（S49）**，但 `serve` 仍缺 `--watch`/`--live-reload`/
+     `--quiet`/`--cache`/`--cache-query`/`--impl`/`--rust-bin`/`--pprof`；`--watch` 与
+     `--live-reload` 对 Rust 是**恒开**（`published::start` 的 watcher 不可关），而 Go 能关——
+     “关掉热重建”目前做不到。
+116. **`--admin` 的默认方向两边相反（S49）**：Go `serve` 不加 `--admin` 时 `/admin/`、`/api/v1/*`
+     **全 404**（只答址站页面）；Rust 恒挂载。所以无 flag 对拍时会看到“Rust 200 / Go 404”一大片。
+     对拍时必须给 Go 加 `--admin`（已写入 S49 流程）；是否要把 Rust 改成同默认待拍板——
+     改了会让“直接跑起来就有后台”这个便利消失。
+117. **Rust CLI 缺 `init`/`run`/`publish` 等子命令（S49）**：`run` 已补（`Run::into_serve`）。
+     仍缺 `init`（从零建站——当前空目录两个实现都拒：`no kite.yaml found`）、`publish`
+     （`--all`/`--push`/`--rebase`）、`list`/`index`/`theme`/`plugin`/`apps`/`ping`/`github`/
+     `auth`/`openapi`/`import`/`wrapper`/`completion`。**从零建站到发布这整条路仍未走通。**
+118. **`kite new` 不去重 slug（S49）**：Go 同名第二次生成 `my-first-post-2`，Rust 生成
+     `my-first-post`（不报错，可能覆写或共用一个目录）。写博客主路径上的真 bug，待修。
+119. **`GET /api/v1/github` 方向相反（S49）**：Rust 答 200/241B，Go 答 501。同一个请求，
+     一个说“有已知发布者”，一个说“这条路没实现”。需查 Go 为何 501。
+     `/api/v1/publish` 大小差（165 vs 121）同待解释。
+120. **`/api/v1/contents` 在 `serve` 无 `--write` 时只 30B（S49）**：同目录加 `--write` 后 9,792B；
+     Go 加 `--admin --drafts` 后 10,663B。读模型（Turso 索引）在没有写权限时似乎没建。
+     需确认“读也要先有索引”是不是 Go 的行为，还是 Rust 的遗漏。

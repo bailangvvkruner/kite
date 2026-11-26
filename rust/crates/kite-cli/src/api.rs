@@ -187,6 +187,7 @@ pub async fn handle(
             parts.uri.path(),
             &parts.method,
             &parts.headers,
+            state.drafts,
         );
     };
     let path = path.to_owned();

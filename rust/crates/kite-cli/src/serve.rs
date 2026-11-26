@@ -5,6 +5,41 @@
 
 use clap::Args;
 
+/// `kite run`: the shortest path from a checkout to a page on screen.
+///
+/// It is [Serve] with the three answers an author at their own desk wants
+/// already given -- the drafts are in, the studio may write, and a browser
+/// opens on what was just served -- and the same two flags an author might
+/// still want to change: where it listens.
+#[derive(Debug, Args)]
+pub struct Run {
+    /// address to listen on (default 127.0.0.1)
+    #[arg(long, default_value = "127.0.0.1")]
+    addr: String,
+
+    /// port to listen on, or 0 to pick a free one
+    #[arg(short = 'p', long, default_value_t = 1717)]
+    port: u16,
+
+    /// do not open a browser
+    #[arg(long)]
+    no_open: bool,
+}
+
+impl Run {
+    /// The server this command starts.
+    pub fn into_serve(self) -> Serve {
+        Serve {
+            addr: self.addr,
+            port: self.port,
+            write: true,
+            drafts: true,
+            open: !self.no_open,
+            exit_with_stdin: false,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct Serve {
     /// address to listen on (default 127.0.0.1)
@@ -23,6 +58,19 @@ pub struct Serve {
     /// deployment takes them, which is what the studio asks.
     #[arg(long)]
     write: bool,
+
+    /// include unpublished content
+    ///
+    /// A page an author is still writing has to be at its address before it is
+    /// published, or there is nothing to look at. A deployment never serves
+    /// one: it is started without this, and the studio's preview is the way to
+    /// see a draft from somewhere else.
+    #[arg(long)]
+    drafts: bool,
+
+    /// open the site in a browser
+    #[arg(long)]
+    open: bool,
 
     /// stop when the process that started this one is gone
     ///
@@ -71,6 +119,7 @@ impl Serve {
             self.write,
             !elsewhere,
             waiting.then(crate::setup::Setup::new),
+            self.drafts,
         )
         .await?;
         // The site as a build writes it, kept current while an author types.
@@ -87,6 +136,14 @@ impl Serve {
         if !crate::web::built() {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
+        if self.open {
+            // Asked for only when the listener is bound, so a browser is never
+            // sent to a port that nothing is on. It is a convenience, so a
+            // machine with no browser (a container, a headless box) still
+            // serves: the warning says what did not happen and the server
+            // carries on.
+            open_browser(&told_where(&self.addr, local.port()));
+        }
         // The admin's files first; everything else is the API or a 404. The
         // request comes along because two routes answer about it rather than
         // about the project: `GET /auth/session` reads the cookie, and a save
@@ -97,6 +154,34 @@ impl Serve {
         };
         axum::serve(listener, crate::web::router().fallback(api)).await?;
         Ok(())
+    }
+}
+
+/// Opens the site in the browser a person is already looking at.
+///
+/// What it runs is the platform's own way of handing a URL to whatever is
+/// registered for it, which is what the Go side runs: `rundll32` on Windows,
+/// `open` on macOS, `xdg-open` elsewhere. Nothing waits for it: a browser
+/// outlives the command that started it, and a server that waited for one to
+/// close would stop serving when it did.
+fn open_browser(url: &str) {
+    let open = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    let opened = if cfg!(target_os = "windows") {
+        open("rundll32", &["url.dll,FileProtocolHandler", url])
+    } else if cfg!(target_os = "macos") {
+        open("open", &[url])
+    } else {
+        open("xdg-open", &[url])
+    };
+    if let Err(err) = opened {
+        eprintln!("warning: could not open a browser at {url}: {err}");
     }
 }
 

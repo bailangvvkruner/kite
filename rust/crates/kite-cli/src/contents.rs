@@ -66,6 +66,15 @@ pub struct State {
     /// every page of itself, and drawing it again for each one would make the
     /// trial slower than the site it is trying.
     pub previews: Arc<crate::previews::Previews>,
+    /// Whether an unpublished page is served at its address.
+    ///
+    /// A server an author runs for their own eye is started with this on, so
+    /// that a page they are still writing can be looked at before it is
+    /// published; a deployment is started with it off, and a draft is a 404
+    /// there. It is the Go side's `--drafts`, and it changes what a page drawn
+    /// from the project contains -- never what a build wrote, since a build
+    /// writes no draft.
+    pub drafts: bool,
 }
 
 impl State {
@@ -75,6 +84,7 @@ impl State {
         writable: bool,
         may_open: bool,
         setup: Option<Arc<crate::setup::Setup>>,
+        drafts: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let project = Live::open(root)?;
         let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
@@ -88,6 +98,7 @@ impl State {
             apps: Apps::new(root),
             setup,
             previews: Arc::new(crate::previews::Previews::new()),
+            drafts,
         }))
     }
 

@@ -163,17 +163,23 @@ impl PlannedItem {
 }
 
 /// The site in the cache, if it is the one `root` holds at `stamp`.
-fn cached(cache: &Option<Held>, root: &Path, stamp: u64) -> Option<Arc<Site>> {
-    let (cached_root, cached_stamp, site, _) = cache.as_ref()?;
-    if cached_root == root && *cached_stamp == stamp {
+fn cached(cache: &Option<Held>, root: &Path, stamp: u64, drafts: bool) -> Option<Arc<Site>> {
+    let (cached_root, cached_stamp, cached_drafts, site, _) = cache.as_ref()?;
+    if cached_root == root && *cached_stamp == stamp && *cached_drafts == drafts {
         return Some(Arc::clone(site));
     }
     None
 }
 
-/// A site, the shape its files had when it was read, and when that reading was
-/// last checked against the file system.
-type Held = (PathBuf, u64, Arc<Site>, Instant);
+/// A site, the shape its files had when it was read, whether it was read with
+/// the drafts in, and when that reading was last checked against the file
+/// system.
+///
+/// The drafts are part of the key and not an afterthought: one server may show
+/// a project with an unpublished page in it while another shows the same
+/// project without one, and a cache that answered either from the other's
+/// reading would put a draft on a public site -- or hide it from its author.
+type Held = (PathBuf, u64, bool, Arc<Site>, Instant);
 
 /// The site the last request read, and the shape its files had then.
 ///
@@ -423,7 +429,13 @@ impl Site {
     /// The stamp is still taken, but rarely: it is the fallback for a change the
     /// watcher could not report, and a sighted read of the project every so
     /// often is cheap enough to keep the cache honest.
-    pub fn shared(root: &Path) -> anyhow::Result<Arc<Site>> {
+    /// The project at `root`, read with the drafts in or out as asked.
+    ///
+    /// A server started for an author's own eye is started with the drafts in:
+    /// a page they are still writing has to be at its address before it is
+    /// published, or there is nothing to look at. A deployment is started
+    /// without them, and the two must not share a reading.
+    pub fn shared_with(root: &Path, drafts: bool) -> anyhow::Result<Arc<Site>> {
         watch(root);
         let cache = CACHE.get_or_init(|| RwLock::new(None));
         let now = millis();
@@ -436,8 +448,9 @@ impl Site {
             let held = cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((cached_root, _, site, _)) = held.as_ref()
+            if let Some((cached_root, _, cached_drafts, site, _)) = held.as_ref()
                 && cached_root == root
+                && *cached_drafts == drafts
             {
                 return Ok(Arc::clone(site));
             }
@@ -447,7 +460,7 @@ impl Site {
             let held = cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(site) = cached(&held, root, stamp) {
+            if let Some(site) = cached(&held, root, stamp, drafts) {
                 LAST_LOOK.store(now, Ordering::Relaxed);
                 return Ok(site);
             }
@@ -458,13 +471,19 @@ impl Site {
         let mut held = cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(site) = cached(&held, root, stamp) {
+        if let Some(site) = cached(&held, root, stamp, drafts) {
             LAST_LOOK.store(now, Ordering::Relaxed);
             return Ok(site);
         }
-        let site = Arc::new(Site::open(root)?);
+        let site = Arc::new(Site::open_for_build(root, drafts)?);
         LAST_LOOK.store(millis(), Ordering::Relaxed);
-        *held = Some((root.to_path_buf(), stamp, Arc::clone(&site), Instant::now()));
+        *held = Some((
+            root.to_path_buf(),
+            stamp,
+            drafts,
+            Arc::clone(&site),
+            Instant::now(),
+        ));
         Ok(site)
     }
 
@@ -1430,7 +1449,7 @@ fn page(
         .collect();
 
     Page {
-        excerpt: described(&item).unwrap_or_else(|| skim.excerpt.clone()),
+        excerpt: summary_of(&item).unwrap_or_else(|| skim.excerpt.clone()),
         skim_excerpt: skim.excerpt,
         content: rendered.html,
         toc: rendered.toc,
@@ -1566,7 +1585,12 @@ fn layout_of(item: &Item) -> String {
     }
 }
 
-/// A page's own description: what its front matter says, and nothing else.
+/// A page's own description as the author wrote it, and nothing else.
+///
+/// This is what fills the `description` of the page's meta tag, where a person
+/// reading a search result first meets the page. It is not read as markdown:
+/// what a theme writes there is text, and to strip `*` from it would be to
+/// edit the author's words. The excerpt is the markdown-free one.
 fn described(item: &Item) -> Option<String> {
     ["description", "summary"].iter().find_map(|key| {
         item.meta.iter().find_map(|(name, value)| {
@@ -1580,6 +1604,23 @@ fn described(item: &Item) -> Option<String> {
                 _ => None,
             }
         })
+    })
+}
+
+/// A page's own description read as markdown, which is what a listing shows.
+///
+/// A description is written by the same hand as the body and with the same
+/// habits -- emphasis, a link, an ampersand typed as an entity -- so it is read
+/// the way a body is read. What comes out is plain text: a summary is read away
+/// from its page, in a list and in a feed, where markup would be shown rather
+/// than obeyed.
+fn summary_of(item: &Item) -> Option<String> {
+    described(item).and_then(|text| {
+        let read = kite_site::skim::excerpt(&text);
+        match read.trim().is_empty() {
+            true => None,
+            false => Some(read),
+        }
     })
 }
 
@@ -1995,5 +2036,74 @@ impl NavLink {
             url: url.to_owned(),
             current: url == here,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Reads a description the way a page does, starting from a body whose
+    /// front matter says only what the test wants it to say.
+    fn read(description: &str) -> (Option<String>, Option<String>) {
+        let item = item_with(description);
+        (described(&item), summary_of(&item))
+    }
+
+    /// An item whose front matter carries one description.
+    fn item_with(description: &str) -> kite_site::item::Item {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // Quoted, so that a description made only of markup is still a string
+        // to YAML rather than a value YAML refuses.
+        let quoted = format!("'{}'", description.replace('\'', "''"));
+        let root = std::env::temp_dir().join(format!(
+            "kite-described-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).expect("create the project");
+        std::fs::write(root.join("kite.yaml"), "site:\n  title: A site\n")
+            .expect("write the project");
+        let config = kite_site::config::load(&root).expect("load the project");
+        let kinds = types::kinds(&config).expect("declares");
+        let post = kinds
+            .iter()
+            .find(|kind| kind.kind == "post")
+            .expect("a post kind");
+        let source = format!(
+            "---\nid: 01M8BTG9AAABDF6KTT6EKYWD99\ntitle: A note\nslug: a-note\nstatus: published\ndescription: {quoted}\n---\n\nThe body speaks here.\n"
+        );
+        let item =
+            kite_site::item::decode(post, "content/posts/a-note", "index.md", source.as_bytes())
+                .expect("an item");
+        std::fs::remove_dir_all(&root).ok();
+        item
+    }
+
+    #[test]
+    fn a_description_is_quoted_as_written_and_summarized_as_read() {
+        let (quoted, summarized) = read("Written to stand *alone*.");
+        // What fills the page's meta tag is the author's own words: a search
+        // result shows them, and stripping `*` would edit the author.
+        assert_eq!(quoted.as_deref(), Some("Written to stand *alone*."));
+        // What a list shows is those words as a reader would have read them.
+        assert_eq!(summarized.as_deref(), Some("Written to stand alone."));
+    }
+
+    #[test]
+    fn a_description_that_is_only_markup_leaves_the_body_to_speak() {
+        let (quoted, summarized) = read("**");
+        assert_eq!(quoted.as_deref(), Some("**"));
+        assert_eq!(summarized, None, "nothing to quote, so the body is used");
+    }
+
+    #[test]
+    fn an_excerpt_that_no_page_describes_is_the_opening_of_the_body() {
+        // The same rule skim applies to a body it reads on its own.
+        assert_eq!(
+            kite_site::skim::excerpt("The *opening* of it."),
+            "The opening of it."
+        );
     }
 }

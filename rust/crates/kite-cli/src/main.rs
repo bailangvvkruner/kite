@@ -104,6 +104,9 @@ enum Cmd {
 
     /// Serve the admin and the read model API
     Serve(serve::Serve),
+
+    /// Start writing: serve the site, drafts included, and open it
+    Run(serve::Run),
 }
 
 fn main() -> std::process::ExitCode {
@@ -138,6 +141,25 @@ fn main() -> std::process::ExitCode {
                 }
             };
             match runtime.block_on(serve.run()) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("kite: {err:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        Cmd::Run(run) => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("kite: {err}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(run.into_serve().run()) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("kite: {err:#}");

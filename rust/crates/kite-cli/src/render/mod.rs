@@ -29,11 +29,21 @@ use axum::response::{IntoResponse, Response};
 /// server whose first rebuild has not finished, an address nothing is
 /// published at — is drawn from the project, which is the slower path and the
 /// reason the faster one is allowed to be trusted.
-pub fn page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Response {
+///
+/// `drafts` says whether the drawn pages include what an author has not
+/// published. A build never writes a draft, so the trusted path needs no
+/// answer to it: there is nothing there for it to leak.
+pub fn page(
+    root: &Path,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    drafts: bool,
+) -> Response {
     if let Some(response) = published_page(root, path, method, headers) {
         return response;
     }
-    render_page(root, path, method, headers)
+    render_page(root, path, method, headers, drafts)
 }
 
 /// The page a build wrote, when one is there for this address.
@@ -54,8 +64,14 @@ pub fn published_page(
 }
 
 /// One page of the site, drawn from the project as the disk holds it now.
-fn render_page(root: &Path, path: &str, method: &Method, headers: &HeaderMap) -> Response {
-    let site = match site::Site::shared(root) {
+fn render_page(
+    root: &Path,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    drafts: bool,
+) -> Response {
+    let site = match site::Site::shared_with(root, drafts) {
         Ok(site) => site,
         // A project whose `kite.yaml` will not parse is not served as a site;
         // the studio still says what is wrong with it.

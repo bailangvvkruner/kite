@@ -1646,6 +1646,36 @@ mod tests {
     }
 
     #[test]
+    fn a_description_is_read_as_markdown() {
+        // A description is written by the same hand as a body. It is read the
+        // way a body is read, and what a listing shows of it is plain text.
+        assert_eq!(
+            excerpt("Written to stand *alone*."),
+            "Written to stand alone."
+        );
+        assert_eq!(excerpt("A **bold** claim."), "A bold claim.");
+        assert_eq!(excerpt("Struck ~~out~~ words."), "Struck out words.");
+        assert_eq!(
+            excerpt("Read the [docs](https://example.com/docs) now."),
+            "Read the docs now."
+        );
+        // A code span keeps what it holds, and loses its own marks.
+        assert_eq!(
+            excerpt("Call `kite build` first."),
+            "Call kite build first."
+        );
+        // An entity is one character to a reader. What an excerpt hands back
+        // is text, not HTML: the theme escapes it at the point of writing, so
+        // an ampersand arrives here as an ampersand.
+        assert_eq!(
+            excerpt("Fish &amp; chips and a &quot;quote&quot;."),
+            "Fish & chips and a \"quote\"."
+        );
+        // An escaped mark is a mark, not markup.
+        assert_eq!(excerpt(r"A literal \* star."), "A literal * star.");
+    }
+
+    #[test]
     fn a_divider_says_where_the_summary_ends() {
         let (excerpt, words, _) = read(
             "Opening words.\n\n<!--more-->\n\nThe rest of it, which is long enough to be cut out.\n",
