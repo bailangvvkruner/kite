@@ -34,6 +34,8 @@ mod lock;
 mod media;
 // One item, written from the command line by the same rules a save uses.
 mod new;
+
+mod init;
 // `kite doctor`: what the project's own files say is wrong with it.
 mod doctor;
 // A body of parts: the one shape an upload arrives in.
@@ -96,6 +98,9 @@ enum Cmd {
     /// Create a content item
     New(new::New),
 
+    /// Create a new Kite project
+    Init(init::Init),
+
     /// Check the project for problems
     Doctor(doctor::Doctor),
 
@@ -125,6 +130,7 @@ fn main() -> std::process::ExitCode {
     match cmd {
         Cmd::Version => version::run(cli.json),
         Cmd::New(cmd) => new::run(cmd, cli.json),
+        Cmd::Init(cmd) => init::run(cmd, cli.json),
         Cmd::Doctor(cmd) => doctor::run(cmd, cli.json),
         Cmd::Build(cmd) => build::run(cmd, cli.json),
         Cmd::Serve(serve) => {

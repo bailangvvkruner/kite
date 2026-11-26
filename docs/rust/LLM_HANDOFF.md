@@ -580,6 +580,15 @@ go test -count=1 -run Parity -v ./internal/cli/
     测试全绿，而页面上就是有星号。**走一遍用户的路**（新建 → 写 → 预览 → 构建 → 发布），
     每一步把两边渲染成 HTML 并排看，才能撞到这种错。命令清单只能告诉你“少什么”，
     告诉不了你“已经有的那个做错了什么”。
+177. **[S49] 嵌入的模板不能重写，只能搬**：`kitew`、`kitew.ps1`、两个 workflow 是
+    项目的一部分、属于作者，**一个字节都不应因实现语言而变**。拷成品作为模板时，
+    先把已被替换掉的东西改回占位符（`branches: [main]` → `branches: [@@BRANCH@@]`）——
+    **拷的是成品，用的却是模板，这两个很容易搞反。**
+178. **[S49] 报告里的路径跟着机器走，文件里的路径不跟**：`.github\workflows\deploy.yml`
+    是人要在 shell 里找的；`.github/workflows/deploy.yml` 是 YAML 里的。**同一个字符串，
+    两个去处，两种写法**——与铁律 #173 同一个形状。
+179. **[S49] 脚手架只写被问到的键**：把每个默认值都写进 `kite.yaml`，等于把今天的默认
+    冻结进今天建的每一个项目。**一个只写“被回答的那几句”的配置文件，才是能一直在前滚的。**
 
 ---
 
@@ -3504,6 +3513,39 @@ D173 高亮分词)/ orderprobe 0 / base1 0**;`excerptprobe` 七条 description �
 HTML 放在一起看才会发现——`doctor` 说 `no problems found`,`build` 说
 `58 rendered`,测试全绿,而页面上就是有星号。
 
+### 5.44 续：`kite init` —— 把“从零建站”那条断掉的路径接上
+
+上一节盘点出的第一个真缺口是“空目录下两个实现都拒启动,而 Go 有 `init`”。
+补它的时候有一条纪律:/**不要重新发明模板**。
+
+`kite init --yes` 在 Go 侧写出六个文件:`kite.yaml`(197B)、`.gitignore`(17B)、
+`kitew`(3279B)、`kitew.ps1`(6074B)、`.github/workflows/deploy.yml`(2932B)、
+`…/scheduled.yml`(1575B)。前两个是根据答案拼的,后四个是**嵌入的固定文件**——
+它们属于项目、属于作者,一个字节都不应该因实现语言而变。
+
+所以后四个直接从 Go 的 `internal/kitew/` 拷进 `rust/crates/kite-cli/src/starter/`,
+用 `include_str!` 带进二进制。实测两边产出**六个文件 SHA256 全同**。
+
+`deploy.yml` 里的分支名要从 `@@BRANCH@@` 填成 `main`——而 Go 产出的文件里占位符
+已经被替掉了,所以拷完要把 `branches: [main]` 改回 `branches: [@@BRANCH@@]`
+才是模板本身。**拷的是成品,用的却是模板,这两个很容易搞反。**
+
+**两个只有对拍才会暴露的细节**:
+
+1. **路径分隔符**。报告里说 `.github/workflows/deploy.yml` 还是
+   `.github\workflows\deploy.yml`?Go 用 `filepath.Join`,在这台机器上答案是后者。
+   文件本身用 `/` 是对的(那是 YAML 里的路径),**只有报告里的那两行跟着机器走**。
+   五组参数对拍第一轮就是栽在这 4 个反斜杠上。
+2. **`kite.yaml` 只写被问到的键**。没有 `author` 就不写空行,没有 workflow 就不写
+   `publish:` 段。写全默认值是错的:那会把今天的默认冻结进今天建的每一个项目。
+
+**验证**:`kite-cli --bins` **255 passed**(+9:模板字节数、`@@BRANCH@@` 替换、
+五条 YAML 引号规则、相对路径、配置只写被问到的键);五组参数
+(`--yes` / `--workflow=false` / `--ping=false` / 带标题与作者 / 带语言与地址)
+的 `kite.yaml` 与**输出文本全部逐字节相同**;建站 → `new post` → `doctor` →
+`build` → `serve` 整条走通(`7 target(s)` 两边同、serve 首页两边 200);
+build 产物行尾归一后 **1 个文件不同**且那个文件里只有 ULID 一行(随时刻变)。
+
 ---
 
 ## 6. 决策日志
@@ -3771,6 +3813,9 @@ HTML 放在一起看才会发现——`doctor` 说 `no problems found`,`build` �
 | D259 | 12-14 | **`Site::shared_with(root, drafts)`；`Held` 元组加 `bool`** | 原 `shared()` 把 `drafts` 写死为 `false`，而底层 `Site::of` 一直支持它：断的是中间那段。**这个 bool 必须进缓存键**，否则带不带 `--drafts` 的两个服务器（或同一进程的两种启动）会共用一份站（铁律 #175） |
 | D260 | 12-14 | **`serve --drafts` / `--open`；`kite run` = `Run::into_serve()`** | `run` 写成第二份 `run()` 主体会与 `serve` 漂移，而漂移的那个是作者每天用的。`--open` 在监听器绑定后调用平台命令（`rundll32`/`open`/`xdg-open`），不等子进程、失败只警告，“没有浏览器的机器”仍然能服务 |
 | D261 | 12-14 | **`render::page` 直接收 `drafts`（不保留无参包装）** | 包装函数一旦没人调就是 `dead_code`；而“默认 `false` 的隐式入口”正是遗下 `--drafts` 那个洞的同一个形状。参数显式传到底 |
+| D262 | 12-14 | **`init` 的四个固定文件用 `include_str!` 嵌入 `src/starter/`，直接从 Go 的 `internal/kitew/` 拷** | 它们是项目的一部分、属于作者；重写一遍就是赌自己能把 3279 字节的 shell 和 2932 字节的 YAML 写得一模一样。实测六个产出文件 SHA256 全同 |
+| D263 | 12-14 | **`init` 不提问（无交互面试）**：只走 `--yes` 等价的默认路径 + flags | 当前会话的目标是“路能走通”；一个需要终端才能在 CI 里卡死的面试会在 Dockerfile 里永远等下去。Go 的 `interactive()` 也把管道当“没人可问”。交互层不阻塞能力层 |
+| D264 | 12-14 | **`init` 不写 `kite.lock`（构建自源码时）**，并在报告里说为什么 | 与 Go 一致：`kitew` 在，但没有 release 可钉；`doctor` 报的是同一句“run 'kite wrapper'”。实测两边 `doctor` 输出逐字相同 |
 
 
 ---
@@ -4209,12 +4254,14 @@ HTML 放在一起看才会发现——`doctor` 说 `no problems found`,`build` �
      **全 404**（只答址站页面）；Rust 恒挂载。所以无 flag 对拍时会看到“Rust 200 / Go 404”一大片。
      对拍时必须给 Go 加 `--admin`（已写入 S49 流程）；是否要把 Rust 改成同默认待拍板——
      改了会让“直接跑起来就有后台”这个便利消失。
-117. **Rust CLI 缺 `init`/`run`/`publish` 等子命令（S49）**：`run` 已补（`Run::into_serve`）。
-     仍缺 `init`（从零建站——当前空目录两个实现都拒：`no kite.yaml found`）、`publish`
+117. **Rust CLI 缺子命令（S49）**：`init` 与 `run` 已补；仍缺 `publish`
      （`--all`/`--push`/`--rebase`）、`list`/`index`/`theme`/`plugin`/`apps`/`ping`/`github`/
-     `auth`/`openapi`/`import`/`wrapper`/`completion`。**从零建站到发布这整条路仍未走通。**
-118. **`kite new` 不去重 slug（S49）**：Go 同名第二次生成 `my-first-post-2`，Rust 生成
-     `my-first-post`（不报错，可能覆写或共用一个目录）。写博客主路径上的真 bug，待修。
+     `auth`/`openapi`/`import`/`wrapper`/`completion`。**从零建站到发布：前两个已通，发布还断着。**
+118. ~~**`kite new` 不去重 slug（S49）**~~ —— **误报，已测证为两边一致**（S49 末）。
+     在空的内容目录下连续两次 `new post 'my first post'`，Rust 与 Go 都得到
+     `content/posts/my-first-post/index.md` 与 `content/posts/my-first-post-2/index.md`。
+     `new.rs` 里本来就有三个去重测试（`a_second_title_of_the_same_name_gets_the_next_number` 等）。
+     当时看到“不去重”是拿旧二进制跑旧项目得到的。**教训：现象先归因到二进制，再归因到代码。**
 119. **`GET /api/v1/github` 方向相反（S49）**：Rust 答 200/241B，Go 答 501。同一个请求，
      一个说“有已知发布者”，一个说“这条路没实现”。需查 Go 为何 501。
      `/api/v1/publish` 大小差（165 vs 121）同待解释。
