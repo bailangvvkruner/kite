@@ -545,6 +545,23 @@ go test -count=1 -run Parity -v ./internal/cli/
     427,133 ns → 838 ns。按**整个站共多少字节**限，不按单个文件限。
 168. **[S47] 每请求会分配的东西，先问“它会不会变”**：`static_roots()` 每请求新建一个 `Vec` 加三个 `PathBuf`，
     而它一个站不变。**一个站不变的东西放进 `OnceLock`**（与 `static_roots`/`published().get_or_init` 同一套）。
+169. **[S48] 减法探针比计时探针可靠**：在管线里戳时间会被下一段的重叠/预取/分支预测改掉。
+    把一段**短路掉**再看 rps 掉多少，才是这一段真的成本。同一次实验里，“有头”与“无头”
+    差 49,000 rps，而“查不查 `published::of()`”在噪声里（554,918 反而比 506,964 高）。
+    试加一条 `OnceLock<u8>` 选级别的探针，比任何外部工具都快：它就在 Go 的断点位置上。
+170. **[S48] 响应头是二十线程上的公共 cache line**：`HeaderValue` 是引用计数字节。
+    **一个对每个请求都一样、又被全部线程 clone 的 `HeaderValue`，就是一根反复失效的 cache line。**
+    能借 `'static` 表的（`Content-Type` → `kind_of()`）就不要存 `HeaderValue`；
+    **但也不要一律改 `String`**：`String::clone` 是一次 `malloc`，在二十线程上过分配器，
+    实测比原子更差（静态 CSS 5.31× → 4.38×）。判据是**这个头是表里借来的还是算出来的**：
+    借得来的借，算得贵的存 `HeaderValue`（原子），别造字符串。
+171. **[S48] 对比前先把对方预热**：Go 服务重启后 `rss.xml` 是 75,362，连跑一阵后报 87,290
+    （+16%，同一份代码同一个响应体）。那一轮 11/14 全是这个假象。**每一轮重新开始前重启两侧**，
+    或者至少两侧都先跑一轮丢掉。
+172. **[S48] `wrk` 在 Windows 上不是“没有包”，是根本不能用来量高并发**：
+    `wg/wrk` 的 releases **零个二进制**；`ae.c` 在 Windows 上落到 `select()`，
+    `FD_SETSIZE` = 64——**连接数硬顶 64**。要量 c=32…512 就得自己写（tokio + 每请求延迟直方图），
+    再用第三方（`bombardier`）交叉校准。**不要拿一个上不了并发数的工具报并发结论。**
 
 ---
 
@@ -3289,6 +3306,112 @@ Go `./internal/serve/` 68.7s(102 条对拍)、`./internal/cli/` 8.6s;e2e **17/1*
 
 ---
 
+### 5.43 S48：四个每请求分配，与一个把账算清了才发现的真相
+
+**问的问题**:“只管 rust 版本”“压到物理极限”。
+
+**先说一件挡住整轮的时**:`wrk` 在本机跑不了。`wg/wrk` 的 GitHub releases **零个二进制**;
+前十个移植仓库**没有一个**发 `.exe`;`wrk` 的 `ae.c` 在 Windows 落到 `select()`,
+`FD_SETSIZE` 是 64——**连接数上限 64**,而这一轮要量的是 c=32 到 c=512。所以自建了
+`loadgen`(tokio 多线程、keep-alive 复用、`-p` 管线、每请求延迟、状态直方图),
+并用第三方 `bombardier` 交叉校准(~100k 两边吻合)。
+
+同时建了**一族零业务地板**,因为“快”只有在同一个框架里比较才有意义:
+
+| 地板 | 含义 | 结果(23KB,c=32 p=16) |
+|---|---|---:|
+| `floor-rs` | 裸 TCP 线程,不解析 HTTP | 421,084 rps = 9.26 GB/s |
+| `floor-tokio` | 与 axum 同一个 IOCP 事件泵 | 546,655 rps / 17,486 ns |
+| `axum-floor` | 最小 axum,零拷贝 `Bytes` 正文 | ~500,000 rps / ~30,500 ns |
+
+**第一步是把 Go 那边的对比修公平**:Go 版 `serve` 默认注入 1,110 字节的 live-reload 脚本,
+`--live-reload=false` 之后两边差 134 字节(就是 §7-84 的高亮分词)。`rss.xml` 两边
+7,744 字节逐字节相同。
+
+**第二步找到热路径上的四个每请求分配**:
+
+1. **`Files` 没有按地址记答案.** 每次请求都要从句柄里挑一个候选、拼 `rel/index.html`、
+   分配 `PathBuf`。改成 `answers: HashMap<String, Arc<Found>>` **只记命中**——miss 本来
+   就走到 404 慢路径,而且那是爬虫唯一能让它无限增长的入口,所以有上限 `ANSWERS = 1 << 16`。
+2. **`Found` 上三个头每次都现算.** `ETag` 是 `format!`, `Last-Modified` 是一整串日历
+   推算,`Content-Type` 是查表再 `String`。三者都是“文件不变就不变” -> `OnceLock<FoundHeaders>`。
+3. **`content_type()` 每次分配一个 `String`** 只为问“这是不是个页面”。新增 `kind_of()`
+   从 `'static` 表**借用**,热路径走它;`content_type()` 保留为 `String` 包装给少数要 owned 的调用方。
+4. **`encode::negotiate` 每请求 `to_ascii_lowercase()` 一次大写的拷贝,**
+   `text_like` 每请求造一个小写扩展名。改成 `holds(value, word)`
+   (`windows().any(eq_ignore_ascii_case)`)和 `TEXT_LIKE: [&str; 12]` 常量,就地比。
+
+**第三步是这一轮真正的收获:减法探针.** 既然采不到火焰图,就把 `published_page` 拆成
+几级短路,用环境变量选,每级跑一次 c=32 p=16:
+
+| 级 | 到哪一步为止 | rps | ns/req |
+|---|---|---:|---:|
+| 5 | 固定 23KB 正文,连 `of()` 都不进 | 506,964 | 27,215 |
+| 3 | + `published::of()` | 525,725 | 27,068 |
+| 1 | + `page_file()` + 纯正文,**无头** | **554,918** | **26,088** |
+| 2 | 同上加**一个** `Content-Type` | 505,926 | 27,880 |
+| 0 | 完整 `served()`,共七个头 | 439,758 | 31,392 |
+| — | `axum-floor` 对照 | 522,458 | 27,574 |
+
+**这张表把上一轮的猜测全推翻了**:
+
+- `of()` 和 `page_file()` 合起来**是负的**(在噪声里)——查找不是成本,那条 `answers` 缓存其实
+  答的是“别每请求分配 `PathBuf`”,不是“别每请求查找”。
+- **加一个头就掉 49,000 rps**。完整 `served()` 共手个七个头,比“只有正文”贵 **4.8 µs**。
+- 所以钱花在**响应头的构造与发送**上,不在我的查找逻辑上。
+
+**改了什么**:`FoundHeaders` 里不再存 `content_type` 的 `HeaderValue`——`content_type`
+挂着的是**跨请求共享的字节**,每个请求 clone 它是一次原子引用计数,在二十个线程上全改同一根
+cache line。改成每次从 `kind_of()` 借 `&'static str` 写进答案,是一次拷贝、零引用计数。
+
+**试过又推翻的一条**:把 `etag`/`last_modified` 也从 `HeaderValue` 改成 `String`。
+理由听上去一样(拷贝比原子便宜),但实测**静态文件变慢了**:CSS 5.31× → 4.38×、
+`rss.xml` 1.05× → 0.91×。`String::clone` 是一次 `malloc` + `memcpy`,在二十个线程上
+过分配器,tcache 抢得比原子凶。改回 `HeaderValue`,只保留 `content_type` 那一条。
+
+**结果**(`loadgen`,两轮交替取快者,Go 服务重启后测):
+
+| 用例 | 并发 | Go | Rust | 倍数 |
+|---|---:|---:|---:|---:|
+| `/` | 1 | 1,741 | 26,675 | 15.32× |
+| `/` | 12 | 8,222 | 97,766 | 11.89× |
+| `/` | 64 | 10,392 | 135,509 | 13.04× |
+| 文章页 | 1 | 61 | 26,782 | **439.05×** |
+| 文章页 | 12 | 508 | 96,178 | 189.33× |
+| 文章页 | 64 | 610 | 126,198 | 206.88× |
+| `style.css` | 12 | 11,663 | 61,051 | 5.23× |
+| `style.css` | 64 | 11,434 | 77,953 | 6.82× |
+| `rss.xml` | 12 | 69,015 | 69,381 | 1.01× |
+| `photo.png` 1.4MB | 12 | 2,230 | 5,282 | 2.37× |
+| 404 | 12 | 11,850 | 35,277 | 2.98× |
+| `rss.xml` gzip | 12 | 72,123 | 76,159 | 1.06× |
+| `rss.xml` br | 12 | 71,920 | 76,714 | 1.07× |
+| 文章页 gzip | 12 | 498 | 94,312 | 189.38× |
+
+**14/14**,与上一轮一致。
+
+**到没到物理极限——这次能答了**:kite 峰值 **449,726 rps @ c=32 p=16**,
+同一个点上 `axum-floor` 是 **518,589**(86.7%)。ns/req 32,763 vs 30,532,**差 2.2 µs**。
+CPU 账本:裸 tokio 17.5 µs → axum 框架 +13.0 µs → **kite 自己的代码 +2.2 µs**。
+上一轮这个数是 35,497 与 30,860(差 4.6 µs),现在撑到一半。剩下的 2.2 µs 里,
+七个头的序列化和 hyper 的 `Response` 组装是同一件事——**再压就是重写 hyper**,不在目标线上。
+
+**顺手发现、没动的**:`/nope-404` 走 `render_page` 全站渲染回落,**35,277 vs 地板 909,271**
+——`answers` 只缓存命中,miss 到 404 的路仍然每请求画一遍整站(§7-112)。
+
+**验证**:`kite-cli --bins` **243 passed**;`kite-site` **143 passed**;clippy `-D warnings`
+与 `cargo fmt --check` 干净;site1 `build` 对拍(`--ignore-cr-at-eol`)为空;
+静态文件与 Go **头与字节全同**(`/style.css`、`photo.png` 1,414,080、`rss.xml` 7,744、
+`sitemap.xml` 3,751);e2e **17/1**(`github.spec.ts` 已知红);Go `./internal/serve/`、`./internal/cli/` ok;
+条件请求 304/412 实测仍对(§7-79)。
+
+**两个测量教训**:一、Go 服务**重启后要预热**:同一份 `rss.xml` 重启后是 75,362,
+连跑一阵后报 87,290(+16%),那一轮 11/14 全是这个假象。二、减法探针比计时探针可靠:
+管线上一段的时间会被下一段的重叠、预取、分支预测改掉,而“把它短路掉以后 rps 掉多少”
+是能直接相减的。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -3545,6 +3668,11 @@ Go `./internal/serve/` 68.7s(102 条对拍)、`./internal/cli/` 8.6s;e2e **17/1*
 | D250 | 12-12 | **静态文件缓存的上限是总额，不是单文件** | `KEPT = 1 << 20` 是每个文件的上限，于是**1.4MB 的照片每请求重读一次**——正是缓存该避免的那种读。改为全站共 32MB（`Site.kept: AtomicU64` 记总重），超了就不存、不驱逐：猜作者下一张要看哪张图不是个值得作的猜 |
 | D251 | 12-12 | **`If-Unmodified-Since` 比的是 `file.modified` 本身** | 原来是 `parse_http_date(http_date(unix))`——HTTP 日期精度是**秒**，所以写出去再解回来得到的就是 `unix`。删掉往返：`served()` 从 2,859 降到 1,463 ns。单测 `the_instant_a_date_names_is_the_instant_the_file_was_written` 把这个等价关系钉住，因为它在代码里是**看不见**的 |
 | D252 | 12-12 | **`static_roots()` 进 `OnceLock`** | 它一个站不变，却每请求新建一个 `Vec` 加三个 `PathBuf`：三次分配去说一件自上请求从未变过的事。`static_file`: 785 → 611 ns |
+| D253 | 12-13 | **`wrk` 不可用 → 自建 `loadgen` 与一族零业务地板** | `wg/wrk` 无二进制，`ae.c` 在 Windows 落 `select()`、上限 64 连接。工具：`loadgen`（tokio，keep-alive 复用、`-p` 管线、每请求延迟、状态直方图）+ `bombardier` 交叉校准（~100k 吻合）。地板必须**与待测服务同框架同拷贝语义**：`floor-rs`（1,000 rps 级裸 TCP）、`floor-tokio`（同一个 IOCP 泵）、`axum-floor`（最小 axum，`Bytes::clone()` 正文）。`axum-floor` 初版用 `to_vec()` 复制 23KB，导致 kite 显得比空服务还快 —— 这条坑写进铁律 #162 的同一条提醒里 |
+| D254 | 12-13 | **`Files.answers` 按地址记答案，只记命中** | `HashMap<String, Arc<Found>>`，上限 `ANSWERS = 1 << 16`。miss 不记：miss 反正走 `render_page` 404 慢路径，且是爬虫唯一能无界增长的入口。落地时先试过 `Candidate<'a>` 借用枚举 —— **方向错误**：它无法表达 `rel/index.html` 的 join，且按地址缓存后分配本来就只发生一次，回退 `Vec<PathBuf>` 简单写法。实测这个缓存**不是在省查找**（减法探针：`of()`+`page_file()` 在噪声里），而是在省每请求的 `PathBuf` 分配 |
+| D255 | 12-13 | **`FoundHeaders` 只存算出来的两个头，`Content-Type` 借表** | `etag`/`last_modified` 存 `HeaderValue`（算一次，之后是原子加一）；`content_type` **不进** `FoundHeaders`，改为 `kind_of()` 返回 `&'static str` 直接写进答案。曾把三个头全改成 `String`（理由：拷贝比原子便宜），实测**全面变慢**（CSS 5.31× → 4.38×）—— `String::clone` 是 `malloc`，在二十线程上过分配器 |
+| D256 | 12-13 | **`kind_of()` 从 `'static` 表借用** | `content_type()` 保留为 `String` 包装给少数要 owned 的调用方；热路径（`names_a_page`、`served`）走 `kind_of` 零分配。表内键已小写，表外扩展名当页面（失败方向安全，§7-106） |
+| D257 | 12-13 | **`encode` 的大小写比较就地做** | `negotiate` 用 `holds(value, word)`（`windows().any(eq_ignore_ascii_case)`），`text_like` 用 `TEXT_LIKE: [&str; 12]` + `eq_ignore_ascii_case`；原实现每请求各一次 `to_ascii_lowercase()` 分配 |
 
 
 ---
@@ -3968,3 +4096,10 @@ Go `./internal/serve/` 68.7s(102 条对拍)、`./internal/cli/` 8.6s;e2e **17/1*
 111. **`static_roots()` 的 `OnceLock` 在主题被换掉时不会自己失效（S47）**：它随 `Site` 一起换（`Site` 是
      按 `stamp()` 重建的），而 `stamp()` 看过 `theme` 目录，所以换主题会重建站点——路径成立，
      但没有单独拿“运行时换主题”测过。
+112. **404 走 `render_page` 全站渲染回落（S48）**：`answers` 只记**命中**，所以 `/nope-404`
+     每请求把整站读一遍再画。`35,277` vs `axum-floor` 的 `909,271` rps。修法要么缓存绘出的 404、
+     要么在 `render_page` 里给 404 一条快速通道；没动，因为爬虫扫的地址本来就该慢。
+113. **`Found.answers` 的上限 `1 << 16` 没测过边界（S48）**：一个站不可能有 65,536 个地址，
+     但没有造那种站验证过超过上限后的行为（只是不再写回，不是错）。
+114. **同一份 `rss.xml` 在 Go 服务“预热”前后差 16%（S48）**：重启后 75,362，连跑一阵后 87,290。
+     没查清是 GC 稳定、还是文件缓存/端口重用；所以**每轮对比两侧都要重启**（铁律 #171）。

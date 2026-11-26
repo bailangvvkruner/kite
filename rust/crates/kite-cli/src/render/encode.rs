@@ -48,11 +48,23 @@ const WANTED: [Encoding; 3] = [Encoding::Zstd, Encoding::Brotli, Encoding::Gzip]
 /// browsers write. A `q`-value that weights one over another is a subtlety no
 /// page was ever served wrong for ignoring.
 pub(crate) fn negotiate(accept: &str) -> Encoding {
-    let accept = accept.to_ascii_lowercase();
     WANTED
         .into_iter()
-        .find(|encoding| accept.contains(encoding.name()))
+        .find(|encoding| holds(accept, encoding.name()))
         .unwrap_or(Encoding::Identity)
+}
+
+/// Whether one header value says a word, whatever case it says it in.
+///
+/// `Accept-Encoding` is not case sensitive, and the names are short enough that
+/// comparing them in place is cheaper than making a lowercase copy to compare
+/// against -- which is what this did, on every request, for a word that is
+/// almost always written the way the table spells it.
+fn holds(value: &str, word: &str) -> bool {
+    let (value, word) = (value.as_bytes(), word.as_bytes());
+    value
+        .windows(word.len())
+        .any(|window| window.eq_ignore_ascii_case(word))
 }
 
 /// The floor beneath which compression costs more than it carries: the header
@@ -63,26 +75,33 @@ pub(crate) const WORTH_COMPRESSING: usize = 1024;
 ///
 /// What is already compressed -- a picture, a font, a zip -- only gets larger.
 pub(crate) fn text_like(name: &str) -> bool {
-    let ext = match name.rfind('.') {
-        Some(at) => name[at..].to_ascii_lowercase(),
-        None => return false,
+    let Some(at) = name.rfind('.') else {
+        return false;
     };
-    matches!(
-        ext.as_str(),
-        ".html"
-            | ".htm"
-            | ".css"
-            | ".js"
-            | ".mjs"
-            | ".svg"
-            | ".xml"
-            | ".json"
-            | ".txt"
-            | ".md"
-            | ".webmanifest"
-            | ".map"
-    )
+    let ext = &name[at..];
+    // Compared in place, whatever case the name is written in: the copy this
+    // used to make was one allocation per request, in the middle of a walk that
+    // has none of its own.
+    TEXT_LIKE
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
 }
+
+/// The names a compression is worth carrying, all lowercase.
+const TEXT_LIKE: [&str; 12] = [
+    ".html",
+    ".htm",
+    ".css",
+    ".js",
+    ".mjs",
+    ".svg",
+    ".xml",
+    ".json",
+    ".txt",
+    ".md",
+    ".webmanifest",
+    ".map",
+];
 
 /// Compresses a body the way asked, returning it as it came when the way is
 /// none.

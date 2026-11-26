@@ -77,8 +77,29 @@ pub struct Published {
 #[derive(Default)]
 struct Files {
     by_path: std::collections::HashMap<PathBuf, Arc<Found>>,
+    /// What an address answered, by the address itself.
+    ///
+    /// A page request resolves the address, joins it to the output directory,
+    /// takes the name off the end and asks what kind of file it is -- four
+    /// strings, three of which say the same thing on every request for the same
+    /// page. This is the whole of a page request after the first one: one
+    /// lookup, one reference count, no allocation.
+    ///
+    /// Only addresses that found a page are kept. A miss is answered by drawing
+    /// the site's 404 page, which is the slow path anyway, so remembering which
+    /// addresses miss would cost memory to save a path nobody is on -- and it is
+    /// the one table an address nobody wrote could grow without bound.
+    answers: std::collections::HashMap<String, Arc<Found>>,
     held: usize,
 }
+
+/// How many addresses one published site remembers the answers of.
+///
+/// A site's own addresses are counted by its build, so this is not a limit on
+/// how big a site may be: it is the point past which remembering more addresses
+/// stops being worth the bytes, which only a crawler that spells addresses out
+/// of nothing can reach.
+const ANSWERS: usize = 1 << 16;
 
 /// How much of a published site is kept between requests.
 ///
@@ -337,6 +358,17 @@ pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
     if !names_a_page(within) {
         return None;
     }
+    // The answer to "where is this page" costs a resolved address, a join onto
+    // the output directory, a name taken off the end and a question about what
+    // kind of file it is -- four strings, three of which say the same thing on
+    // every request for the same page. `answers` remembers the page by the
+    // address alone, which is the whole of a request after the first one.
+    if let Ok(files) = published.files.read()
+        && let Some(kept) = files.answers.get(within)
+    {
+        return Some(Arc::clone(kept));
+    }
+    let mut answer = None;
     for rel in candidates(within, published.style) {
         let file = published.out.join(&rel);
         // Kept from the last time this page was asked for: the site has not
@@ -345,7 +377,8 @@ pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
         if let Ok(files) = published.files.read()
             && let Some(kept) = files.by_path.get(&file)
         {
-            return Some(Arc::clone(kept));
+            answer = Some(Arc::clone(kept));
+            break;
         }
         // The name the file was written under, spelled the way a URL spells a
         // path, is what says what it is: a page is an `.html`, a picture is its
@@ -364,9 +397,18 @@ pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
             files.held += found.body.len();
             files.by_path.insert(file, Arc::clone(&found));
         }
-        return Some(found);
+        answer = Some(found);
+        break;
     }
-    None
+    // A site is replaced, not edited, so what an address answered stays true
+    // until the whole site is replaced.
+    if let Some(found) = &answer
+        && let Ok(mut files) = published.files.write()
+        && files.answers.len() < ANSWERS
+    {
+        files.answers.insert(within.to_string(), Arc::clone(found));
+    }
+    answer
 }
 
 /// Whether an address could name a page of the site.
@@ -379,10 +421,12 @@ pub fn page_file(published: &Published, path: &str) -> Option<Arc<Found>> {
 fn names_a_page(within: &str) -> bool {
     let last = within.rsplit('/').next().unwrap_or(within);
     match last.rsplit_once('.') {
-        Some(_) => {
-            let kind = crate::render::static_files::content_type(last);
-            kind.is_empty() || kind.starts_with("text/html")
-        }
+        Some(_) => match crate::render::static_files::kind_of(last) {
+            Some(kind) => kind.starts_with("text/html"),
+            // A name the table does not know is a page as far as this can tell,
+            // and being wrong that way answers a page rather than missing one.
+            None => true,
+        },
         // No dot at all is a directory address, which is where a page lives.
         None => true,
     }

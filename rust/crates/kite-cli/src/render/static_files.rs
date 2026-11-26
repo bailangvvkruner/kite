@@ -63,6 +63,34 @@ pub struct Found {
     /// stylesheet squeezed on every request is a stylesheet squeezed once per
     /// reader, and squeezing is the most expensive thing this file does.
     packed: Mutex<HashMap<&'static str, axum::body::Bytes>>,
+    /// The two header values that describe this version of the file, made once.
+    ///
+    /// Both are the same string on every request for the same file, and both
+    /// cost a format and an allocation to make: the name is a length and an
+    /// instant written in hex, and the date is a calendar worked out from a
+    /// count of seconds. A page is a thousand of these an instant, so the
+    /// strings are made when the file is read and handed over as they are.
+    headers: OnceLock<FoundHeaders>,
+}
+
+/// The headers a file is described by, worked out once.
+///
+/// Kept as header values so that handing one to a request is a count going up
+/// rather than the name or the calendar being made again: neither changes while
+/// the file does not. The type is not kept here at all -- it is borrowed from
+/// the table by name, which is one copy and no count.
+pub(crate) struct FoundHeaders {
+    /// The name this version of the file answers under, when it has one.
+    pub etag: Option<HeaderValue>,
+    /// The instant it was written, as an HTTP date, when it has one.
+    pub last_modified: Option<HeaderValue>,
+}
+
+impl FoundHeaders {
+    /// The name as a bare string, for comparing against what a caller asked.
+    pub fn etag_str(&self) -> Option<&str> {
+        self.etag.as_ref().and_then(|value| value.to_str().ok())
+    }
 }
 
 impl Found {
@@ -79,6 +107,19 @@ impl Found {
         let bytes = axum::body::Bytes::from(crate::render::encode::encode(&self.body, encoding));
         packed.insert(encoding.name(), bytes.clone());
         bytes
+    }
+
+    /// The headers this file answers with, made the first time it is asked for.
+    pub(crate) fn headers(&self, named: bool) -> &FoundHeaders {
+        self.headers.get_or_init(|| FoundHeaders {
+            etag: match (named, self.stamp) {
+                (true, Some(stamp)) => {
+                    HeaderValue::from_str(&format!("W/\"{:x}-{stamp:x}\"", self.body.len())).ok()
+                }
+                _ => None,
+            },
+            last_modified: self.modified.and_then(|unix| http_date(unix).parse().ok()),
+        })
     }
 }
 
@@ -288,6 +329,7 @@ fn read(path: &Path, rel: &str) -> Option<Found> {
         modified: changed(&meta),
         stamp: stamped(&meta),
         packed: Mutex::new(HashMap::new()),
+        headers: OnceLock::new(),
     })
 }
 
@@ -320,15 +362,29 @@ fn stamped(meta: &std::fs::Metadata) -> Option<u128> {
 /// machines this is built for: a browser decides whether to show a file or
 /// download it by this, so it is part of what a visitor sees.
 pub(crate) fn content_type(rel: &str) -> String {
+    match kind_of(rel) {
+        Some(kind) => kind.to_owned(),
+        None => String::new(),
+    }
+}
+
+/// What a name says a file is, borrowed from the table rather than copied out
+/// of it.
+///
+/// Every page request asks this question about the name it was given, and a
+/// table whose answers are already `'static` has no reason to hand back a new
+/// string: the copy is one allocation per request to say what a lookup already
+/// said.
+pub(crate) fn kind_of(rel: &str) -> Option<&'static str> {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let ext = match name.rfind('.') {
-        Some(at) => name[at..].to_ascii_lowercase(),
-        None => return String::new(),
-    };
-    types()
-        .get(ext.as_str())
-        .map(|kind| (*kind).to_owned())
-        .unwrap_or_default()
+    let at = name.rfind('.')?;
+    // The table is keyed in lowercase, and a name that is already lowercase --
+    // which is every name a build writes -- is looked up without making one.
+    let ext = &name[at..];
+    match ext.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        true => types().get(ext.to_ascii_lowercase().as_str()).copied(),
+        false => types().get(ext).copied(),
+    }
 }
 
 /// The extension table.
@@ -459,7 +515,6 @@ pub(crate) fn served(
 ) -> Response {
     // A `Content-Type` already set is kept and never sniffed; the table answers
     // by the name, which for a site's file is always its extension.
-    let kind = file.content_type.as_str();
     let encoding = match crate::render::encode::text_like(&file.body_name) {
         true => crate::render::encode::negotiate(text(headers, "accept-encoding")),
         false => crate::render::encode::Encoding::Identity,
@@ -491,23 +546,34 @@ pub(crate) fn served(
         Freshness::ByName => "no-cache",
     };
     let named = match (freshness, file.stamp) {
-        (Freshness::ByName, Some(stamp)) => Some(format!("W/\"{:x}-{stamp:x}\"", file.body.len())),
+        (Freshness::ByName, Some(_)) => true,
         // A file with no instant to be named by, and a file that was not given
         // a name to be asked by, are both answered by their date.
-        _ => None,
+        _ => false,
+    };
+    // Made once per file rather than once per request: the name is a length and
+    // an instant in hex, and the date is a calendar worked out from a count of
+    // seconds. Neither changes while the file does not.
+    let described = file.headers(named);
+    let named = described.etag_str();
+    // The kind is borrowed straight from the table, so saying it is one copy
+    // into this answer rather than a reference to bytes every thread shares.
+    let kind = match file.content_type.is_empty() {
+        true => None,
+        false => crate::render::static_files::kind_of(&file.body_name),
     };
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CACHE_CONTROL, kept)
         .header(header::VARY, "Accept-Encoding");
-    if let Some(name) = &named {
+    if let Some(name) = &described.etag {
         builder = builder.header(header::ETAG, name.clone());
     }
-    if !kind.is_empty() {
+    if let Some(kind) = kind {
         builder = builder.header(header::CONTENT_TYPE, kind);
     }
-    if let Some(modified) = file.modified {
-        builder = builder.header(header::LAST_MODIFIED, http_date(modified));
+    if let Some(modified) = &described.last_modified {
+        builder = builder.header(header::LAST_MODIFIED, modified.clone());
     }
     if compressed {
         builder = builder.header(header::CONTENT_ENCODING, encoding.name());
@@ -525,7 +591,7 @@ pub(crate) fn served(
     // format and a parse to say so.
     let stamp = file.modified;
     if let Some(asked) = non_empty(text(headers, "if-match"))
-        && !names_this(asked, named.as_deref())
+        && !names_this(asked, named)
     {
         return builder
             .status(StatusCode::PRECONDITION_FAILED)
@@ -549,18 +615,18 @@ pub(crate) fn served(
             .status(StatusCode::NOT_MODIFIED)
             .header(header::CACHE_CONTROL, kept)
             .header(header::VARY, "Accept-Encoding");
-        if let Some(name) = &named {
+        if let Some(name) = &described.etag {
             builder = builder.header(header::ETAG, name.clone());
         }
-        if let Some(modified) = file.modified {
-            builder = builder.header(header::LAST_MODIFIED, http_date(modified));
+        if let Some(modified) = &described.last_modified {
+            builder = builder.header(header::LAST_MODIFIED, modified.clone());
         }
         builder
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     };
     if let Some(asked) = non_empty(text(headers, "if-none-match")) {
-        if names_this(asked, named.as_deref()) {
+        if names_this(asked, named) {
             return untouched();
         }
     } else if let Some(asked) = non_empty(text(headers, "if-modified-since"))
@@ -721,11 +787,10 @@ fn unsatisfied(text: &str, size: Option<usize>) -> Response {
 }
 
 /// A time as an HTTP date, which is the only shape a date header has.
-fn http_date(unix: i64) -> HeaderValue {
-    let stamp = crate::render::time::instant(unix)
+fn http_date(unix: i64) -> String {
+    crate::render::time::instant(unix)
         .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string();
-    HeaderValue::from_str(&stamp).unwrap_or_else(|_| HeaderValue::from_static(""))
+        .to_string()
 }
 
 #[cfg(test)]
@@ -760,7 +825,7 @@ mod tests {
     fn the_instant_a_date_names_is_the_instant_the_file_was_written() {
         for unix in [0_i64, 1, 1_700_000_000, 1_702_500_123, 2_000_000_000] {
             let written = http_date(unix);
-            let parsed = parse_http_date(written.to_str().expect("a date header is text"));
+            let parsed = parse_http_date(&written);
             assert_eq!(parsed, Some(unix), "{unix} written as {written:?}");
         }
     }
