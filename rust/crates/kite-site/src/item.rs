@@ -71,8 +71,14 @@ pub struct Item {
 
 /// Reads one source file. `locator` is where the item lives, which for a
 /// bundle is its directory and for a single file is the file.
+///
+/// What a refusal names is that same address rather than the path it was read
+/// from, which is the name the store knows the item by: a bundle whose document
+/// will not parse is `content/posts/x`, and saying `content/posts/x/index.md`
+/// would name a file the item is not.
 pub fn decode(kind: &Kind, locator: &str, path: &str, data: &[u8]) -> Result<Item, String> {
-    let doc = Document::parse(data).map_err(|err| format!("{path}: {err}"))?;
+    let _ = path;
+    let doc = Document::parse(data).map_err(|err| format!("{locator}: {err}"))?;
 
     let mut id = doc.string("id");
     let mut slug = doc.string("slug");

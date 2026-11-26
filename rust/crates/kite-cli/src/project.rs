@@ -46,6 +46,19 @@ pub fn find_root(dir: &Path) -> anyhow::Result<PathBuf> {
     )
 }
 
+/// The root a command should work in: the project this directory is inside
+/// of, or the one error a person reading it can act on.
+///
+/// The advice is part of the message because a command run in the wrong folder
+/// is the most common way to arrive here, and `kite init` is the answer to
+/// every one of those.
+pub fn open_root() -> anyhow::Result<PathBuf> {
+    match find_root(&std::env::current_dir()?) {
+        Ok(root) => Ok(root),
+        Err(err) => anyhow::bail!("{err:#}\n\nrun 'kite init' to create one"),
+    }
+}
+
 /// A project as this binary sees it.
 pub struct Project {
     pub root: PathBuf,

@@ -32,6 +32,10 @@ mod lock;
 // The files an item keeps beside it: the first read that looks at the content
 // directory rather than at the index.
 mod media;
+// One item, written from the command line by the same rules a save uses.
+mod new;
+// `kite doctor`: what the project's own files say is wrong with it.
+mod doctor;
 // A body of parts: the one shape an upload arrives in.
 mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
@@ -88,6 +92,12 @@ enum Cmd {
     /// Print version information
     Version,
 
+    /// Create a content item
+    New(new::New),
+
+    /// Check the project for problems
+    Doctor(doctor::Doctor),
+
     /// Render the site into static files
     Build(build::Build),
 
@@ -110,6 +120,8 @@ fn main() -> std::process::ExitCode {
 
     match cmd {
         Cmd::Version => version::run(cli.json),
+        Cmd::New(cmd) => new::run(cmd, cli.json),
+        Cmd::Doctor(cmd) => doctor::run(cmd, cli.json),
         Cmd::Build(cmd) => build::run(cmd, cli.json),
         Cmd::Serve(serve) => {
             // Only this command needs a runtime, and only this command should

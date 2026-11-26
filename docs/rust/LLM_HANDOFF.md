@@ -20,28 +20,31 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.34（S38）与 §7。
-> 一句话现状（S39 结束）：`--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.39（S42）与 §7。
+> 一句话现状（S42 结束）：`--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
 > `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`serveMade`（模板生成图）、
-> 插件 assets 根、以及 `kite build` 与整条 CLI。读取面十六条（`/setup` `/site` `/auth/session` `/account`
+> 插件 assets 根、用户插件 hooks。读取面十六条（`/setup` `/site` `/auth/session` `/account`
 > `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
 > `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
 > + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）+ **静态文件层**（bundle →
 > 项目 `static/` → 主题 `static/` → 主题 `assets/`，含压缩/Range/前置条件）。
 > 服务对拍 **102 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
-> 内容模型 **`order: weight`**（`Kind.order` + `by_weight` 排序 + Prev/Next 读序 + 四八条 `kite.yaml` 校验）
-> 已落地，对拍 12/12 页 + 13 组拒绝串全同；
+> 内容模型 **`order: weight`** 已落地；
+> 整站输出 **`kite build`** 八站对拍全同（site2 只有 D173 一处）；
+> CLI 已搬 **`version` / `build` / `serve` / `new` / `doctor` 五条**（S42），剩 ~17 条；
 > e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：**`kite build` 本身**，然后是 CLI 那 ~20 条命令。
+> 下一步：CLI 其余命令，`kite index` 卡在“谁是 indexer”（§7-61）。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
-| R2 read model | 未开始 | 下一个动手点 |
-| R3 内容模型 | 未开始 | |
-| R4 API 对齐 | 未开始 | |
-| R5 主题契约 | 未开始 | |
-| R6–R9 | 未开始 | |
+| R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
+| R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层；剩 `PUT /github`、`POST /site/pin`、`POST /export` |
+| R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
+| R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
+| R7 CLI | **进行中** | `version`/`build`/`serve`/`new`/`doctor` 已搬，剩 ~17 条 |
+| R8–R9 | 未开始 | |
 
 ---
 
@@ -475,6 +478,24 @@ go test -count=1 -run Parity -v ./internal/cli/
     `kite.yaml`；只看当前目录会让 `cd content/posts && kite build` 在两侧说出不同的话
     （Go 写整站、Rust 答 `kite.yaml not found`）。实现用 `std::path::absolute` + `ancestors()`，
     **不** canonicalize——Go `filepath.Abs` 也不解符号链接，`-o` 回显的路径要跟作者敲的一致。
+148. **[cli] 一条命令的输出形状是“Go 的编码器”，不是“手写 JSON”**：`--json` 一律
+    `serde_json::to_string_pretty` + `\n` + `&<>`→`\u0026\u003c\u003e`（Go `SetIndent("", "  ")`
+    的真实形状）；紧凑 `to_vec` 看起来“也能读”，但键之间没有两个空格，一条都不对。
+149. **[cli] front matter 的键序由 `codec::WRITE_ORDER` 决定，未列出的键按原序追加**：
+    `--fix-ids` 往一份手写文件里塞 `id`，它落在**末尾**（`published_at` 之后），不是文件头；
+    并且**同一份文件里 `updated_at` 的规则**是“已声明→now、未声明→`created_at` 的值”，
+    新建文件则一个字都不写。这三条是同一条规则的三个面，拆开实现必然错。
+150. **[cli] 拒绝要带项目根，两处共用一条出口**：`doctor` 和 `new` 在项目外跑时，Go 的
+    `openProject()` 答的是同一句 `project: no kite.yaml found…` **加**
+    `\n\nrun 'kite init' to create one`。项目根的发现与这句建议因此都在 `project::open_root()`，
+    不要在每条命令里各抄一遍——`new` 一开始就漏了那两行。
+151. **[cli] 扫描报的 `problem.path` 是文件路径，原因的前缀是 `locator`**：
+    `content/posts/broken/index.md: content/posts/broken: frontmatter: …`。前者是“哪个文件读不了”，
+    后者是“哪个条目坏了”，bundle 下两者不同。Go 的 `store/file.Scan` 把 `locator` 交给
+    `Codec.Decode`，Rust 的 `item::decode` 本来就拿到它，别再拼 `path`。
+152. **[cli] clap 的参数错**与 cobra **不同形**（`error: …` + usage，exit=2 vs `kite: accepts 2 arg(s), received 1`，exit=1）。
+    这是一条**已知不同**，与 help 同类（D7）：本文档不假装一致，但**业务拒绝**（未知名单、slug 冲突、
+    重复 id、项目外运行）必须逐字一致。
 
 ---
 
@@ -491,6 +512,9 @@ rust/
       build.rs               把 web/dist 的文件表生成成 include_bytes!（编译期嵌入，与 go:embed 同理）
       src/main.rs            clap 骨架，无子命令时打印 help 并退出 0（与 cobra 一致）
       src/version.rs         `kite version`，文本与 JSON 两种形态
+      src/build.rs           `kite build`：读站 → 拒 problems → 暂存目录换入 → 整片目录（S41）
+      src/new.rs             `kite new <kind> <title>`：settle 名字 → ULID → 写一份新内容（S42）
+      src/doctor.rs          `kite doctor [--fix-ids]`：扫描报告 + 补身份 + 锁/包/包装器体检（S42）
       src/serve.rs           `kite serve --addr --port --write --exit-with-stdin`，握手那行 `serving http://…`；非本机地址一律拒（签不出登录就不该开窗）
       src/web.rs             admin：SPA fallback、assets 永久缓存、index.html 不缓存、无 admin 时 501
       src/api.rs             `/api/v1` 的路由表（与 Go `routes()` 一一对应）；未命中 404、动词不对 405、未搬 501；路径参数先解码
@@ -500,7 +524,7 @@ rust/
       src/wordcount.rs       `POST /wordcount`：一份未落盘的草稿有多少词（skim 数正文，D66/§7-48）
       src/preview.rs         `POST /preview`：把草稿当一页画出来（`Site::preview` + `Theme::draw` 的候选链，D174–D176）
       src/query.rs           列表的 17 个参数、排序/状态解析、limit 钳制、游标编解码
-      src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件
+      src/project.rs         项目快照 + `Live`：kite.yaml / theme.yaml 的字节变了就重读，别的请求只花两次读文件；`find_root`/`open_root`（向上找、带 `kite init` 建议）
       src/publish/           publish/ 目录模块：`state`（六步递进）/ `plan`（看）/ `apply`（做）/ `remote`（推与重放）/ `wire`（请求体与三种 409）/ `git`（runner）；`GET /publish`、`POST /publish`、`/publish/push`（`deployed` 恒 not_applicable，§7-65）
       src/db.rs              read model 的 SQL：get / terms / terms_for / list / count / count_kind / count_terms、where/order/cursor 子句
       src/wire.rs            与 `internal/api/wire.go` 同形的 DTO（buffer/列表/站点/setup）+ Go 风格 JSON 转义
@@ -2949,6 +2973,70 @@ base1 14/14、ndprobe 9/9、warnprobe 9/9、mediaprobe 14/14、subdir 14/14。
 
 ---
 
+## 5.39 S42:`kite new` 与 `kite doctor` —— “一条造名字,一条发身份”
+
+**为什么是它们**:CLI 面还有十几条命令,但只有这两条**只靠已经搬完的东西**就能跑到底:
+`new` 走 `create::settle` + `codec::encode_new` + `settings::write_atomically`(与 `POST /contents`
+同一条写盘路径),`doctor` 走 `scan::scan`(与 `/site`、`build`、`serve` 同一个读站器)。
+它们也是第一次让 Rust 二进制**写内容文件**,而不只是写站点输出。
+
+**结构**:
+
+- `src/new.rs`:`New{kind,title,draft}` → `run()` 里 `project::open_root()` → 找 kind
+  (**未知名单按配置顺序 join " "**：`unknown content kind "nosuch" (known kinds: [post page])`)→
+  `create::new_id(now.as_millis())` → `Item{status, created_at, published_at, body:"\n"}` →
+  `create::settle(..., stored=None, exists=&|_| false)` → `codec::encode_new` → `write_atomically`。
+  stdout 一行源路径(非 `--json`);`--json` 是 `{id,kind,locator,slug,written:[…]}`(**key 按字母**,
+  因为 Go 答的是 map)。
+- `src/doctor.rs`:`Doctor{fix_ids}` → `open_root` → `Project::open` → `scan::scan` →
+  `duplicate_ids()` (**直接 bail**,不打印报告)→ `Report{root,items,missingIds,problems,packages,kite,fixed}`。
+  人话分六节,顺序 = `unreadable files:` → `themes and plugins:` → `Kite release:` →
+  `assigned ids to N file(s):` → `N file(s) have no id:`(+尾行提示)→ `no problems found`。
+
+**对拍矩阵**:
+
+| 项 | 侧 | 结果 |
+|---|---|---|
+| `new post "Same Title"` ×3 + `new page --draft` | 文件字节(归一 ULID/时间) | SAME ×4,含 `same-title-2`/`-3` 后缀 |
+| `new post "Json & <Probe>" --json` | stdout | SAME(`&<>` 转义也一致) |
+| `new nosuch "Title"` | stderr + exit | SAME,exit=1 |
+| 项目外 `new`/`doctor` | stderr + exit | SAME,含 `run 'kite init' to create one` |
+| `doctor`(人话/`--json`) | stdout | SAME,含 `missingIds` 与 `kite` 两节 |
+| `doctor --fix-ids` | 文件字节 | SAME(`id` 追加在**末尾**、`updated_at`=原 `created_at`) |
+| `doctor`(重复 id) | stderr + exit | SAME,exit=1,两份路径**排序** |
+| `doctor`(front matter 坏) | 人话 | 前缀对齐为 `locator: `;YAML 正文**不同**(见下) |
+
+**本轮真修掉的两件事**:
+
+1. **`kite new` 一上手就报 slug 冲突**(D235)。`New` 一开始就把 `item.slug` 填成了 title 的
+   slug,而 `create::settle` 判“这个名字被占”的条件是 `stored.slug == item.slug && stored.id != item.id`;
+   一个还没身份的新条目 slug 已填,于是**任何重名都变成拒绝**。Go 侧 `settle` 拿到的是**空 slug**,
+   由它自己算,“重名”就变成“取下一个编号”。修法是 `slug: String::new()`——**名字是 settle 的活,
+   不是命令行的活**。
+2. **`item::decode` 报错用 `path` 而不是 `locator`**(铁律 #151)。bundle 下二者不同,
+   于是 `doctor` 多吐一级目录。这是从 `scan.rs` 一开始就带过来的,只因 S42 才第一次**被人看见**
+   (serve 与 build 都把 problems 藏进 JSON 的一个数组里,没人读过前缀)。
+
+**有一处是明知不同、且不打算修**:坏 YAML 的**描述**来自解析库。Go `yaml.v3` 说
+`yaml: line 1: did not find expected ',' or ']'`,Rust `serde_yaml` 说
+`did not find expected ',' or ']' at line 2 column 1, while parsing a flow sequence at line 1 column 8`。
+两者的**前缀**与**被拒绝的事实**一致,正文是库自己的话。“把 yaml.v3 的错误文本表搬过来”会是一张
+无穷尽的表,而且每个新语法错都要补一条。归入“已知不同”(同 help,D7 / 铁律 #152)。
+
+**clap 参数错与 cobra 不同形**(铁律 #152):`kite new post`(缺参)在 Go 是
+`kite: accepts 2 arg(s), received 1` exit=1,Rust 是 clap 的 usage 块 exit=2;未知 flag 同理。
+这是**入口形状**而不是业务契约,与 help 同类;已记录,不伪造。
+
+**回归**:`go test ./internal/cli/ ./internal/serve/ ./internal/store/... ./internal/index/` 全 ok;
+`kite-cli --bins` **235 passed**(新增 7 条);`kite-site` **143 passed**;clippy `-D warnings` 干净;
+`cargo fmt --all --check` 空。整站口径未变:site1 14/14、site2 57 中 1(D173)、orderprobe/base1/
+ndprobe/mediaprobe 全 SAME。
+
+**遗留**:`doctor` 没搬 `--json` 以外的任何开关(Go 也只有两个);`new` 的 `--kind` 默认值
+(Go `new` 不带 kind 时取配置的第一个)已对齐但未单测;`apps.key`/`site.timezone` 类校验仍未接。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -3187,6 +3275,11 @@ base1 14/14、ndprobe 9/9、warnprobe 9/9、mediaprobe 14/14、subdir 14/14。
 | D232 | 12-07 | **`pin_notice` 在 build 开始前打印，`names_release` 与 Go `kitew.Release` 同规则** | 三段数字 + 可选预发布，`-dirty` 不算 release；dev 版（`None`）不打印。“哪个 Kite 会部署这个站”是**开始跑之前**就该知道的事 |
 | D233 | 12-07 | **`build.stamp: false` 时不写 `kite-build.json`** | 对齐 Go `site.stampOf`：stamp 是给部署工具看“这是哪个 commit 的产物”，关闭它的站就是不想让产物带 git 信息 |
 | D234 | 12-07 | **项目根靠 `project::find_root` 向上找 `kite.yaml`，不 canonicalize** | 与 Go `project.FindRoot` 同构；只看当前目录会让 `cd content/posts && kite build` 在两个实现里是两件事（铁律 #147） |
+| D235 | 12-09 | **`kite new` 不预设 `slug`，留空交给 `create::settle`** | `settle` 的重名判断靠 `stored.slug == item.slug && stored.id != item.id`；命令行先填 slug 等于“我一上来就声称这个名字”，于是第二个同名标题变成拒绝而不是 `-2`。Go 侧同样留空（铁律 #149 同源） |
+| D236 | 12-09 | **项目根的发现与那句建议共用 `project::open_root()`** | Go `openProject()` 供所有命令共用，`doctor` 与 `new` 的拒绝必然同文。`new` 一开始各写一遍就漏了 `\n\nrun 'kite init' to create one`（铁律 #150） |
+| D237 | 12-09 | **`item::decode` 的错前缀用 `locator`，不用 `path`** | Go `Codec.Decode(t, loc, data)` 报 `%s: %w` 用的是 locator；bundle 下 `content/posts/x` 与 `content/posts/x/index.md` 是两个名字，前者才是条目的地址（铁律 #151） |
+| D238 | 12-09 | **YAML 语法错的具体措辞不追平（已知不同）** | 它来自 `yaml.v3` / `serde_yaml` 内部，前缀与“被拒绝”已一致；追平等于维一张无穷的错误文本表。与 help/usage 同类（D7、铁律 #152） |
+| D239 | 12-09 | **`--json` 一律 `to_string_pretty` + `\n`，不用 `to_vec`** | Go `writeJSON` 是 `json.NewEncoder(w)` + `SetIndent("", "  ")`，每层两个空格、末尾一个换行。紧凑 JSON “读得出”但不是同一份字节（铁律 #148） |
 
 
 ---
@@ -3206,9 +3299,10 @@ base1 14/14、ndprobe 9/9、warnprobe 9/9、mediaprobe 14/14、subdir 14/14。
    S32 `POST /publish/push`、S33 账号写面（`PUT /account/profile`、`PUT|DELETE /account/avatar`）、
    S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门、S36 站点渲染（逐字节，两站 67 页）、
    S37 `POST /preview`、S38 `rss.xml`/`sitemap.xml`（含 Range/416/HEAD）与 `/previews` 全部四条（开/重画/关/看）。
+   **S42 开始搬 CLI 面**：`kite new` 与 `kite doctor` 已逐字节（含 `--fix-ids` 的落盘字节与拒绝串/exit code）。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
    剩下的单位仍是屏幕：`PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、
-   空文件夹首跑（§7-81）、CLI（~20 条命令）、develop 模式的 live-reload（§7-86）。
+   空文件夹首跑（§7-81）、CLI 剩余 ~17 条命令、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -3561,3 +3655,16 @@ base1 14/14、ndprobe 9/9、warnprobe 9/9、mediaprobe 14/14、subdir 14/14。
     `BUILD_PAGESIZE`/`APPS_URL`/`APPS_KEY`），Rust `apply_env` 九条也都在，但只有
     `SITE_BASEURL`/`BUILD_OUTPUT`/`BUILD_URLSTYLE` 被实际对拍过（本轮）。剩下的
     （尤其 `BUILD_PAGESIZE` 的整数解析失败行为）应补一轮环境矩阵。
+96. **clap 的入口错与 cobra 不同形**（S42，已记录不伪造）：缺参/未知 flag 在 Go 是
+    `kite: accepts 2 arg(s), received 1` / `kite: unknown flag: --x`，exit=1；clap 是
+    `error: …` + usage 块，exit=2。与 help/usage 同类（D7、铁律 #152）。业务拒绝（未知名单、
+    slug 冲突、重复 id、项目外运行）逐字一致，那才是契约。
+97. **YAML 语法错的措辞不同**（S42，D238）：`yaml.v3` 给 `yaml: line 1: did not find expected…`，
+    `serde_yaml` 给 `did not find expected… at line 2 column 1, while parsing…`。前缀
+    (`content/posts/x/index.md: content/posts/x: frontmatter: `) 已逐字对齐，正文不追。
+98. **CLI 还有 ~17 条命令**（S42）：已搬 `version`/`build`/`serve`/`new`/`doctor`，剩下
+    `init`/`import`/`index`/`list`/`publish`/`ping`/`github`/`auth`/`openapi`/`run`/`theme`/
+    `plugin`/`apps`/`wrapper`。其中 `index` 卡在 §7-61（谁是 indexer）；`theme`/`plugin`/`apps`
+    已有一半在 API 层（`/apps` 七条已搬），可以复用 `apps::install`。
+99. **`new` 的 kind 默认值未单测**（S42）：Go `new` 不带 kind 时取配置的第一个 kind，
+    Rust 侧对齐了但没写单测；`doctor` 只有 `--json`/`--fix-ids` 两个开关，已全覆盖。

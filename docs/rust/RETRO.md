@@ -2504,6 +2504,57 @@ clippy `-D warnings` 干净。
 和在 `content/posts` 里跑,是两个不同的程序。我们对拍了内容、排序、风格、拒绝文案、
 甚至时间戳精度,却没对拍**当前目录**——因为它不写在任何 spec 里,它是 `os.Getwd()`。
 
+## `kite new` / `kite doctor` —— 2026-12-09 —— 名字是别人的,身份是它自己的
+
+### 做了什么
+
+`kite new`(`new.rs`,~210 行 + 3 条单测)与 `kite doctor`(`doctor.rs`,~360 行 + 4 条单测)。
+前者走 `create::settle` + `codec::encode_new` + `settings::write_atomically`——与 `POST /contents`
+**同一条写盘路径**;后者走 `scan::scan`——与 `/site`、`build`、`serve` **同一个读站器**。
+这是 CLI 面第一次真的**写内容文件**。
+
+### 两个错误都是“把某件东西从它该在的地方挪走了”
+
+1. **`kite new` 一上手就报 slug 冲突。** 我把 `slug: paths::slugify(title)` 直接写进了 `Item`。
+   看起来无害——反正 `settle` 也会算成一样。但 `settle` 判“重名”的条件是
+   `stored.slug == item.slug && stored.id != item.id`:slug 非空 = 我已经声称了这个名字,
+   于是 `kite new post "Same Title"` 第二次答的不是 `-2`,是**拒绝**。
+   Go 侧传入的是空串,由 `settle` 算;重名对它是一个**待解决的问题**,不是一个已成立的事实。
+   一句话:**名字不是命令行给的,是 settle 给的。**
+2. **`item::decode` 的错前缀用了文件路径而不是条目地址。** `content/posts/broken/index.md:
+   content/posts/broken/index.md: frontmatter:` ——多了一级。Go 是 `Codec.Decode(t, loc, data)`,
+   报 `%s: %w` 用的是 **locator**。这行从 `scan.rs` 第一天就在,但直到 `doctor` 把它当人话
+   打印出来才有人看见。**藏在 JSON 数组里的字段永远没人校对。**
+
+### 一处明知不同,写下来就好
+
+坏 YAML 的**描述**是库自己的话(yaml.v3 vs serde_yaml)。前缀与“被拒绝”已逐字一致,
+正文不追——要追就是一张无穷的错误文本表。同样,clap 的参数错(`error: …` + usage,exit=2)
+与 cobra(`kite: accepts 2 arg(s), received 1`,exit=1)不同形,归入与 help 同类的
+**入口形状**,不是契约。但**业务拒绝**必须逐字:未知名单、slug 冲突、重复 id、项目外运行——
+这四条本轮全部逐字对上了。
+
+### 数字
+
+| 项 | 结果 |
+|---|---|
+| `new` 四次建文件(含 `-2`/`-3` 后缀) | 4/4 字节相同(归一 ULID/时间) |
+| `new --json`(标题含 `& < >`) | 同一份字节,转义也一致 |
+| `doctor` 人话与 `--json` | 全文相同,含 `missingIds` 与 `kite` 两节 |
+| `doctor --fix-ids` | 落盘字节相同(`id` 在末尾、`updated_at`=`created_at`) |
+| 四条拒绝(未知名单/重复 id/项目外/坏 YAML 前缀) | 逐字、exit code 相同 |
+
+`go test ./internal/cli/ ./internal/serve/ ./internal/store/... ./internal/index/` 全 ok;
+`kite-cli --bins` **235 passed**;`kite-site` **143**;clippy 干净;site1/site2(D173)/orderprobe/
+base1/ndprobe/mediaprobe 口径未变。
+
+### 一句真话
+
+**这一轮真正的收获是发现“默认值”可以是一条隐形规则。** `slug` 不是必填项,它是一份**声明**;
+填上它等于告诉 `settle`“我不要你替我挑”。代码里没有任何类型能区 “这个字段是默认值”
+和“这个字段是用户给的”,只有一个**空串**。两边都一样脆,所以对拍不能只看“结果对不对”——
+还得看**是谁算的**。
+
 
 
 

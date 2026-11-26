@@ -387,7 +387,7 @@ pub(crate) fn invalid(item: &Item) -> Option<String> {
 
 /// A new identity: the alphabet a ULID is written in, and the shape it has —
 /// milliseconds since the epoch, then randomness.
-fn new_id(millis: u64) -> String {
+pub(crate) fn new_id(millis: u64) -> String {
     new_id_with(millis, &mut rand::rngs::OsRng)
 }
 

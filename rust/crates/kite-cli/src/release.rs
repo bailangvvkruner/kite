@@ -70,8 +70,8 @@ impl KiteRelease {
             pinned: pin.version,
             checksums: !pin.checksums.is_empty(),
             running: names_release(version).unwrap_or_default(),
-            wrapper: installed(root),
-            deploy: deploy(root).unwrap_or_default(),
+            wrapper: wrapper_installed(root),
+            deploy: deploy_of(root).unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -115,14 +115,14 @@ pub(crate) fn names_release(version: &str) -> Option<String> {
 }
 
 /// Whether both wrapper scripts are at the root of the project.
-fn installed(root: &Path) -> bool {
+pub(crate) fn wrapper_installed(root: &Path) -> bool {
     // A name that exists is enough, as `os.Stat` is on the Go side: the point
     // is that the project has the wrapper, not that it is a regular file.
     SCRIPTS.iter().all(|name| root.join(name).exists())
 }
 
 /// How the project's deploy workflow gets Kite.
-fn deploy(root: &Path) -> Option<String> {
+pub(crate) fn deploy_of(root: &Path) -> Option<String> {
     let workflow = WORKFLOW
         .iter()
         .fold(root.to_path_buf(), |at, part| at.join(part));
