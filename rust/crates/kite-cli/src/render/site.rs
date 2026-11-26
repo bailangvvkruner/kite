@@ -17,6 +17,7 @@ use crate::render::i18n::Words;
 use crate::render::markdown::{self, Heading};
 use crate::render::theme::Theme;
 use crate::render::time::{self, Date};
+use crate::url::Style;
 use kite_site::config::{Any, Config};
 use kite_site::scan;
 use kite_site::types::{self, Kind, Order};
@@ -52,8 +53,18 @@ pub struct Site {
     /// The path the site lives under, as in `https://example.com/blog`: empty
     /// for a site at the root of its host.
     prefix: String,
+    /// How the site spells its links, which is also how a build spells the
+    /// files it writes them to.
+    style: Style,
     build_year: i32,
     taxonomies: Vec<String>,
+    /// The files the scanner could not read, and the items the index would
+    /// refuse, as the lines a build prints before it stops.
+    problems: Vec<String>,
+    /// When the next item dated later falls due, if one is waiting: the plan
+    /// describes the site until then, and a deploy that needs to know when to
+    /// run again is told this rather than looking for itself.
+    next_due: Option<i64>,
 }
 
 /// A page a path names.
@@ -372,7 +383,14 @@ impl Site {
     /// serving pages from half of one would be a lie about which half.
     pub fn open(root: &Path) -> anyhow::Result<Self> {
         let config = Self::configured(root)?;
-        Self::of(root, config)
+        Self::of(root, config, false)
+    }
+
+    /// Reads a project as a build with `--drafts` reads it: everything the
+    /// project holds, including what an author has not finished.
+    pub fn open_for_build(root: &Path, drafts: bool) -> anyhow::Result<Self> {
+        let config = Self::configured(root)?;
+        Self::of(root, config, drafts)
     }
 
     /// The project at `root`, read again only when its files have changed.
@@ -442,7 +460,7 @@ impl Site {
     pub fn open_as(root: &Path, variant: &Variant) -> anyhow::Result<Self> {
         let mut config = Self::configured(root)?;
         variant.apply(&mut config);
-        Self::of(root, config)
+        Self::of(root, config, false)
     }
 
     /// The project's configuration, read from `kite.yaml`.
@@ -452,35 +470,67 @@ impl Site {
             .map_err(|err| err.context("kite.yaml"))
     }
 
-    fn of(root: &Path, config: Config) -> anyhow::Result<Self> {
+    fn of(root: &Path, config: Config, drafts: bool) -> anyhow::Result<Self> {
         let kinds =
             types::kinds(&config).map_err(|err| anyhow::anyhow!("config: content.types: {err}"))?;
         let theme = Theme::new(root, &config.site.language)?;
         let prefix = path_prefix(&config.site.base_url);
-        let build_year = time::year(&time::instant(now()));
-        let (entries, _problems) = scan::scan(root, &kinds);
-        let mut pages: Vec<Page> = entries
+        let style = Style::of(&config);
+        let instant = now();
+        let build_year = time::year(&time::instant(instant));
+        let (entries, trouble) = scan::scan(root, &kinds);
+        // A build refuses a project it cannot fully see, so what the scanner
+        // could not read, and what the index would refuse, is kept as the
+        // lines a build prints before it stops.
+        let mut problems: Vec<String> = trouble
             .into_iter()
+            .map(|problem| format!("{}: {}", problem.path, problem.reason))
+            .collect();
+        let mut next_due: Option<i64> = None;
+        let mut pages: Vec<Page> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let item = entry.item;
+            if item.id.is_empty() {
+                problems.push(format!(
+                    "{}: no id in front matter; run 'kite doctor --fix-ids'",
+                    item.path
+                ));
+            }
+            // What falls due later is not on the site yet, but it is when the
+            // site has to be built again, so it is remembered on the way past.
+            // A build that includes drafts has the item already, so there is
+            // nothing left to wait for.
+            if !drafts
+                && let Some(at) = item.published_at
+                && at > instant
+                && matches!(item.status.as_str(), "published" | "scheduled")
+            {
+                next_due = Some(next_due.map_or(at, |held| held.min(at)));
+            }
             // A draft is not on the site; the studio's own preview is where an
             // unpublished page is read.
-            .filter(|entry| entry.item.status == "published")
-            .map(|entry| {
-                page(
-                    &config,
-                    &kinds,
-                    &prefix,
-                    theme.words(),
-                    build_year,
-                    entry.item,
-                )
-            })
-            .collect();
+            if !shown(&item, drafts, instant) {
+                continue;
+            }
+            pages.push(page(
+                &config,
+                &kinds,
+                &prefix,
+                style,
+                theme.words(),
+                build_year,
+                item,
+            ));
+        }
         pages.sort_by(|a, b| {
             b.item
                 .published_at
                 .cmp(&a.item.published_at)
                 .then_with(|| a.item.path.cmp(&b.item.path))
         });
+        // The order the files are read in, which is the order a build says
+        // what it could not read in.
+        problems.sort();
 
         let taxonomies = types::taxonomy_names(&kinds);
         let routes = routes(&pages, &kinds, &taxonomies, &config);
@@ -496,9 +546,38 @@ impl Site {
             extras: OnceLock::new(),
             files: RwLock::new(HashMap::new()),
             prefix,
+            style,
             build_year,
             taxonomies,
+            next_due,
+            problems,
         })
+    }
+
+    /// What a build would refuse the project over, one line each.
+    pub(crate) fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    /// When the next item dated later falls due, in seconds since the epoch.
+    pub(crate) fn next_due(&self) -> Option<i64> {
+        self.next_due
+    }
+
+    /// Whether the theme has a page for what the site does not have.
+    ///
+    /// A theme is free not to: a site without a `404.html` is answered by its
+    /// host's own page, which is not a failure of the build.
+    pub(crate) fn draws_404(&self) -> bool {
+        self.theme.template("404", "", "").is_ok()
+    }
+
+    /// The site's own page for a path it does not have, as a build writes it.
+    ///
+    /// The path is the file's own name because that is the address the page is
+    /// published at: what a host serves for whatever the site does not answer.
+    pub(crate) fn drawn_404(&self) -> String {
+        generated(self.not_found("/404.html"))
     }
 
     /// The directory the project was read from.
@@ -552,7 +631,7 @@ impl Site {
     /// them say nothing worth listing.
     pub(crate) fn planned(&self) -> Vec<Planned> {
         let mut planned = Vec::with_capacity(self.routes.len());
-        for (key, route) in &self.routes {
+        for route in self.routes.values() {
             let (empty, title, page) = match route {
                 // The home page is the site's front, whatever it lists, so it is
                 // never left out of what describes the site.
@@ -582,11 +661,31 @@ impl Site {
                     Some(&self.pages[*at]),
                 ),
             };
-            let url = match key.is_empty() {
-                true => format!("{}/", self.prefix),
-                false => format!("/{key}/"),
+            // The key says which page this is, not what it is called: the
+            // address is worked out from the route, so that it carries the
+            // style and the base path a reader would type.
+            let url = match route {
+                Route::Home { page } => paginate(self.style, &self.home_url(), *page),
+                Route::List { kind, page } => {
+                    let list = address(&self.prefix, self.style, &kind_slug_of(kind, &self.kinds));
+                    paginate(self.style, &list, *page)
+                }
+                Route::Taxonomy { name } => address(&self.prefix, self.style, &term_slug(name)),
+                Route::Term {
+                    taxonomy,
+                    term,
+                    page,
+                } => {
+                    let base = address(
+                        &self.prefix,
+                        self.style,
+                        &format!("{}/{}", term_slug(taxonomy), term),
+                    );
+                    paginate(self.style, &base, *page)
+                }
+                Route::Single(at) => self.pages[*at].url.clone(),
             };
-            let output = output_of(&self.prefix, &url);
+            let output = output_of(&self.prefix, self.style, &url);
             planned.push(Planned {
                 url,
                 output,
@@ -647,7 +746,7 @@ impl Site {
     /// The address of the front page, which is where a request for the bare
     /// path of a site is sent.
     pub fn home_url(&self) -> String {
-        format!("{}/", self.prefix)
+        address(&self.prefix, self.style, "")
     }
 
     /// The site's own pages, by the path a browser asks for.
@@ -846,6 +945,7 @@ impl Site {
             &self.config,
             &self.kinds,
             &self.prefix,
+            self.style,
             self.theme.words(),
             self.build_year,
             item,
@@ -1188,10 +1288,7 @@ impl Site {
     /// Page 1 of a listing is the listing itself, so that the first page has
     /// exactly one address.
     fn for_page(&self, base: &str, page: i64) -> String {
-        if page <= 1 {
-            return base.to_owned();
-        }
-        format!("{}page/{page}/", base)
+        paginate(self.style, base, page)
     }
 
     /// A page's neighbors: the one before it and the one after it among the
@@ -1240,12 +1337,7 @@ impl Site {
     }
     /// A path within the site, with the site's own prefix in front of it.
     fn join(&self, path: &str) -> String {
-        let path = path.trim_matches('/');
-        if path.is_empty() {
-            format!("{}/", self.prefix)
-        } else {
-            format!("{}/{}/", self.prefix, path)
-        }
+        address(&self.prefix, self.style, path)
     }
 
     /// A file or page of the site named as it was written: the base path goes
@@ -1270,6 +1362,7 @@ fn page(
     config: &Config,
     kinds: &[Kind],
     prefix: &str,
+    style: Style,
     words: &Words,
     build_year: i32,
     item: Item,
@@ -1291,11 +1384,7 @@ fn page(
             build_year,
         )
     });
-    let url = format!(
-        "{}/{}/",
-        prefix,
-        expand(&kind.route, &kind.kind, &item.slug).trim_matches('/')
-    );
+    let url = address(prefix, style, &expand(&kind.route, &kind.kind, &item.slug));
     let terms = item
         .taxonomies
         .iter()
@@ -1317,21 +1406,83 @@ fn page(
         words: words_in_body,
         minutes,
         terms,
-        output: output_of(prefix, &url),
+        output: output_of(prefix, style, &url),
         url,
         item,
         kind,
     }
 }
 
+/// Whether an item is on the site at that instant.
+///
+/// The rule is the Go side's `IsPublic`, which is what a scheduled post being
+/// held back means: published items are on the site unless they are dated
+/// later, a scheduled one is on it once its time has come, and everything else
+/// waits until an author publishes it. A build with `--drafts` skips the rule
+/// altogether, and asks only that the item has not been thrown away.
+fn shown(item: &Item, drafts: bool, instant: i64) -> bool {
+    if item.deleted_at.is_some() {
+        return false;
+    }
+    if drafts {
+        return true;
+    }
+    match item.status.as_str() {
+        "published" => item.published_at.is_none_or(|at| at <= instant),
+        "scheduled" => item.published_at.is_some_and(|at| at <= instant),
+        _ => false,
+    }
+}
+
 /// The file a build writes a page's address as, which is also the directory a
 /// bundle's own files are published under.
-fn output_of(prefix: &str, url: &str) -> String {
-    let rest = url.strip_prefix(prefix).unwrap_or(url).trim_matches('/');
-    match rest.is_empty() {
-        true => "index.html".to_owned(),
-        false => format!("{rest}/index.html"),
+fn output_of(prefix: &str, style: Style, url: &str) -> String {
+    let within = match prefix.is_empty() {
+        true => url.to_owned(),
+        false if url == prefix => "/".to_owned(),
+        false => match url
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            Some(rest) => format!("/{rest}"),
+            // A link that leaves the site is written where it says, which is
+            // the Go side's answer too: the base path is only stripped when it
+            // is actually there.
+            None => url.to_owned(),
+        },
+    };
+    let trimmed = within.trim_matches('/');
+    if trimmed.is_empty() {
+        return "index.html".to_owned();
     }
+    match style {
+        Style::Extension if trimmed.ends_with(".html") => trimmed.to_owned(),
+        Style::Extension => format!("{trimmed}.html"),
+        Style::Directory => format!("{trimmed}/index.html"),
+    }
+}
+
+/// A path within the site as a browser addresses it: the base path in front,
+/// then the style's own spelling of the page.
+fn address(prefix: &str, style: Style, path: &str) -> String {
+    format!("{prefix}{}", style.decorate(path))
+}
+
+/// Page `n` of a listing whose first page is at `base`.
+///
+/// The base is a link, so it carries the style already: it is unspelled, given
+/// the pagination segment, and spelled again, which is what makes page two of
+/// `/posts/` and of `/posts.html` both land beside their first page.
+fn paginate(style: Style, base: &str, n: i64) -> String {
+    if n <= 1 {
+        return base.to_owned();
+    }
+    let unspelled = base.trim_end_matches('/');
+    let unspelled = match style {
+        Style::Extension => unspelled.strip_suffix(".html").unwrap_or(unspelled),
+        Style::Directory => unspelled,
+    };
+    style.decorate(&format!("{unspelled}/page/{n}"))
 }
 
 /// The date layout a page uses: the site's translation of the key when it has
@@ -1457,6 +1608,7 @@ fn routes(
     config: &Config,
 ) -> HashMap<String, Route> {
     let prefix = path_prefix(&config.site.base_url);
+    let style = Style::of(config);
     let mut routes = HashMap::new();
     let key = |path: &str| path.trim_matches('/').to_owned();
     let size = config.build.page_size.max(1);
@@ -1464,11 +1616,12 @@ fn routes(
     // A site published under a path is addressed under it too: the plan's URLs
     // carry the path, which is what lets a preview be the same site under a
     // longer one.
-    routes.insert(key(&format!("{prefix}/")), Route::Home { page: 1 });
-    let home =
+    let home = address(&prefix, style, "");
+    routes.insert(key(&home), Route::Home { page: 1 });
+    let listed =
         (pages.iter().filter(|page| page.kind.kind == "post").count() as i64 + size - 1) / size;
-    for page in 2..=home.max(1) {
-        routes.insert(key(&format!("{prefix}/page/{page}")), Route::Home { page });
+    for page in 2..=listed.max(1) {
+        routes.insert(key(&paginate(style, &home, page)), Route::Home { page });
     }
 
     for kind in kinds {
@@ -1477,8 +1630,9 @@ fn routes(
             .filter(|page| page.kind.kind == kind.kind)
             .count() as i64;
         let last = ceil_div(total, size).max(1);
+        let list = address(&prefix, style, &kind_slug(kind));
         routes.insert(
-            key(&format!("{prefix}/{}", kind_slug(kind))),
+            key(&list),
             Route::List {
                 kind: kind.kind.clone(),
                 page: 1,
@@ -1486,7 +1640,7 @@ fn routes(
         );
         for page in 2..=last {
             routes.insert(
-                key(&format!("{prefix}/{}/page/{page}", kind_slug(kind))),
+                key(&paginate(style, &list, page)),
                 Route::List {
                     kind: kind.kind.clone(),
                     page,
@@ -1497,7 +1651,7 @@ fn routes(
 
     for taxonomy in taxonomies {
         routes.insert(
-            key(&format!("{prefix}/{}", term_slug(taxonomy))),
+            key(&address(&prefix, style, &term_slug(taxonomy))),
             Route::Taxonomy {
                 name: taxonomy.clone(),
             },
@@ -1506,7 +1660,11 @@ fn routes(
     // A term's paths come from the terms the pages actually use.
     for page in pages {
         for term in &page.terms {
-            let base = format!("{prefix}/{}/{}/", term_slug(&term.taxonomy), term.slug);
+            let base = address(
+                &prefix,
+                style,
+                &format!("{}/{}", term_slug(&term.taxonomy), term.slug),
+            );
             let total = pages
                 .iter()
                 .filter(|other| {
@@ -1519,13 +1677,8 @@ fn routes(
             let last = ceil_div(total, size).max(1);
             if !routes.contains_key(&key(&base)) {
                 for number in 1..=last {
-                    let path = if number == 1 {
-                        base.clone()
-                    } else {
-                        format!("{base}page/{number}/")
-                    };
                     routes.insert(
-                        key(&path),
+                        key(&paginate(style, &base, number)),
                         Route::Term {
                             taxonomy: term.taxonomy.clone(),
                             term: term.slug.clone(),
@@ -1554,7 +1707,6 @@ fn path_prefix(base_url: &str) -> String {
     path.trim_end_matches('/').to_owned()
 }
 
-/// A term as it appears in a URL: lower case, spaces and slashes as dashes.
 /// Whether a link leaves the site: it names a scheme, a host, or only the
 /// part of the page it points at.
 fn external(path: &str) -> bool {
@@ -1569,6 +1721,7 @@ fn external(path: &str) -> bool {
     }
 }
 
+/// A term as it appears in a URL: lower case, spaces and slashes as dashes.
 pub(crate) fn term_slug(term: &str) -> String {
     let mut out = String::new();
     let mut dash = true;
@@ -1598,6 +1751,15 @@ fn ceil_div(total: i64, size: i64) -> i64 {
 /// Where a kind's listing lives.
 fn kind_slug(kind: &Kind) -> String {
     kind.dir.trim_matches('/').to_owned()
+}
+
+/// Where the listing of the kind by this name lives, which is the directory it
+/// is configured under.
+fn kind_slug_of(kind: &str, kinds: &[Kind]) -> String {
+    match kinds.iter().find(|known| known.kind == kind) {
+        Some(known) => kind_slug(known),
+        None => kind.to_owned(),
+    }
 }
 
 /// A name the way a heading spells one: `tags` is `Tags`.

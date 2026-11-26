@@ -2451,6 +2451,59 @@ watcher、压缩结果留存。文章页 59× 不是 Rust 渲染快 59 倍，是
 报一句不一样的话,用户看到的还是两个不同的产品。而真正让人放心的那一步很简单:
 写下 13 组坏配置,两个二进制各跑一遍,`diff`。
 
+---
+
+## `kite build` —— 2026-12-07 —— 第一个写整站的动作,把七个切片一次串起来
+
+### 做了什么
+
+`kite build` 主体(`rust/crates/kite-cli/src/build.rs`,约 940 行):找根 → 读站 → pin 提示
+→ problems 拒绝 → 定输出目录 → 六条拒绝串 → `Staging` 暂存换入 → 渲染 → 计数 →
+`Report`(JSON 键序是契约)→ `record_output` → 人话/ `--verify`。外加 stamp、pin、
+`next_due`、warnings 四个旁路。
+
+### 为什么它比“再写一个接口”值钱
+
+前面四十步都在答**一个请求**。`build` 是第一次把 BOM/codec、markdown、theme、url、extras、stamp
+全部押到“整片目录”上——单页对得上而整站对不上,问题一定在**页与页之间**(链接、输出名、
+排序、谁归谁),而这些正是单页对拍永远看不见的东西。八轮探针下来,真正暴露的东西只有两个,
+但两个都是**不报错的那种错**。
+
+### 两个 bug,同一种形状:算了两遍
+
+1. **`urlStyle: extension` 下产出错的树、且不报双主人。** 因为 URL 与输出路径各算了一遍,
+   两处都写死 directory。没有异常、没有红灯,只有一堆位置不对的文件。
+   修法不是“再补一个分支”,是**把风格收到一处**:`Style` 在 `url.rs`,链接与输出都从它派生。
+2. **extras 尾斜杠回归。** 重构时把 `planned()` 改成从路由 key 反拼 URL,而 key 是
+   `trim_matches('/')` 过的——于是 rss/sitemap 的 `<link>` 少了尾部一个 `/`,`go test` 红了三条。
+   同类:把“给人点的地址”和“表里的索引”当成一个东西。
+
+**共同教训:一处规则、两个消费点时,早晚会分叉。必须指定一个持有者。**
+
+### 第三个 bug 是“没人报”的那种
+
+收尾时顺手试了一下 `cd content/posts && kite build`:Go 写整站,Rust 答 `kite.yaml not found`。
+不是本轮引入的,是**从来没人对拍过“从哪儿跑”**。补上 `find_root`(向上找,不 canonicalize)。
+这类 bug 只有一种发现方式:**换一个入口跑同一个命令**。
+
+### 数字
+
+| 探针 | 结果 |
+|---|---|
+| site1 / base1 / orderprobe / ndprobe / warnprobe / mediaprobe / subdir | 全 0 diff |
+| site2 | 57 中 1(D173 高亮分词,非回归) |
+| 拒绝串(6 条 out-dir + 缺 id + bundle 冲突 + 无项目) | 全文相同 |
+| `--verify` | 两侧同一句 |
+
+`go test ./internal/serve/` ok **166.3s**;`kite-cli --bins` **228 passed**;`kite-site` **143**;
+clippy `-D warnings` 干净。
+
+### 一句真话
+
+**这轮最贵的一课不是任何一条接口,是“对拍要换入口”。** 同一份代码,`kite build` 在项目根跑
+和在 `content/posts` 里跑,是两个不同的程序。我们对拍了内容、排序、风格、拒绝文案、
+甚至时间戳精度,却没对拍**当前目录**——因为它不写在任何 spec 里,它是 `os.Getwd()`。
+
 
 
 

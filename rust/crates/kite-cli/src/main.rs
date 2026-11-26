@@ -15,6 +15,8 @@ mod archive;
 // Who is using the studio: the menu the editor draws once it has a session.
 mod account;
 mod auth;
+// The site, written to disk: the same reading a server does, done once.
+mod build;
 mod content_types;
 mod contents;
 // The first route that writes an item: where its bytes go, and what they say.
@@ -86,6 +88,9 @@ enum Cmd {
     /// Print version information
     Version,
 
+    /// Render the site into static files
+    Build(build::Build),
+
     /// Serve the admin and the read model API
     Serve(serve::Serve),
 }
@@ -105,6 +110,7 @@ fn main() -> std::process::ExitCode {
 
     match cmd {
         Cmd::Version => version::run(cli.json),
+        Cmd::Build(cmd) => build::run(cmd, cli.json),
         Cmd::Serve(serve) => {
             // Only this command needs a runtime, and only this command should
             // pay for one being started.

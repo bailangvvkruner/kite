@@ -452,6 +452,29 @@ go test -count=1 -run Parity -v ./internal/cli/
 141. **[order] `Item.meta` 的值是 `serde_yaml::Value`，不是 `kite_site::yaml::Value`**。
     `kite_site::yaml` 是 front matter 的**文本编辑器**（保留注释与行尾），`Item.meta` 走的是反序列化后的值。
     读 weight 用 `value.as_f64()`；两者混写报 `error[E0308]: mismatched types`。
+142. **[build] build report 对拍必须同时归一 `took`，且两侧用同一个 `-o same`**。
+    `took` 是计时（`Duration.Round(100µs)`），必归一到 `"took": "X"`；
+    `output` 字段是**原样回显**命令行给的目录，两侧用不同目录必然 `same=False`。
+    同理，人话报告里的 `13 file(s) written to ng` 也不要比——把目录替换成 `OUT` 再比。
+143. **[build] `output_of` 必须按 `Style` 算，不能写死 directory 风格**。
+    extension 风格下页面地址是 `x.html`、输出是 `x.html`，directory 风格是 `x/` + `x/index.html`。
+    页面 URL、输出树、media 冲突检测**全部**依赖它：写死之后不会报错，只会静默产出**错的树**，
+    而且双主人冲突也不会报。链接与输出必须**同源**（`Style` 在 `url.rs` 一处持有）。
+144. **[build] PowerShell 捕获原生命令的 stderr 会混入 `At line:1 char:...`/`CategoryInfo`**，
+    而且行宽换行会把文案拆断，对拍时造出**假 DIFF**。用 `Start-Process -RedirectStandardError`
+    落盘再比；或在按行过滤（`^\+`、`^\s+CategoryInfo`、`^At line`）之后比。
+    另：文件本身是 UTF-8，`µ` 在 GBK 控制台里显示成 `鎠`，**不要照控制台显示去 edit 文件**。
+145. **[build] extras（rss/sitemap）条目 URL 的尾斜杠是契约**：`<link>…/posts/post-06/</link>`、
+    `<loc>…/blog/about/</loc>`。它们是**给人点的地址**，不是路由键。
+    `planned()` 的 `url` 必须按 `Route` 重算（`address`/`paginate`），**不能**从
+    `trim_matches('/')` 过的 key 反拼——那样只在 directory 风格、且路径恰好一层时才对。
+146. **[build] Go `Duration.Round(100µs)` 的语义是“半格远离零”**：999ns→`0s`、
+    50µs→`100µs`、149999ns→`100µs`、450µs→`500µs`。Rust `duration()` 实现是对的，
+    错的是单测期望（写了 997ns→`1µs`）。碰到“就这一个单测红”先背一遍 Go 的 Round 规则。
+147. **[build] 项目根是“向上找”，不是“当前目录”**。Go `project.FindRoot` 逐级向上找
+    `kite.yaml`；只看当前目录会让 `cd content/posts && kite build` 在两侧说出不同的话
+    （Go 写整站、Rust 答 `kite.yaml not found`）。实现用 `std::path::absolute` + `ancestors()`，
+    **不** canonicalize——Go `filepath.Abs` 也不解符号链接，`-o` 回显的路径要跟作者敲的一致。
 
 ---
 
@@ -2842,6 +2865,90 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现
 
 ---
 
+## 5.38 S41:`kite build` —— "把站读一次,写一次,再对两份字节"
+
+**为什么是它**:前面四十步都在"答一个请求"。`build` 是第一个**把整个站写出去**的命令,
+也是 `--impl=rust` 之外唯一能让两个实现背靠背产出**整片目录**的入口。它同时把所有既有切片
+(BOM/codec、markdown、theme、url、extras、stamp)从"单页"推到"整站",所以任何一处偏差
+都会在几十个文件里同时显形——这是最便宜的验收方式。
+
+**结构**(`rust/crates/kite-cli/src/build.rs`,约 940 行):
+
+- `Build{output,drafts,verify}` → `build()` 的序与 Go `build_cmd.go` 一一对应:
+  找根 → `Site::open_for_build` → `pin_notice` → `problems` 拒绝 → 定 out → `check_out_dir`
+  → `Staging::begin` → `render` → 读 `files` → `commit` → `Report` → `record_output` → `present`。
+- `Staging` 就是 Go `internal/build/emit.go` 的 stage 换入:`<out>.kite-stage` 写满、
+  `<out>.kite-previous` 换出、失败不留半成品。
+- `Report` 的键序是契约:`targets,rendered,skipped,extra,files,output,took[,verified]`
+  `[,next_due][,warnings]`;`took` 走 `duration()`(= Go `Duration.Round(100µs)`)。
+- `check_out_dir` 是 Go `output.go` 的**六条拒绝串**逐字搬运(见铁律 #143 的触发条件)。
+- `media()` 独立于 `render::site::Site::bundles()`:build 要的是"谁占了哪个文件名",
+  server 要的是"这个 URL 该给哪份字节",两者对同一个 bundle 的读法不同(D227)。
+
+**对拍矩阵**(每项都是**整片目录逐字节**,CRLF 归一后):
+
+| 探针 | 站形 | 结果 |
+|---|---|---|
+| site1 | 12 页,目录式 URL | 14/14 SAME |
+| site2 | 55 页,含高亮/多语言 | 57 中 1 处(D173,非回归) |
+| orderprobe | `order: weight` | 13/13 SAME + `--verify` 两侧同一句 |
+| base1 | `baseURL` 带路径前缀 | 14/14 SAME |
+| ndprobe | 一篇 2027 到期的 scheduled | 9/9 SAME |
+| warnprobe | 空 `baseURL` | 9/9 SAME + stderr 警告全文相同 |
+| mediaprobe | `urlStyle: extension` + bundle 冲突 | 14/14 SAME + 冲突文案相同 |
+| idprobe | 缺 `id` | 两侧同一句、exit=1 |
+| defout | 默认输出目录 / `-o` / `KITE_BUILD_OUTPUT` | JSON 归一 `took` 后 `same=True` |
+| noproj | 无 `kite.yaml` | 同上一条拒绝串 |
+| subdir | 从 `content/posts` 里跑 | 14/14 SAME |
+
+**本轮真修掉的两个 bug**:
+
+1. **`urlStyle: extension` 全错**(D230)。`site.rs` 原来把 URL 与输出路径各算一遍,
+   两处都写死了 directory 风格。`extension` 风格下产出**错的树**(`notes/one.html` 序号位置
+   全偏)、且**不报双主人**——因为冲突检测也走那份错的输出名。修法是把 `Style` 提到
+   `url.rs` 一处持有(`Style::of`/`Style::decorate`),`site.rs` 的 `address`/`paginate`/
+   `output_of` 全部从它派生。**链接与文件必须同源,不许各算各的**(铁律 #143)。
+2. **从子目录跑 build/serve 找不到项目**(本轮收尾时发现)。Go `project.FindRoot`
+   逐级向上找 `kite.yaml`,`Rust` 只看当前目录。于是 `cd content/posts && kite build`
+   在 Go 侧写整站、在 Rust 侧答 `kite.yaml not found`。补 `project::find_root`
+   (`std::path::absolute` + `ancestors()`,**不**canonicalize——Go `filepath.Abs` 也不解析符号链接),
+   `build` 与 `serve` 都改从它进门。
+
+**extras 尾斜杠回归**(铁律 #145):url 重构顺手把 `planned()` 改成按 `key` 反拼 URL,
+而 `key` 是 `trim_matches('/')` 之后的**路由键**,不含尾斜杠。rss/sitemap 的条目链接正是
+读 `planned().url`,于是 `<link>…/posts/post-06</link>` 少了那一个 `/`——每处 1 字节,
+`/rss.xml` 3010 vs 3017、`/blog/rss.xml` 1639 vs 1642、`/blog/sitemap.xml` 977 vs 989。
+修法是 `planned()` 改回**按 `Route` 重算地址**(`address`/`paginate`/页面自己的 `url`),
+不再从 key 反推。教训:`planned()` 的 `url` 是**给人点的地址**,`key` 是**表的索引**,
+两者只在 directory 风格、且路径恰好一层时长得一样。
+
+**`--verify` 与 `took`**:`--verify` 的第二次渲染必须复用同一个 `Now`(否则一篇恰好到期的
+文章会让两次输出不同);两侧的成功句都是 `verified: two builds produced byte-identical output`,
+失败时 `NOT reproducible, N file(s) differ:` + 每行 `  <file>`。对拍时 "took" 与输出目录
+**必须同时归一**(铁律 #142)——`output` 是原样回显,两侧用不同目录必然 `same=False`。
+
+**stamp / pin / next_due / warnings 四个旁路**:
+
+- `kite-build.json`:`{"commit":"<40 hex>"}\n`,受 `build.stamp` 门控(D233);
+  取值的顺序照 `internal/stamp`: `GITHUB_SHA` → … → `git rev-parse HEAD`。
+- `pinNotice`:两行,`note: kite.lock pins Kite X, which the deploy builds with, and this is Y;` +
+  `run 'kite wrapper' to build with Y, or ./kitew to run X`(D232)。只在**两侧都是 release 版**
+  且 `kite.lock` 钉的版本不同时出现;dev 版不打印。
+- `next_due`:只在**非 drafts** 构建时报(D231),JSON 是 `2027-03-01T00:00:00Z`,
+  人话是 `next scheduled post is due 2027-03-01T00:00:00Z; build again then to publish it`。
+- `warnings`:空 `baseURL` 且 feed/sitemap 至少开一个时,stderr 一行 + JSON 数组一项;
+  两侧全文相同。
+
+**回归**:`go test ./internal/serve/ -count=1` **ok 166.3s**;`internal/cli` + `internal/config`
+ok;`kite-cli --bins` **228 passed**;`kite-site` **143 passed**;clippy `-D warnings` 干净;
+`cargo fmt --all --check` 空。整站口径:site1 14/14、site2 57 中 1(D173)、orderprobe 13/13、
+base1 14/14、ndprobe 9/9、warnprobe 9/9、mediaprobe 14/14、subdir 14/14。
+
+**遗留**:见 §7-88 之后新增的 build 项——`--impl=rust` 尚未覆盖 build(只覆盖 serve),
+`kite build` 也未接 `--quiet`/插件 hook;`verify` 的 diverged 列表在两侧都还没被真正触发过。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -3067,6 +3174,19 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现
 | D219 | 12-06 | **`by_weight` 的语义是 Hugo 的：有权重且非零在前升序，无/零在后，tie 按 title 再按 id** | 纯升序会让“没写 weight”的 page 排到最前（因为它当 0）；而 tie 没有定序则两次 build 可能不同字节——而“同一个站两次 build 字节相同”是这个项目的承诺 |
 | D220 | 12-06 | **`neighbors()` 的索引顺序统一成“读序”（weight 升序 / date 反转成 oldest-first），prev=position-1、next=position+1** | 与 Go `planner.go::neighbors` 同构：两个方向的分歧只在“数组是怎么排的”，不在“prev 是哪个下标”；同时它使“反转列表”与“反转相邻关系”不可能冲突 |
 | D221 | 12-06 | **Rust 主题 `base.html` 守 Go `baseof.html` 的空白：description 为空时显式输出 `{{ "\n  " }}`** | `{%-` 会剥掉整段连续空白（铁律 #138），“那两空格”只能显式写出来；行尾不是约定但空白是——浏览器看不见，字节看得见 |
+| D222 | 12-07 | **`Site::of(root, config, drafts)` 是唯一的读站器，`open`/`open_for_build`/`open_as` 都过它** | 一个站只有一种读法，差别全在 `config`（variant 覆盖）与 `drafts`；分开写就会出现“serve 看到的站”和“build 看到的站”两份真话 |
+| D223 | 12-07 | **`shown()` 就是 Go 的 `IsPublic`：drafts=false 时只认 `published`，drafts=true 全给** | build 与 serve 对“哪些页存在”必须同一张口，否则预览与产物会在同一篇草稿上分歧 |
+| D224 | 12-07 | **`next_due` 在**读站时**就算好，存在 `Site` 上** | 它是站的一个属性（最早一篇到期的 scheduled），不是 build 的属性；serve 也要它（`/site` 答它） |
+| D225 | 12-07 | **`draws_404()`/`drawn_404()` 分开：前者“这个站要不要写 404”，后者“写哪一份”** | 404 页不属于任何路由，但它的存在取决于“有没有内容”与主题是否提供模板；把它们塞进一个函数就只能二选一 |
+| D226 | 12-07 | **build 拒 `Site.problems()` 非空（索引对不上的那些行）** | 与 Go 一致：半读到的站写出去，比不写更糟——产物会静默地少几页，而 `kite` 的承诺是“写了就是对的” |
+| D227 | 12-07 | **`media()` 独立于 `Site::bundles()`：build 要“谁占了哪个文件名”，serve 要“这个 URL 给哪份字节”** | 同一个 bundle 在两个场景下的读法不同：build 要看**冲突全貌**才能拒绝，serve 只看**命中**；硬合成一个函数会让其中一边丢信息 |
+| D228 | 12-07 | **`copy_theme` 对**内建**主题零输出（只有主题自带 static/assets 才拷）** | 内建主题的 CSS/JS 已经嵌在二进制里、由 serve 直接答；写一份出来只会多一堆无人引用的文件，还会让“输出文件数”两边不等 |
+| D229 | 12-07 | **build report 的 JSON 用 `to_string_pretty` + 手写 `&<>` 转义，不用 serde_json 的 escape 开关** | Go `encoding/json` 的 `MarshalIndent` 把 `&<>` 转成 `\u0026`/`\u003c`/`\u003e`；serde 默认不转，而路径与文案里出现这三个字符是可能的（警告串里有） |
+| D230 | 12-07 | **`Style` 由 `url.rs` 统一持有（`Style::of`/`Style::decorate`），`site.rs` 的 `address`/`paginate`/`output_of` 全部从它派生** | 两个字段决定风格（`site.urlStyle`/`build.output`），但它同时决定**链接**与**输出文件名**；各算一遍就会在 `extension` 风格下静默产出错的树且不报双主人（铁律 #143） |
+| D231 | 12-07 | **`next_due` 只在**非 drafts** 构建计算** | Go `IncludeDrafts` 时 `NextDue` 是零值（`--drafts` 已经把将来的那篇写进去了，再说“它到期了”是自相矛盾）；本轮真把 drafts 泄漏进了 JSON，已修 |
+| D232 | 12-07 | **`pin_notice` 在 build 开始前打印，`names_release` 与 Go `kitew.Release` 同规则** | 三段数字 + 可选预发布，`-dirty` 不算 release；dev 版（`None`）不打印。“哪个 Kite 会部署这个站”是**开始跑之前**就该知道的事 |
+| D233 | 12-07 | **`build.stamp: false` 时不写 `kite-build.json`** | 对齐 Go `site.stampOf`：stamp 是给部署工具看“这是哪个 commit 的产物”，关闭它的站就是不想让产物带 git 信息 |
+| D234 | 12-07 | **项目根靠 `project::find_root` 向上找 `kite.yaml`，不 canonicalize** | 与 Go `project.FindRoot` 同构；只看当前目录会让 `cd content/posts && kite build` 在两个实现里是两件事（铁律 #147） |
 
 
 ---
@@ -3423,3 +3543,21 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现
 91. ~~裸 `/` 在带路径的站点上不回 302~~ → **已解决（S39）**：`Site::within()` 剥前缀，
     `within=="/"` 且 prefix 非空 → 302；裸 `/` 且 prefix 非空 → 302 `home_url()`，正文是
     Go `http.Redirect` 的 `<a href="…">Found</a>.` 逐字节。实测 `baseURL: …/blog/` 六条路径两边全同。
+92. **用户插件那一圈没接**（S41）：Go `site.go` 在 `builtin.Register` 之后还调 `loadPlugins`——
+    每个 `plugins.enabled` 里的插件把它的 hook 挂到同一条 bus 上（`plugins.settings` 传参），
+    于是它会改写 markdown、向 HTML 注入 `<link>`/`<script>`、往输出里写 `plugin/<id>/` 下的资源。
+    Rust 侧 `plugin.rs` 只读了 manifest（`installed`/`manifest`/`check`），**build 与 serve 都不跑它们**。
+    内建那四个（sitemap/feed/build-stamp/generator）已在 `render/extras.rs` 与 build 里原生实现，
+    缺的是**用户插件**；它们与 §7-90 的“插件 assets 根”是同一件事的两半。
+93. **`--impl=rust` 只换 serve，不换 build**（S41，按设计）：`kite build --impl=rust` 不存在
+    （Go `build` 没这个 flag）。所以 build 的 A/B 只能靠“两个二进制各跑一次 + diff 目录”，
+    没有单进程内的对拍。S41 的八个探针都是这么跑的；将来若要让 CI 也能 A/B，得给 build 加一个
+    隐藏开关（与 `serve --impl` 同一个门）。
+94. **`verify` 的 `diverged` 列表在两侧都从未被真正触发**（S41）：两侧都比较“两次渲染是否逐字节
+    相同”，但没人造出过一个会 diverge 的站。它是失败路径，一旦文案不一致就要在 CI 里才看得到
+    （`build is not reproducible: N file(s) differ between two runs`）。
+95. **build 的环境变量只验了三条**（S41）：`internal/config` 的 `applyEnv` 共九条
+    （`SITE_TITLE`/`SITE_BASEURL`/`SITE_LANGUAGE`/`THEME`/`BUILD_OUTPUT`/`BUILD_URLSTYLE`/
+    `BUILD_PAGESIZE`/`APPS_URL`/`APPS_KEY`），Rust `apply_env` 九条也都在，但只有
+    `SITE_BASEURL`/`BUILD_OUTPUT`/`BUILD_URLSTYLE` 被实际对拍过（本轮）。剩下的
+    （尤其 `BUILD_PAGESIZE` 的整数解析失败行为）应补一轮环境矩阵。

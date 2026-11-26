@@ -11,12 +11,41 @@ use kite_site::config::Config;
 use kite_site::types::Kind;
 
 /// How a link is spelled.
+///
+/// The style is the site's, not the caller's: a build writes the same address
+/// the studio links to, which is why the file a page is written to is worked
+/// out from the address rather than beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Style {
+pub(crate) enum Style {
     /// `/posts/hello/`, which a static host and a dynamic server both serve.
     Directory,
     /// `/posts/hello.html`, for a host without directory indexes.
     Extension,
+}
+
+impl Style {
+    /// The style a project asked for.
+    pub(crate) fn of(config: &Config) -> Self {
+        match config.build.url_style.as_str() {
+            "extension" => Self::Extension,
+            _ => Self::Directory,
+        }
+    }
+
+    /// A path within the site spelled the way this style spells it.
+    ///
+    /// The home page is the site's root under either style, so it keeps its
+    /// bare `/` and never becomes `/index.html` in a link.
+    pub(crate) fn decorate(self, path: &str) -> String {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return "/".to_owned();
+        }
+        match self {
+            Self::Extension => format!("/{trimmed}.html"),
+            Self::Directory => format!("/{trimmed}/"),
+        }
+    }
 }
 
 /// Builds the site's links.
@@ -33,13 +62,9 @@ pub struct Resolver {
 impl Resolver {
     /// Reads the resolver out of a project's configuration.
     pub fn new(config: &Config, kinds: &[Kind]) -> Self {
-        let style = match config.build.url_style.as_str() {
-            "extension" => Style::Extension,
-            _ => Style::Directory,
-        };
         Self {
             prefix: base_path(&config.site.base_url),
-            style,
+            style: Style::of(config),
             default_locale: config.site.language.clone(),
             locale_prefix: true,
             routes: kinds
@@ -113,14 +138,7 @@ impl Resolver {
     }
 
     fn decorate(&self, path: &str) -> String {
-        let trimmed = path.trim_matches('/');
-        if trimmed.is_empty() {
-            return "/".to_owned();
-        }
-        match self.style {
-            Style::Extension => format!("/{trimmed}.html"),
-            Style::Directory => format!("/{trimmed}/"),
-        }
+        self.style.decorate(path)
     }
 }
 

@@ -45,7 +45,7 @@ impl Serve {
         // it is closed before it is reachable by an account from the environment
         // or from a file. A read-only server cannot use the flow, which writes
         // both an account and the site's description, so it is still refused.
-        let root = std::env::current_dir()?;
+        let root = crate::project::find_root(&std::env::current_dir()?)?;
         let elsewhere = reachable_from_elsewhere(&self.addr);
         let claimed = crate::auth::open(&root)?.is_some();
         let waiting = elsewhere && !claimed;

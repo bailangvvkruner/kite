@@ -83,7 +83,7 @@ impl KiteRelease {
 /// The rule is the Go side's `kitew.Release`: three numbers, optionally a
 /// pre-release suffix, and a `-dirty` build is not a release even when the
 /// version it was made from was one.
-fn names_release(version: &str) -> Option<String> {
+pub(crate) fn names_release(version: &str) -> Option<String> {
     if version.ends_with("-dirty") {
         return None;
     }

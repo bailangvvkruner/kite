@@ -24,6 +24,28 @@ use crate::url::Resolver;
 /// `index.Path`, and the one path both implementations agree on.
 pub const INDEX_PATH: &str = ".kite/cache/index.db";
 
+/// The root of the project `dir` is inside of, found by walking up until a
+/// `kite.yaml` turns up.
+///
+/// One project is one tree: the content, the theme and the output directory are
+/// all named from its root, so a command run three levels down writes the same
+/// site a command run at the top does. Without the walk, that command would
+/// describe no project at all.
+pub fn find_root(dir: &Path) -> anyhow::Result<PathBuf> {
+    // Made absolute the way Go's `filepath.Abs` does it: no symlink is resolved,
+    // so the root a build reports is the path the author typed.
+    let abs = std::path::absolute(dir)?;
+    for at in abs.ancestors() {
+        if at.join(config::NAME).is_file() {
+            return Ok(at.to_path_buf());
+        }
+    }
+    anyhow::bail!(
+        "project: no {} found in this directory or any parent",
+        config::NAME
+    )
+}
+
 /// A project as this binary sees it.
 pub struct Project {
     pub root: PathBuf,

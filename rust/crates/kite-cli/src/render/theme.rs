@@ -14,6 +14,12 @@ use crate::render::i18n::Words;
 
 include!(concat!(env!("OUT_DIR"), "/theme.rs"));
 
+/// The theme Kite carries, which a project uses unless it names another.
+pub const BUILTIN: &str = "default";
+
+/// Where a project keeps the themes it names.
+pub const DIR: &str = "themes";
+
 /// The theme a site is drawn with.
 pub struct Theme {
     env: Environment<'static>,
