@@ -403,7 +403,8 @@ mod tests {
 
     #[test]
     fn a_document_nothing_edited_is_the_source_byte_for_byte() {
-        let source = b"---\n# a note\ntitle:   'A'   # why not\ntags:\n  - one\n  - two\n---\n\nBody\n";
+        let source =
+            b"---\n# a note\ntitle:   'A'   # why not\ntags:\n  - one\n  - two\n---\n\nBody\n";
         let doc = Document::parse(source).unwrap();
         assert!(!doc.dirty());
         assert_eq!(doc.bytes(), source.to_vec());

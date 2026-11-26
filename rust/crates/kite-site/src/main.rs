@@ -48,10 +48,16 @@ fn main() -> ExitCode {
             }
         },
         Command::Items { root } => match kite_site::config::load(&root) {
-            Ok(config) => {
-                print!("{}", kite_site::items::render(&root, &config));
-                ExitCode::SUCCESS
-            }
+            Ok(config) => match kite_site::items::render(&root, &config) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("kite-site items: {err}");
+                    ExitCode::FAILURE
+                }
+            },
             Err(err) => {
                 eprintln!("{err}");
                 ExitCode::FAILURE

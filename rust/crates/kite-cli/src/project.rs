@@ -50,7 +50,8 @@ impl Project {
         let config = config::load(root)
             .map_err(|err| anyhow::anyhow!("{err}"))
             .map_err(|err| err.context(format!("read the project in {}", root.display())))?;
-        let kinds = types::kinds(&config);
+        let kinds =
+            types::kinds(&config).map_err(|err| anyhow::anyhow!("config: content.types: {err}"))?;
         let resolver = Resolver::new(&config, &kinds);
         let theme =
             theme::open(root, &config.theme.name).map_err(|err| anyhow::anyhow!("{err}"))?;

@@ -766,7 +766,9 @@ fn check_menu(
 /// The message carries no prefix: the loader adds one, and a save refuses a menu
 /// with the sentence alone, which is what the Go side's `ValidMenus` says. Two
 /// readers, one rule, and a menu that a build would refuse cannot be stored.
-pub fn valid_menus(menus: &std::collections::BTreeMap<String, Vec<MenuEntry>>) -> Result<(), String> {
+pub fn valid_menus(
+    menus: &std::collections::BTreeMap<String, Vec<MenuEntry>>,
+) -> Result<(), String> {
     for (name, entries) in menus {
         if !valid_menu_name(name) {
             return Err(format!(

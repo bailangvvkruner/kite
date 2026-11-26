@@ -297,8 +297,8 @@ impl Doc {
             Some(rest) => (true, rest),
             None => (false, data),
         };
-        let text = std::str::from_utf8(rest)
-            .map_err(|err| format!("frontmatter: not text: {err}"))?;
+        let text =
+            std::str::from_utf8(rest).map_err(|err| format!("frontmatter: not text: {err}"))?;
         // The line ending is the file's, not this program's: a file written on
         // Windows is edited on Windows.
         let eol = match text.contains("\r\n") {
@@ -451,9 +451,7 @@ impl Doc {
         // build on the first. Reading the original block both times would
         // produce two whole-section replacements, of which only the last
         // survives.
-        let lifted = self
-            .pending_block(first)
-            .or_else(|| self.block(first));
+        let lifted = self.pending_block(first).or_else(|| self.block(first));
         let Some((body, indent)) = lifted else {
             // No block to preserve: the section is missing, or written on one
             // line as a flow mapping, and is written whole with the edit in it.
@@ -512,7 +510,11 @@ impl Doc {
             }
             let body = lines[1..]
                 .iter()
-                .map(|line| line.strip_prefix(indent.as_str()).unwrap_or(line).to_owned())
+                .map(|line| {
+                    line.strip_prefix(indent.as_str())
+                        .unwrap_or(line)
+                        .to_owned()
+                })
                 .collect();
             return Some((body, indent.clone()));
         }
@@ -562,7 +564,9 @@ impl Doc {
     }
 
     fn style_of(&self, key: &str) -> Style {
-        self.slot_of(key).map(|slot| slot.style).unwrap_or(Style::NONE)
+        self.slot_of(key)
+            .map(|slot| slot.style)
+            .unwrap_or(Style::NONE)
     }
 
     fn comment_of(&self, key: &str) -> String {
@@ -609,7 +613,9 @@ impl Doc {
         let mut in_place: Vec<(usize, usize, Vec<String>)> = Vec::new();
         let mut appended: Vec<String> = Vec::new();
         for pending in final_edits {
-            let span = self.slot_of(&pending.key).map(|slot| (slot.start, slot.end));
+            let span = self
+                .slot_of(&pending.key)
+                .map(|slot| (slot.start, slot.end));
             match (&pending.edit, span) {
                 (Edit::Delete, Some((start, end))) => {
                     in_place.push((start, end, Vec::new()));
@@ -617,12 +623,15 @@ impl Doc {
                 (Edit::Lines { lines: text, .. }, Some((start, end))) => {
                     in_place.push((start, end, text.clone()));
                 }
-                (Edit::Replace { value, look, comment }, Some((start, end))) => {
-                    in_place.push((
-                        start,
-                        end,
-                        emit_pair(&pending.key, value, *look, comment),
-                    ));
+                (
+                    Edit::Replace {
+                        value,
+                        look,
+                        comment,
+                    },
+                    Some((start, end)),
+                ) => {
+                    in_place.push((start, end, emit_pair(&pending.key, value, *look, comment)));
                 }
                 (_, Some(_)) => {}
                 (Edit::Insert { value }, None) => {
@@ -862,7 +871,8 @@ fn emit_entry(
 }
 
 /// The body of a literal block, one line each, indented past its key.
-fn emit_block_lines(out: &mut Vec<String>, body: &[&str], indent: usize) {    let pad = " ".repeat(indent);
+fn emit_block_lines(out: &mut Vec<String>, body: &[&str], indent: usize) {
+    let pad = " ".repeat(indent);
     for line in body {
         out.push(match line.is_empty() {
             true => String::new(),
@@ -954,9 +964,7 @@ fn text_scalar_in(text: &str, quote: Quote, flow: bool) -> String {
         // 60 numbers it reads as counts: a front matter file is read by such
         // readers often enough (Hugo and Hexo both are) that the quotes have to
         // be there.
-        Quote::Free if resolves_to_something_else(text) || is_old_form(text) => {
-            double_quoted(text)
-        }
+        Quote::Free if resolves_to_something_else(text) || is_old_form(text) => double_quoted(text),
         Quote::Free if plain(text, flow) => text.to_owned(),
         _ if plain(text, flow) => text.to_owned(),
         _ if quotable(text) => single_quoted(text),
@@ -1025,11 +1033,8 @@ fn plain(text: &str, flow: bool) -> bool {
             // and a hash only starts a comment after a space. Between brackets
             // a colon is punctuation wherever it sits, which is why a keyword
             // of `1:30` is written in quotes there and bare on its own line.
-            ':' if flow
-                || text[at + 1..].is_empty()
-                || text[at + 1..].starts_with(' ') =>
-            {
-                return false
+            ':' if flow || text[at + 1..].is_empty() || text[at + 1..].starts_with(' ') => {
+                return false;
             }
             ',' | '[' | ']' | '{' | '}' if flow => return false,
             '#' if at > 0 && text[..at].ends_with(' ') => return false,
@@ -1058,8 +1063,21 @@ fn resolves_to_something_else(text: &str) -> bool {
 fn is_old_form(text: &str) -> bool {
     matches!(
         text,
-        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" | "n" | "N" | "no" | "No"
-            | "NO" | "off" | "Off" | "OFF"
+        "y" | "Y"
+            | "yes"
+            | "Yes"
+            | "YES"
+            | "on"
+            | "On"
+            | "ON"
+            | "n"
+            | "N"
+            | "no"
+            | "No"
+            | "NO"
+            | "off"
+            | "Off"
+            | "OFF"
     ) || is_base60(text)
 }
 
@@ -1198,12 +1216,7 @@ fn double_quoted(text: &str) -> String {
 mod tests {
     use super::*;
 
-    fn edited(
-        text: &str,
-        path: &[&str],
-        key: &str,
-        value: Option<&Value>,
-    ) -> String {
+    fn edited(text: &str, path: &[&str], key: &str, value: Option<&Value>) -> String {
         let mut doc = Doc::parse(text.as_bytes()).expect("the document parses");
         match value {
             Some(value) => doc.set_nested(path, key, value),
@@ -1223,7 +1236,12 @@ mod tests {
     #[test]
     fn a_value_is_replaced_on_its_own_line() {
         assert_eq!(
-            edited("site:\n  title: Plain\n", &["site"], "title", Some(&text("Renamed"))),
+            edited(
+                "site:\n  title: Plain\n",
+                &["site"],
+                "title",
+                Some(&text("Renamed"))
+            ),
             "site:\n  title: Renamed\n"
         );
     }
@@ -1250,7 +1268,12 @@ mod tests {
             ("12e3", "site:\n  title: \"12e3\"\n"),
         ] {
             assert_eq!(
-                edited("site:\n  title: seed\n", &["site"], "title", Some(&text(written))),
+                edited(
+                    "site:\n  title: seed\n",
+                    &["site"],
+                    "title",
+                    Some(&text(written))
+                ),
                 expected,
                 "{written:?}"
             );
@@ -1440,7 +1463,12 @@ mod tests {
     #[test]
     fn a_key_the_document_lacks_is_added_at_the_end() {
         assert_eq!(
-            edited("site:\n  title: T\n", &["site"], "description", Some(&text("Added"))),
+            edited(
+                "site:\n  title: T\n",
+                &["site"],
+                "description",
+                Some(&text("Added"))
+            ),
             "site:\n  title: T\n  description: Added\n"
         );
         assert_eq!(
@@ -1561,10 +1589,7 @@ mod tests {
     fn a_file_with_crlf_and_a_bom_keeps_both() {
         let mut doc = Doc::parse(b"\xEF\xBB\xBFsite:\r\n  title: T\r\n").unwrap();
         doc.set_nested(&["site"], "title", &text("U"));
-        assert_eq!(
-            doc.bytes(),
-            b"\xEF\xBB\xBFsite:\r\n  title: U\r\n".to_vec()
-        );
+        assert_eq!(doc.bytes(), b"\xEF\xBB\xBFsite:\r\n  title: U\r\n".to_vec());
     }
 
     #[test]

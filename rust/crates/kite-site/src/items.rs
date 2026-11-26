@@ -22,8 +22,8 @@ use crate::types;
 pub const HEADER: &str = "kite-site-items v1";
 
 /// Reads a project and renders its items.
-pub fn render(root: &Path, config: &Config) -> String {
-    let kinds = types::kinds(config);
+pub fn render(root: &Path, config: &Config) -> Result<String, crate::config::ConfigError> {
+    let kinds = types::kinds(config)?;
     let (entries, problems) = scan::scan(root, &kinds);
 
     let mut lines = Vec::new();
@@ -54,7 +54,7 @@ pub fn render(root: &Path, config: &Config) -> String {
         out.push_str(&token);
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 fn item_lines(lines: &mut Vec<(String, String)>, at: &str, item: &Item) {
@@ -179,7 +179,7 @@ mod tests {
             fs::write(full, text).unwrap();
         }
         let config: Config = serde_yaml::from_str("site:\n  title: T\n").expect("parses");
-        let text = render(&root, &config);
+        let text = render(&root, &config).expect("renders");
         let _ = fs::remove_dir_all(root);
         text
     }

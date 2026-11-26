@@ -2167,7 +2167,12 @@ mod tests {
     #[test]
     fn the_table_is_sorted_and_unique() {
         for pair in TABLE.windows(2) {
-            assert!(pair[0].0 < pair[1].0, "{:?} then {:?}", pair[0].0, pair[1].0);
+            assert!(
+                pair[0].0 < pair[1].0,
+                "{:?} then {:?}",
+                pair[0].0,
+                pair[1].0
+            );
         }
         assert_eq!(TABLE.len(), COUNT);
     }

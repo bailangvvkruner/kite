@@ -19,7 +19,7 @@ use crate::render::theme::Theme;
 use crate::render::time::{self, Date};
 use kite_site::config::{Any, Config};
 use kite_site::scan;
-use kite_site::types::{self, Kind};
+use kite_site::types::{self, Kind, Order};
 
 /// What answering one path came to.
 pub struct Answer {
@@ -337,6 +337,36 @@ impl Variant {
     }
 }
 
+/// Orders two pages the way a weighted kind is read: items that give a weight
+/// first, smallest first; those that give none, or give zero, after them; and
+/// ties by title and then by id, so that two sites that differ in nothing build
+/// the same bytes. It is the Go side's `byWeight`, which is Hugo's rule.
+fn by_weight(a: &Page, b: &Page) -> std::cmp::Ordering {
+    match (weight_of(a), weight_of(b)) {
+        (Some(x), Some(y)) if x != y => {
+            return x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+        }
+        (Some(_), None) => return std::cmp::Ordering::Less,
+        (None, Some(_)) => return std::cmp::Ordering::Greater,
+        _ => {}
+    }
+    a.item
+        .title
+        .cmp(&b.item.title)
+        .then_with(|| a.item.id.cmp(&b.item.id))
+}
+
+/// The weight a page's front matter gives, or nothing where it gives none, or
+/// gives zero -- which is how Hugo reads an unweighted item too.
+fn weight_of(page: &Page) -> Option<f64> {
+    page.item
+        .meta
+        .iter()
+        .find(|(key, _)| key == "weight")
+        .and_then(|(_, value)| value.as_f64())
+        .filter(|n| *n != 0.0)
+}
+
 impl Site {
     /// Reads a project. A project that cannot be read is an error, because
     /// serving pages from half of one would be a lie about which half.
@@ -423,7 +453,8 @@ impl Site {
     }
 
     fn of(root: &Path, config: Config) -> anyhow::Result<Self> {
-        let kinds = types::kinds(&config);
+        let kinds =
+            types::kinds(&config).map_err(|err| anyhow::anyhow!("config: content.types: {err}"))?;
         let theme = Theme::new(root, &config.site.language)?;
         let prefix = path_prefix(&config.site.base_url);
         let build_year = time::year(&time::instant(now()));
@@ -1098,12 +1129,28 @@ impl Site {
     }
 
     /// The pages of one kind, in the order it is read: newest first, which is
-    /// the order the whole list is already in.
+    /// the order the whole list is already in, or by weight where the kind says
+    /// so -- which is Hugo's, and the Go side's: items that give a weight come
+    /// first, smallest first, then those that give none, ties by title and then
+    /// by id so that two identical sites build the same bytes.
     fn kind_pages(&self, kind: &str) -> Vec<&Page> {
-        self.pages
+        let mut pages: Vec<&Page> = self
+            .pages
             .iter()
             .filter(|page| page.kind.kind == kind)
-            .collect()
+            .collect();
+        if self.reads_by_weight(kind) {
+            pages.sort_by(|a, b| by_weight(a, b));
+        }
+        pages
+    }
+
+    /// Whether a kind is listed and read by the weight its items give, rather
+    /// than by date.
+    fn reads_by_weight(&self, kind: &str) -> bool {
+        self.kinds
+            .iter()
+            .any(|known| known.kind == kind && known.order == Order::Weight)
     }
 
     /// One page of a listing, and its place in the count.
@@ -1155,7 +1202,7 @@ impl Site {
     /// by both.
     fn neighbors(&self, at: usize) -> (Option<LinkCtx>, Option<LinkCtx>) {
         let page = &self.pages[at];
-        let of_kind: Vec<usize> = self
+        let mut of_kind: Vec<usize> = self
             .pages
             .iter()
             .enumerate()
@@ -1164,6 +1211,15 @@ impl Site {
             })
             .map(|(at, _)| at)
             .collect();
+        // The pages are newest first; a kind read by weight is read smallest
+        // first, so its neighbours are found after the same sort its listing
+        // uses. Everything else is reversed, since "previous" for a reader is
+        // the older one.
+        if self.reads_by_weight(&page.kind.kind) {
+            of_kind.sort_by(|a, b| by_weight(&self.pages[*a], &self.pages[*b]));
+        } else {
+            of_kind.reverse();
+        }
         let Some(position) = of_kind.iter().position(|index| *index == at) else {
             return (None, None);
         };
@@ -1175,14 +1231,13 @@ impl Site {
             }
         };
         (
-            of_kind.get(position + 1).copied().map(link),
             position
                 .checked_sub(1)
                 .and_then(|before| of_kind.get(before).copied())
                 .map(link),
+            of_kind.get(position + 1).copied().map(link),
         )
     }
-
     /// A path within the site, with the site's own prefix in front of it.
     fn join(&self, path: &str) -> String {
         let path = path.trim_matches('/');

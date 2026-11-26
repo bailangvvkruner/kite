@@ -47,16 +47,10 @@ pub fn encode(item: &Item, taxonomies: &[String], existing: &[u8]) -> Result<Vec
         ("status", Value::Text(item.status.clone())),
     ];
     if item.created_at != 0 {
-        values.push((
-            "created_at",
-            Value::Stamp(time::text(item.created_at)),
-        ));
+        values.push(("created_at", Value::Stamp(time::text(item.created_at))));
     }
     if item.updated_at != 0 {
-        values.push((
-            "updated_at",
-            Value::Stamp(time::text(item.updated_at)),
-        ));
+        values.push(("updated_at", Value::Stamp(time::text(item.updated_at))));
     }
     if let Some(unix) = item.published_at {
         values.push((
@@ -454,10 +448,16 @@ Hello.\n";
             serde_yaml::Value::String("2026-01-02T03:04:05Z".to_owned()),
         )];
         let written = text(&one, &[], existing.as_bytes());
-        assert!(written.contains("\nevent: 2026-01-02T03:04:05Z\n"), "{written}");
+        assert!(
+            written.contains("\nevent: 2026-01-02T03:04:05Z\n"),
+            "{written}"
+        );
 
         // A value the file quoted is a string and goes back as one.
-        let quoted = existing.replace("event: 2026-01-02T03:04:05Z", "event: \"2026-01-02T03:04:05Z\"");
+        let quoted = existing.replace(
+            "event: 2026-01-02T03:04:05Z",
+            "event: \"2026-01-02T03:04:05Z\"",
+        );
         assert!(text(&one, &[], quoted.as_bytes()).contains("\nevent: \"2026-01-02T03:04:05Z\"\n"));
 
         // And one the draft changed is whatever it now says.
@@ -465,6 +465,8 @@ Hello.\n";
             "event".to_owned(),
             serde_yaml::Value::String("2026-02-03T04:05:06Z".to_owned()),
         )];
-        assert!(text(&one, &[], existing.as_bytes()).contains("\nevent: \"2026-02-03T04:05:06Z\"\n"));
+        assert!(
+            text(&one, &[], existing.as_bytes()).contains("\nevent: \"2026-02-03T04:05:06Z\"\n")
+        );
     }
 }

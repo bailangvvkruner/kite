@@ -56,7 +56,10 @@ impl Found {
     /// The body as `encoding` sends it, compressed the first time it is asked
     /// for.
     fn packed(&self, encoding: crate::render::encode::Encoding) -> Vec<u8> {
-        let mut packed = self.packed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut packed = self
+            .packed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(bytes) = packed.get(encoding.name()) {
             return bytes.clone();
         }

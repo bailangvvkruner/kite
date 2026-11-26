@@ -266,7 +266,7 @@ mod tests {
     /// a struct filled in by hand.
     fn resolver(yaml: &str) -> Resolver {
         let config = load(yaml);
-        let kinds = types::kinds(&config);
+        let kinds = types::kinds(&config).expect("declares");
         Resolver::new(&config, &kinds)
     }
 

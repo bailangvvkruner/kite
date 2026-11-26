@@ -29,8 +29,10 @@
 > + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）+ **静态文件层**（bundle →
 > 项目 `static/` → 主题 `static/` → 主题 `assets/`，含压缩/Range/前置条件）。
 > 服务对拍 **102 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
+> 内容模型 **`order: weight`**（`Kind.order` + `by_weight` 排序 + Prev/Next 读序 + 四八条 `kite.yaml` 校验）
+> 已落地，对拍 12/12 页 + 13 组拒绝串全同；
 > e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：**`kite build` 本身**（先补 §7-88 `order: weight`），然后是 CLI 那 ~20 条命令。
+> 下一步：**`kite build` 本身**，然后是 CLI 那 ~20 条命令。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -436,6 +438,20 @@ go test -count=1 -run Parity -v ./internal/cli/
 137. **[性能] 每个响应的固定开销可以由 163 字节的响应单独量出来**（`/logo.svg`），
     它与传输大小无关：`/style.css`（40KB）与 `/logo.svg`（163B）在 Rust 侧的 RPS 只差 9µs，
     正是那 32KB 的内存拷贝。把“大小”这个变量剥掉，才能说清慢在哪一层。
+138. **[order] minijinja 的 `{%-` 剥掉的是该侧“全部连续空白”，不只是换行**。
+    Go 模板 `{{ with $description }}…{{ end }}` 在 `$description` 为空时把块整个吃掉，只留下
+    前面那块缩进的两空格——于是 Go 的页面里有一行 `  `。Rust 主题用 `{%- else %}` 时，那两空格
+    也被剥掉，整页少一行（12 页 excel 全差 18 字节）。修法是**显式输出来**：`{{ "\n  " }}`。
+    教训：空白在 Go 模板里是“没写进动作的文本”，在 minijinja 里是“可以跨行被 `-` 吃掉的东西”。
+139. **[order] `build.rs` 嵌入主题必须对**每个文件** `cargo:rerun-if-changed`**。
+    只盯目录的话，目录 mtime 只在**增删文件**时动，改模板内容并不触发重建——于是改完模板跑出来的
+    还是旧字节，看超像是“模板没生效”，实际是编译没发生。
+140. **[order] `Kind` 加字段时，编译器只会在一处提醒你**：`kinds()` 里两个 builtin（post/page）
+    的字面量。`error[E0063]: missing field order in initializer of Kind`——看到它就补
+    `order: Order::Date`，别去别处找。
+141. **[order] `Item.meta` 的值是 `serde_yaml::Value`，不是 `kite_site::yaml::Value`**。
+    `kite_site::yaml` 是 front matter 的**文本编辑器**（保留注释与行尾），`Item.meta` 走的是反序列化后的值。
+    读 weight 用 `value.as_f64()`；两者混写报 `error[E0308]: mismatched types`。
 
 ---
 
@@ -2777,6 +2793,55 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现
 
 ---
 
+## 5.37 S40:`order: weight` —— “先把规则读成数据,再让两个实现背靠背陈述”
+
+**为什么是它**:这是 `kite build` 的第一个阻塞问题(§7-88),也是“内容模型”里唯一一处**列表顺序**与
+**页间关系**同时被一个字段决定的地方。错一味就会在主线上错很多页。
+
+**先读成数据**(`D:/aaa/tmp/orderprobe`):一个只有 `doc` kind(`dir: docs`、`order: weight`)的站,
+四篇文档——`alpha`(20)、`bravo`(5)、`charlie`(无)、`delta`(10)。它们故意每种形状各一个:
+最小 weight、中间两个、一个不写。Go `build` 的产物就是 oracle(11 targets/11 rendered/2 extra/13 files),
+读出来是三句话:
+
+- 列表:`bravo → delta → alpha → charlie`(weight 升序,**无 weight 的排最后**);
+- 阅读序:`bravo → delta → alpha → charlie`,prev 是前一个、next 是后一个;
+- 不写 `order` 就是博客:`delta → charlie → bravo → alpha`(newest first 列表,oldest first 读)。
+
+**建模**:`kite_site::types::Order`(`Date` 默认 / `Weight`) + `Kind.order`。同时把 Go
+`Registry.Declare` 的八条校验一并搬进 `types::kinds()`,返回 `Err(ConfigError)`(D217)——
+因为它本来就是“产出 kind”的那一步,先校验后登记在 Go 侧是一个函数里的两行。
+
+**排序**(D219/D220):`by_weight` 是 Hugo 的语义——有权重且非零在前升序,无/零在后,tie 按 title
+再按 id;**`neighbors()` 的索引顺序统一成“读序”**,prev=position-1、next=position+1。
+后者看起来只是写法,实际上是“date 的列表要反转、而 prev/next 也要反转”这类错误的唯一屏障。
+
+**对拍三层**:
+
+1. **拒绝串**(13 组坏 `kite.yaml`):`kind: post` / kind 重名 / dir 被占 / dir 重名 / 大写 kind /
+   大写 dir / route 无 `:slug` / route 无 `/` / `layout: grid` / `order: size` / `taxonomy: Tags` /
+   taxonomy 与 kind 同名 / 空 field key。**13/13 异常与退出码逐字节相同**,包括一个容易写错的细节:
+   `route` 报错里的样例是 `as /doc/:slug does`——用 `dir`,而 `dir` 未声明时就是 kind 名。
+2. **12 页逐字节**(`orderprobe/cmp.ps1`):列表页 + 四篇正文(每篇带 prev/next)+ taxonomy + 404 等。
+3. **常驻测试**(`internal/serve/order_parity_test.go`):两条,一是 listing 与四篇的 prev/next,
+   二是“把 `order` 行删了就回到博客”——后者是为了证明**默认值没跟着特性一起进来**。
+
+**两个坑,都是“看不出”的那种**:
+
+- 第一轮 6/12 页差,全都差在**同一行**:一行两个空格。Go 的 `baseof.html` 在 `description` 为空时,
+  `{{ with }}` 块整个不出,但块外面的缩进留下了。Rust 主题写的是 `{%- else %}`——minijinja 的 `-`
+  剥掉的是**整段连续空白**,不只是换行(铁律 #138)。修法不是加回 `-`,是显式输出 `{{ "\n  " }}`。
+- 改完主题**没生效**。原因是 `build.rs` 只对主题**目录**做 `rerun-if-changed`——目录 mtime 只在
+  增删文件时动(铁律 #139)。改成逐文件后,主题内容与嵌入字节才重新对上。
+
+**回归**:`go test ./internal/serve/ -count=1` **ok 170.0s**(含两条新条);`kite-cli --bins` **224 passed**;
+`kite-site` **143 passed**;clippy `-D warnings` 干净;`orderprobe` **12/12 SAME**、`site1` **12/12 SAME**、
+`site2` **54/55 SAME**。
+
+**遗留**:`site2` 的那一页(`posts/everything/index.html`,注 18 行)**与 order 无关**——它在加
+`weight` 之前的产物里就存在,归入 §7-84 的高亮分词差异那一类,不是本轮的回归。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -2997,6 +3062,11 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现
 | D214 | 12-05 | **`key()` 借用返回 `&'a str`（`trim_matches('/')`）+ `Site::names_a_page()`** | 路由查找是每请求都走的一段，为它 `to_owned()` 一个 `String` 是纯亏；而“有没有这一页”与“画出这一页”是可分的两件事（铁律 #134） |
 | D215 | 12-05 | **`Found.packed: Mutex<HashMap<&'static str, Vec<u8>>>` 缓存压缩结果** | 同内容 → 同压缩字节，这是确定的；brotli q9 对 40KB 是 ~200µs，而拷贝 3KB 是 0.2µs。压缩后体积小，所以拷贝比零拷贝更简单且一样快 |
 | D216 | 12-05 | **不做 `pagecache`（渲染完的页面）** | Go 那一层是因为它渲染慢（每请求 5.8ms），Rust 渲染只要 ~35µs——“别忘了那个缓存”不等于“也要那个缓存”（铁律 #137） |
+| D217 | 12-06 | **`types::kinds()` 返回 `Result<Vec<Kind>, ConfigError>`，校验在 `kinds()` 里做** | 对齐 Go `Registry.Declare`（先校验后登记）：把校验放在产出 kind 的地方，调用方（`Project::open`/`render::site`/`items`）想忘记也忘不了；四条错误串（`unknown layout`/`unknown order`/`a kind is named by`/`the kind is declared twice`）13 组坏 `kite.yaml` 两侧逐字节同 |
+| D218 | 12-06 | **`Order` 是 enum（`Date` 默认 / `Weight`），非法值在 `declared_ok` 里按原串判** | 先前的 `Kind` 只有合法值，所以“`order: size` 要报什么”只能看未解析的 YAML 原串；用 `as_str()` 回读原串，错误消息里的值跟用户写的一模一样 |
+| D219 | 12-06 | **`by_weight` 的语义是 Hugo 的：有权重且非零在前升序，无/零在后，tie 按 title 再按 id** | 纯升序会让“没写 weight”的 page 排到最前（因为它当 0）；而 tie 没有定序则两次 build 可能不同字节——而“同一个站两次 build 字节相同”是这个项目的承诺 |
+| D220 | 12-06 | **`neighbors()` 的索引顺序统一成“读序”（weight 升序 / date 反转成 oldest-first），prev=position-1、next=position+1** | 与 Go `planner.go::neighbors` 同构：两个方向的分歧只在“数组是怎么排的”，不在“prev 是哪个下标”；同时它使“反转列表”与“反转相邻关系”不可能冲突 |
+| D221 | 12-06 | **Rust 主题 `base.html` 守 Go `baseof.html` 的空白：description 为空时显式输出 `{{ "\n  " }}`** | `{%-` 会剥掉整段连续空白（铁律 #138），“那两空格”只能显式写出来；行尾不是约定但空白是——浏览器看不见，字节看得见 |
 
 
 ---
@@ -3333,10 +3403,14 @@ clippy `-D warnings` 干净；`cargo fmt -p kite-cli` 干净。**Go 侧零实现
 87. **主题文件的行尾随仓库 checkout**（S36, D172）：“用户在主题里写的行尾”与“页面字节”在 Go 侧是同一件事，
     所以同一份代码在 LF 与 CRLF 两个 checkout 上产出不同字节。已用 D172 归一化对拍；若哪天要求
     “在任何 checkout 上字节一致”，那就必须在 `build.rs` 里把行尾固定下来（并且 Go 侧也要改）。
-88. **`order: weight` 的 kind 没建模**（S37）：Go 的 `content.Type.Order` 可以是 `date` 或 `weight`，
-    `weight` 的 kind 列表页与 Prev/Next 都按 weight（无 weight 的排在后面，同 weight 按标题）。
-    Rust 的 `kite_site::types::Kind` 没有这一个字段，站点与预览一律按日期。语料里没有 weight 站点，
-    所以 S36 的 67 页没撞上；补它要同时改 `kite.yaml` 的校验（未知 order 值要拒，`config_parity_test.go:164` 已有语料）。
+88. ~~`order: weight` 的 kind 没建模~~ → **已解决（S40）**：`kite_site::types::Order`（`Date`/`Weight`）+`Kind.order`，
+    `kinds()` 顺手把 Go `Registry.Declare` 的 8 条校验全搬了（kind 名/dir 名/dir 占用/taxonomy 重名/route 形状/
+    layout/order/字段 schema），13 组坏 `kite.yaml` 两侧报错与退出码逐字节相同。列表与 Prev/Next 都按读序：
+    `weight` 升序（无 weight、或 weight 为 0 的排最后；同 weight 按 title 再按 id），`date` 仍是 newest first 列表、
+    oldest first 读。oracle 是 `D:/aaa/tmp/orderprobe`（4 篇 doc，12 页逐字节同），并已变成常驻测试
+    `internal/serve/order_parity_test.go`（两条：按 weight、以及“不写 order 就还是博客”）。
+    顺带修了两个一直在那儿的洞：`build.rs` 只盯主题目录的 mtime（改模板内容不重编译），
+    以及 `site.description` 为空时 Rust 少输出一行两空格（`{%-` 会吃掉整段空白，不只是换行）。
 89. **预览的“地址”只看 id 与 slug**（S37）：`?id=` 找不到（草稿还没存过、或已被删）就等于没有 id，
     Go 也一样（`planned` 返回 nil）。但**数据同一个库、两个进程**的问题仍在（§7-61）：预览读的是 Rust 侧
     自己打开的项目，草稿若刚被 Go 侧的索引器写进库，两边看到的 Prev/Next 可能差一拍。对拍里两个实现各自
