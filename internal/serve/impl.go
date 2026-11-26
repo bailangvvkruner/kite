@@ -54,7 +54,7 @@ func StartImplOn(ctx context.Context, bin, dir, addr string, writable bool, log 
 
 	ctx, cancel := context.WithCancel(ctx)
 
-	cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0", "--exit-with-stdin")
+	cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0", "--exit-with-stdin", "--omit-index")
 	if writable {
 		cmd.Args = append(cmd.Args, "--write")
 	}

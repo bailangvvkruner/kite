@@ -36,6 +36,7 @@ impl Run {
             drafts: true,
             open: !self.no_open,
             exit_with_stdin: false,
+            omit_index: false,
         }
     }
 }
@@ -79,26 +80,42 @@ pub struct Serve {
     /// project's files, and the next start finds both taken.
     #[arg(long, hide = true)]
     exit_with_stdin: bool,
+
+    /// leave the project's index to the process that started this one
+    ///
+    /// Two processes over one SQLite file do not take turns, they corrupt: the
+    /// second writer is told the database is locked, and Turso has no
+    /// `busy_timeout` to back off with. So exactly one of them reconciles, and
+    /// this says which.
+    ///
+    /// A flag rather than a guess from `--exit-with-stdin`, because being
+    /// somebody's child says nothing about who keeps the index: a parent that
+    /// forwards every request, writes included, is a parent that has left the
+    /// index to nobody.
+    #[arg(long, hide = true)]
+    omit_index: bool,
 }
 
 impl Serve {
-    /// Whether this process is the one that owns the project's index.
+    /// Whether this process is the one that keeps the project's index current.
     ///
     /// The index has one writer, because SQLite allows one. Two of them is not
     /// a race that resolves: the second to arrive is told the database is
     /// locked, and the row it was writing is simply not there until something
-    /// else rescues it. Under `--impl=rust` the Go server still owns the whole
-    /// write side -- it answers `POST /contents` itself -- so it owns the index
-    /// that the writes and the watcher keep current, and this process only
-    /// reads what Go wrote. A process that reads and writes the same file as
+    /// else rescues it. A process that reads and writes the same file as
     /// another one is a process that will corrupt it.
     ///
-    /// The Go server runs this binary as a child and passes `--exit-with-stdin`
-    /// so the child stops when the parent does. That flag is the whole
-    /// difference between "this is the server" and "this is answering the
-    /// server's API", so it is what decides.
+    /// Which one writes is said out loud by whoever started this process rather
+    /// than guessed from how it was started. A server nobody started owns its
+    /// own: a project served by this binary alone leaves no other writer to
+    /// defer to.
+    ///
+    /// The Go server runs this binary as a child and hands it the API, so under
+    /// `--impl=rust` **both** the saves and the reads are answered here. That is
+    /// why this binary takes the index in that case: the side that answers a
+    /// write is the side whose next read has to already know about it.
     fn owns_the_index(&self) -> bool {
-        !self.exit_with_stdin
+        !self.omit_index
     }
 
     pub async fn run(self) -> anyhow::Result<()> {

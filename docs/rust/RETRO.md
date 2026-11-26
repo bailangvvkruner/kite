@@ -3369,3 +3369,103 @@ fn owns_the_index(&self) -> bool {
 
 **一个库只能有一个人写。而在你说出「谁写」之前，你连「谁读到了什么」都定义
 不了。**
+
+
+## S52 (12-18)：改正上一轮的两个误判，而它们都是我编的
+
+### 起点
+
+用户说“继续推进”。我的计划写得很明确：搬 `POST/PUT /contents` 到 Rust（§7-125），
+因为上一轮认定写路径还在 Go。
+
+### 第一个错：grep 了一个猜的名字
+
+打开 `api.rs`，看到：
+
+```rust
+if method == Method::POST && path == "/contents" {
+    return crate::create::post(&state, headers, body).await;
+}
+if method == Method::PUT && let Some(id) = capture("/contents/{id}", path) {
+    return crate::update::put(&state, headers, id, body).await;
+}
+```
+
+写路径**早就搬完了**，S31–S35 就在那里。S51 我看的是 `ROUTES` 表（它只回答
+“这个路由存在吗”，不回答“谁实现它”），然后 grep `pub async fn create`，没找到，
+就断定 handler 未实现。
+
+**名字是 `post`/`put`，不是 `create`/`update`。**
+
+这条错误不是记错，是**把推断当成了结论**。而且它不是无害的：D273 的“理由”
+半句就建在它上面，HANDOFF §5.46 有一整段解释了“写的人不修索引，修索引的人
+不写”——那句话读起来很有解释力，完全是编的。
+
+实测：`--impl=rust` 下 POST 返 201，`GET /contents/{id}` 立即 200。
+
+### 第二个错：把 404 归给了时间窗
+
+S51 把去抖从 250ms 改成 120ms，e2e 就绿了。我据此说“去抖窗口是真因”。
+
+真因是**写 handler 不 reconcile**：Go 的 `apply()` 里有 `view.Refresh()`
+（`internal/api/write.go:171`），写完立刻 `Reload`；Rust 的三个写 handler
+都没有这一步。120ms 只是让这个缺口落在了 e2e 的重试窗口之内。
+
+这两件事看起来像同一个错，其实是两种：**第一种是查错了（信息），第二种是
+归因错了（因果）**。前者可以靠看路由表改正，后者只能靠找到一个真差异。
+
+### 真正花时间的地方：补 refresh 让 e2e 从 2 红变 5 红
+
+给三个写 handler 各加一行 `state.refresh()`（内部 `published::rebuild`：
+reindex + build），给 reindex 和 watcher 各加一把锁，再给 `State` 加
+`owns_index` 字段。
+
+结果：`watching.spec.ts` 3/3 → **1/3**，全套 **2 红 → 5 红**。
+
+同一份改动重跑三次，红的是**不同的用例**（三条全红 → 两条 → 一条）。
+这才是我该早点认出来的信号：**这不是“某个断言语义不对”，是一个真的竞态。**
+
+写路径里的 build 与 watcher 的 120ms 去抖撞在同一个 `public/` 上，两边都在
+往里写页面。加锁没有用，因为它们要写的是同一批文件，不是同一行数据。
+
+于是全部回滚，`watching.spec.ts` 回到 3/3。缺口记在 §7-127，附三个待试方向。
+
+### 收成：把判据从推断变成声明
+
+`owns_the_index()` 原来是 `!exit_with_stdin`：用自己的启动方式回答“我是应答者吗”。
+两者在 e2e 里恰好一致，所以它看上去能用——但一个转发所有请求（包括写）的父进程
+会把索引留给没人，而子进程照样认为自己只读。
+
+改成显式 flag：
+
+```
+Serve { omit_index: bool }
+owns_the_index() -> !omit_index
+impl.go: ... "--exit-with-stdin", "--omit-index"
+```
+
+**行为零变动**（Go 仍 reconcile，Rust 仍只读，`watching` 3/3）。变的是这句话
+从“猜”变成“说”。`--exit-with-stdin` 退回它本来的职责：父进程没了就退出。
+
+### 验证
+
+- `kite-cli --bins` **255**、`kite-index` **28**、`kite-site` **144** 全过
+- clippy `-D warnings` 干净、`cargo fmt --all --check` 干净
+- e2e **20/21**（唯一红 = `github.spec.ts` OAuth 链接，§7-119 既有）
+- `go test ./internal/serve/ ./internal/cli/` 全过
+- `watching.spec.ts` 反复 3/3
+
+### 这一轮的元教训
+
+**上一轮的结论有多确定，取决于你是怎么得到它的。**
+
+S51 的代码是对的（单一写入者那个判断仍然成立，它只依赖“一个文件一个写入者”）。
+但 S51 写下的两段解释是编的——而且编得很像真的：有动机（“写的人不修索引，
+修索引的人不写”），有证据（去抖改了之后 e2e 绿了），有时间线（120ms）。
+
+**这些都不构成因果。** 它们只构成一个自洽的故事。而自洽的故事最贵：
+它会让你下一轮的计划（“搬写路径”）指向一个已经完成的工作。
+
+### 一句话
+
+**“恰好一致”不是证据，它是一个还没发生的冲突。**

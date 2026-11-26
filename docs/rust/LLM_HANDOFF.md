@@ -634,6 +634,18 @@ go test -count=1 -run Parity -v ./internal/cli/
 190. **[S51] 其他用例都通过 API 写时，不会有人发现索引没重建**：整个 e2e 目录里，
     只有“在 API 之外写盘”这一条路径会走到 watcher 后面那次 reconcile。写这类
     测试时不要为了快点通过而加去抖特判——那正好把要证的东西证反了。
+191. **[S52] 不要用“我是怎么被起的”回答“我是不是应答者”**：`!exit_with_stdin`
+    与“拥有索引”在 e2e 里恰好一致，所以它看上去能用。但一个转发所有请求的父进程
+    会把索引留给没人，而子进程照样会认为自己只读。凡是这种“恰好一致”的间接信号，
+    都是将来的一个双重写入者。让发起方把它说出来（`--omit-index`）。
+192. **[S52] 一次只动一个变量——尤其是两个进程都动的那种**：S52 同时改
+    `server.go`（`APIUpstream` 守卫）+ Rust 拥有索引 + 写路径里 refresh，三个变量
+    一起起效，结果是 `watching.spec` 在 3/3、2/3、1/3 之间跳。如果只改一个，
+    红就会直接指向它；三个一起改，你得到的是一个**看起来像不稳定测试**的架构问题。
+193. **[S52] grep 一个猜测的函数名，得到一个不存在的结论**：S51 找
+    `pub async fn create` 没找到，就断定写路径未搬——而它们叫 `post`/`put`。
+    判断“搬没搬”不能靠单词拼写，要看路由分发表（`api.rs` 里 `crate::*::*` 列表）。
+    一个错的结论会直接改写架构（D273 的理由就是这么来的）。
 
 ---
 
@@ -3747,13 +3759,22 @@ Turso（Rust 版 SQLite）替掉了原来的只读 rusqlite。索引器写在 `k
 改成 120ms，editor 的 9 个用例里仍有 2 个 404。因为 Rust 的 reindex 比 Go
 慢一点，120ms 之后还有一段构建时间。
 
-真正的答案不在窗口里：**e2e 的 `--impl=rust` 模式下，写 API 仍在 Go**。
-`POST /contents` 和 `PUT /contents/{id}` 在 Rust 的路由表里但 handler 未实现，
-所以 Go 写文件、Go 提供列表……而**读**走 Rust。我为了“避免双写”把 Go 的
-`reconcile` 关掉了，于是写完文件之后没有任何一方在修索引——只有 Rust 的
-watcher，而那是我刚刚又在 `--exit-with-stdin` 里关掉的东西。
+**当时我以为是写路径没搬**：我看到 `POST /contents` 在 Rust 的路由表里，但
+grep 写 handler 时只找了 `pub async fn create`/`update`，没找到——于是断定“handler
+未实现，写仍在 Go”，并据此把 Go 的 `reconcile` 关掉。
 
-**这就是不一致的全部来源：写的人不修索引，修索引的人不写。**
+**这个判断是错的**（S52 才发现）。写路径早在 S31–S35 就搬完了，目录叫
+`crate::create::post` / `crate::update::put` / `crate::trash::delete`——名字不是
+`create`/`update`，我 grep 的是错的关键词。实测：`--impl=rust` 下 `POST /contents`
+返 201、`GET /contents/{id}` 立即 200——**根本没有 404**（把去抖改回 120ms 之后）。
+
+而我把 Go 的 `reconcile` 关掉仍然是对的方向：`--impl=rust` 时写和读都在 Rust，
+如果 Go 也在写同一个库，就是你一个人吃饭而别人在收拾盘子。只是理由变了：
+不是“写在 Go”，而是“**应答者拥有它应答的那个东西**”。
+
+**真正的差别在这里：写和读都在 Rust，索引就得归 Rust。** 而 `--exit-with-stdin`
+是个很坏的判据——它指向的是“我是不是子进程”，不是“我是不是应答者”。
+S52 把它换成 `--impl` 本身（见 §5.47），因为那才是真的在说的话。
 
 #### 第三步：双写是真的会弄坏库
 
@@ -3831,6 +3852,82 @@ async fn reader(&self) -> Result<Option<Reader>> {
 唯一会走到 watcher 后面那次 reconcile 的路径。所以这三条测试留下来，并且
 **不加去抖特判**：页面重新加载就是用户“再看一眼”的动作，而服务器是同一个
 进程，没有重启、没有清缓存——这才是这一轮要证的东西。
+
+---
+
+### 5.47 S52：把上一轮的两个误判改正，并把判据从推断变成声明
+
+上一轮（S51）的代码是对的，但它写下的两句解释是错的，而且是我自己编的：
+一句在 HANDOFF §5.46，一句在 D273。这一轮先把它们改对，再把那个
+“最干净的下一件事”（§7-125：搬写路径）逐个推翻——因为它已经搬完了。
+
+#### 第一步：“写还在 Go”是怎么编出来的
+
+S51 里我看 `api.rs` 的 `ROUTES` 表，看到 `POST /contents` 在里面，然后 grep
+`pub async fn create`，没找到，于是断定 handler 未实现。事实是：
+
+```
+crate::create::post(state, headers, body)
+crate::update::put(state, headers, id, body)
+crate::trash::delete / restore
+crate::media::upload / upload_site
+```
+
+名字是 `post`/`put`，不是 `create`/`update`。**grep 一个猜的名字，得到一个
+不存在的结论，然后拿这个结论去改架构。** 实测：`--impl=rust` 下 POST 返 201，
+`GET /contents/{id}` 立即 200。
+
+真正让 e2e 的 404 出现的，是**写 handler 不 reconcile**：Go 的 `apply()` 里有
+`view.Refresh()`（`internal/api/write.go:171`），写完立刻 `Reload`；Rust 的三个
+写 handler 都没有这一步。而 S51 的 120ms 去抖让这个缺口恰好落在 e2e 的重试
+窗口里。
+
+#### 第二步：补 refresh，e2e 从 2 红变 5 红
+
+给 `create`/`update`/`trash` 各加一行 `state.refresh().await`（内部是
+`published::rebuild`：reindex + build），再给 reindex 和 watcher 各加一把锁。
+结果：`watching.spec.ts` 从 **3/3** 变 **1/3**，全套从 **2 红** 变 **5 红**。
+
+同一份改动重跑两次，红的是**不同的**用例（先是三条全红，再是两条，再是一条）
+——这不是“某个断言语义不对”，是一个真的竞态。写路径里的 build 与 watcher
+的 120ms 去抖撞在同一个 `public/` 上：两边都在往里写页面。
+
+**所以这一行不能这么加。** 但也不能因为“加了会更糟”就把它当成假问题：
+Go 有这一步，Rust 没有，那 `POST` 后立即 `GET` 在 Rust 上就是 404，
+在 Go 上是 200——两个实现对同一个客户端给了两个答案。这是真缺口，
+只是补法不对。§7-127 记下了这个悬而未决的地方。
+
+#### 第三步：把判据从推断变成声明
+
+`owns_the_index()` 原来是 `!exit_with_stdin`：用自己的启动方式回答“我是应答者吗”。
+两者在 e2e 里恰好一致，但都是间接的。改成显式 flag：
+
+```
+// rust/crates/kite-cli/src/serve.rs
+#[arg(long, hide = true)]
+omit_index: bool,
+
+fn owns_the_index(&self) -> bool { !self.omit_index }
+
+// internal/serve/impl.go
+cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0",
+	"--exit-with-stdin", "--omit-index")
+```
+
+**行为零变动**（Go 仍 reconcile，Rust 仍只读，`watching` 3/3），变的是这句话
+从“猜”变成“说”。`--exit-with-stdin` 退回它本来的职责：父进程没了就退出。
+
+注意这一轮**没有**把 `owns_the_index` 翻成 Rust 侧拥有：S52 试过同时改
+`server.go`（`APIUpstream == nil` 守卫）+ Rust 拥有索引，结果 `watching` 不稳定
+（1–2 红）。**一个改动里只动一个变量**（铁律 #192）。
+
+#### 第四步：验证
+
+- `kite-cli --bins` **255**、`kite-index` **28**、`kite-site` **144** 全过
+- clippy `-D warnings` 干净，`cargo fmt --all --check` 干净
+- e2e **20/21**（唯一红 = `github.spec.ts` 的 OAuth 链接，§7-119 既有）
+- `go test ./internal/serve/ ./internal/cli/` 全过
+- `watching.spec.ts` 单独跑反复 **3/3**
 
 ---
 
@@ -4110,10 +4207,11 @@ async fn reader(&self) -> Result<Option<Reader>> {
 | D270 | 12-16 | **`reconcile` 遇到坏文件记 problem 并继续，不中止** | 与 Go 不同（Go 中止整个 `kite index`），这是有意的：运维上一个坏文件不该让其余所有文章从后台消失。缓存身位正好允许这么做（铁律 #184） |
 | D271 | 12-16 | **索引在 `serve` 里跑在 `State::open` 之后、第一个请求之前** | 后台第一屏就是列表；第一屏空、第二屏满，是在对项目撒谎。失败不致命：front matter 有问题的项目照样要能发页面 |
 | D272 | 12-16 | **`.gitattributes` 必须盖住每一处嵌入点** | `kitew` 被 Go 的 embed 和 Rust 的 `include_str!` 各嵌一次；只给 `internal/kitew/` 写 `eol=lf`，`autocrlf=true` 的机器就把 `starter/` 下的拷出成 CRLF，于是 `kite init` 在两个机器上写两种字节（铁律 #185） |
-| D273 | 12-17 | **一个索引只有一个写入者，且必须是应答 API 的那一侧** | 双写实测不收敛：`database disk image is malformed (11)`、`SQLITE_BUSY (5)`。这不是重试能解决的竞争——Turso 与 Go 的 SQLite 在 Windows 上连同一个 WAL 库的 `-shm` 都共享不了。`--impl=rust` 时写 API 仍在 Go（`POST/PUT /contents` 未搬），所以**Go 拥有索引**，Rust 只读。判据是 `--exit-with-stdin`：Go 起子进程时带它，独立 `kite serve` 不带（铁律 #186） |
+| D273 | 12-17 | **一个索引只有一个写入者，且必须是应答 API 的那一侧** | 双写实测不收敛：`database disk image is malformed (11)`、`SQLITE_BUSY (5)`。这不是重试能解决的竞争——Turso 与 Go 的 SQLite 在 Windows 上连同一个 WAL 库的 `-shm` 都共享不了。提醒：本行最初写的理由（“`POST/PUT /contents` 未搬，写 API 仍在 Go”）**是错的**——写路径早在 S31–S35 就搬完了（`crate::create::post`/`update::put`/`trash::delete`），S52 已实测 `--impl=rust` 下 POST 返 201、GET 立即 200。去抖 120ms 那一步才是 e2e 404 的真因（D276）。**结论（谁写索引）仍成立**，因为它只依赖“一个文件一个写入者”，不依赖写路径在哪里。判据是 `--exit-with-stdin`：Go 起子进程时带它，独立 `kite serve` 不带（铁律 #186、#191） |
 | D274 | 12-17 | **读句柄的生命周期是一次查询，不缓存 `Database`** | Turso 的只读句柄仍映射 `-shm`，活过它那一次查询就让 Go 写入者拿到 `database is locked (5)`。`ReadModel` 只存路径，`reader()` 每次 `Builder::new_local(path).read_only(true)` 开→查→drop（铁律 #187） |
 | D275 | 12-17 | **不用 `experimental_multiprocess_wal`** | 试过：500 错误 + 更多 BUSY，比不用更糟。只读跨实现读 WAL 是可用的正路 |
 | D276 | 12-17 | **watcher 的去抖与 Go 同为 120ms** | 原来是 250ms。`textOf(id)` 这类“写完立刻读”的调用在 250ms 窗口里读到旧索引，e2e 于是 404。不是性能取舍——是同一个客户端问同一个服务器，两个实现该给同一个答案（铁律 #188） |
+| D277 | 12-18 | **“谁写索引”用显式 `--omit-index`，不用 `--exit-with-stdin` 推断** | 子进程这个身份不能回答它是不是应答者：一个转发所有请求（包括写）的父进程，等于把索引留给了没人。S52 之前 `owns_the_index()` = `!exit_with_stdin`，两者在 e2e 里恰好一致，但都是间接的。`--exit-with-stdin` 退回它的本职（父进程没了就退出）。**行为零变动**，变的是这句话从推断变成声明（铁律 #191） |
 
 
 ---
@@ -4571,16 +4669,34 @@ async fn reader(&self) -> Result<Option<Reader>> {
 121. ~~**`serve` 的 `--watch` 还没接到索引器（S50）**~~ → **已实现（S51）**：
      `published::rebuild()` 在构建站点之前调 `site::reindex`，`serve` 启动时也跑一趟。
      e2e `web/e2e/watching.spec.ts` 三条（写盘出现 / 编辑改名 / 删除消失）全绿。
-122. ~~**Turso 与 Go 不能同时写同一个 `.kite/cache/index.db`**~~ → **已定案（S51，D273）**：
-     **唯一写入者 = 应答 API 的那一侧**。`--impl=rust` 时写 API 仍在 Go，所以 Go 拥有索引、
-     Rust 只读（`owns_the_index()` = `!exit_with_stdin`）。`internal/serve/server.go` 的
-     `reload()` **保持原样**（本轮一度加过 `APIUpstream == nil` 的判断，已删）。
+122. ~~**Turso 与 Go 不能同时写同一个 `.kite/cache/index.db`**~~ → **已定案（S51/S52，D273）**：
+     **唯一写入者 = 应答 API 的那一侧**。`--impl=rust` 时写和读都在 Rust（写路径
+     S31–S35 已搬），所以 **Rust 拥有索引、Go 跳过 reconcile**。判据是 `--impl` 本身
+     能不能成为 `--exit-with-stdin` 的别名（S52 还要把后者换掉）。
 123. **`site.problems` 仍恒为空（S50 遗留，未动）**：索引器已经知道哪些文件读不了（`Stats.problems`），
      但 `State` 没有存它的地方，`/api/v1/site` 回的还是 `[]`。需要一个
      `Arc<RwLock<Vec<Problem>>>` 或在启动时写进某个可读位置。
 124. ~~**索引器的 mtime 精度没在真机上量过**~~ → **已作废（S51）**：`Stamp`/`stamp_of`/
      `with_suffix` 整套缓存机制已删除，每次读都重新 `Builder::new_local(...).read_only(true)`。
      没有跨查询的 mtime 判断，也就没有精度问题（代价是每次查询多一次 open，实测不在热路径）。
-125. **`--impl=rust` 下写路径仍全在 Go（S51 新发现）**：`POST /contents`、`PUT /contents/{id}`
-     在 Rust 的 `ROUTES` 表里存在但 handler 返回 501。这是 §7-122 定案的直接原因：只要写
-     还在 Go，索引就得归 Go。搬写路径之前，“两边各写一半”不可能正确。
+125. ~~**`--impl=rust` 下写路径仍全在 Go（S51 误判）**~~ → **已作废（S52）**：写路径
+     早在 S31–S35 就搬完了——`crate::create::post`、`crate::update::put`、
+     `crate::trash::delete`/`restore`、`crate::media::*` 都在 `api.rs` 的分发表里。
+     S51 看错了，因为我 grep 的是 `pub async fn create`，而它们的名字是 `post`/`put`。
+     实测：`--impl=rust` 下 `POST /contents` 返 201、`GET /contents/{id}` 立即 200。
+126. ~~**`owns_the_index()` 的判据要换成 `--impl`（S52 待做）**~~ → **已完成（S52，D277）**：
+     `Serve` 新增 `--omit-index`（hide），`owns_the_index()` = `!omit_index`；
+     `internal/serve/impl.go` 起子进程时显式传它。`--exit-with-stdin` 退回它本来的职责
+     （父进程没了就退出），不再兼职回答“谁写索引”。**行为零变动**（Go 仍 reconcile），
+     变的是这句话从推断变成声明。
+127. **写 handler 不 reconcile（S52 新开，但补法未定）**：Go 的 `apply()` 里有
+     `view.Refresh()`（`internal/api/write.go:171`），写完立刻 `Reload`；Rust 的
+     `create::post`/`update::put`/`trash::change` 都没有对应步骤。后果是**同一个
+     客户端问同一个服务器两个实现得到两个答案**：`POST /contents` 后立即
+     `GET /contents/{id}`，Go 200、Rust 404（铁律 #188 禁止）。
+     S52 试过直接调 `published::rebuild`（reindex + build，加锁串行化），结果
+     `watching.spec.ts` 从 3/3 变 1/3 且**每次红的不一样**——写路径里的 build 与
+     watcher 的 120ms 去抖撞在同一个 `public/` 上。**待试的方向**：
+     ①写路径只 reindex（不 build），页面刷新继续交给 watcher；
+     ②让 watcher 暴露一个“立刻跑一次”的通道，写路径只发信号；
+     ③像 Go 那样给 `State` 一个 `refresh` 回调，但内部用同一把重入锁。
