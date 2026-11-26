@@ -29,6 +29,8 @@ mod draft;
 mod kind;
 // `kite.lock`: what a site has installed, and where each package came from.
 mod lock;
+// The first run of a folder with no site in it: `kite init` asked in a browser.
+mod first_site;
 // The files an item keeps beside it: the first read that looks at the content
 // directory rather than at the index.
 mod media;

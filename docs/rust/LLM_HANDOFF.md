@@ -20,10 +20,11 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.40（S43–S45）与 §7。
-> 一句话现状（S43–S45 结束）：`--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
-> `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`serveMade`（模板生成图）、
-> 插件 assets 根、用户插件 hooks。读取面十六条（`/setup` `/site` `/auth/session` `/account`
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.48（S53）与 §7。
+> 一句话现状（S53 结束，2026-12-19）：**从空文件夹到发布，一条 Rust 的路已经不缺环节**。
+> `--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
+> `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`/api/v1/openapi.json`（§7-82）、
+> `serveMade`（模板生成图）、插件 assets 根、用户插件 hooks。读取面十六条（`/setup` `/site` `/auth/session` `/account`
 > `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
 > `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
 > + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）+ **静态文件层**（bundle →
@@ -33,10 +34,13 @@
 > 整站输出 **`kite build`** 八站对拍全同（site2 只有 D173 一处）；
 > **`kite serve` 现在是一个反向代理式的服务器**：后台重建器把站写成 `public/`（与 `kite build` 逐字节相同），
 > 页面从已发布的字节发出（`ETag` + `304`），构建失败时回落渲染；
-> 性能 **12 胜 2 平 0 负**（文章页 c=64 33,182 rps vs Go 853）；
-> CLI 已搬 **`version` / `build` / `serve` / `new` / `doctor` 五条**（S42），剩 ~17 条；
-> e2e 全量 **17 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
-> 下一步：CLI 其余命令，`kite index` 卡在“谁是 indexer”（§7-61）。
+> **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）；
+> **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，表单填完就地写项目，
+> 产物与 Go 逐字节相同，建完同进程接着服务真站；
+> 性能 **14 胜 0 负**（文章页 c=64 33,182 rps vs Go 853）；
+> CLI 已搬 **`version` / `build` / `serve` / `run` / `new` / `init` / `doctor` 七条**，剩 ~12 条；
+> e2e 全量 **20 passed / 1 failed**（唯一那条是 `github.spec.ts`，Go 实现上也红）；
+> 下一步：`kite serve` 的 flag 面（§7-115/116）搬完之后，`serve` 可以整体换成 Rust 二进制。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -646,6 +650,28 @@ go test -count=1 -run Parity -v ./internal/cli/
     `pub async fn create` 没找到，就断定写路径未搬——而它们叫 `post`/`put`。
     判断“搬没搬”不能靠单词拼写，要看路由分发表（`api.rs` 里 `crate::*::*` 列表）。
     一个错的结论会直接改写架构（D273 的理由就是这么来的）。
+194. **[S53] “空文件夹”的意思是“除了点文件之外什么都没有”**：不是
+    `read_dir().count() == 0`。`git clone` 进一个空仓库会留下 `.git`，编辑器会留下
+    `.vscode`——那是到达这里最普通的两种方式，而它们都不是“这个文件夹里已经有东西了”。
+195. **[S53] 复用同一个校验函数，比复制一份再对拍更省**：Go 的 `setupSettings` 与设置页的
+    `checkSetting` 是同一个函数，所以浏览器建站和设置页拒绝的是同一批值、同一个顺序。
+    Rust 侧直接调 `setup::described_values`（只改可见性），于是四条拒答体、
+    连“baseURL 先于 language”（排序键序）都**一行没对拍就对上了**。
+    反过来，复制一份校验一定会在第三次改动时分岔。
+196. **[S53] clap 的 `bool` 字段忘了 `#[arg(skip)]` 会变成位置参数**：那个
+    `Argument 'create' is positional and it must take a value but action is SetTrue`
+    是 **debug 构建里的 `debug_assert!`**，release 下它不响——它会安静地把第一个
+    位置参数吃掉。所以**命令行面先用 debug 二进制验一遍**，别只验 release。
+    一个“不是 flag 的字段”必须显式说它不是参数。
+197. **[S53] Go 的 `--addr` 是 `host:port`，Rust 的 `--addr` 只是 host**：`--port` 是
+    第二个参数。拿 Go 的写法探 Rust 会得到“invalid `--addr`”，看上去像 Rust 挂了；
+    反过来拿 Rust 的写法探 Go 会得到 `missing port in address`。这不是 bug 而是
+    未搬的 flag 面（§7-115），但**对拍脚本必须各自按格式起**，否则会花时间去查一个
+    不存在的解析错误。
+198. **[S53] 只有 `kite run` 会建站，`kite serve` 永不**：Go 的 `commandShape.create`
+    只在一个构造点（`newRunCmd`）为 true。判断“哪个命令有这个行为”要看 commandShape
+    的构造点，不要看命令名像不像——一个“看站”的命令不该在作者没要求的地方造一个站。
+    与 #193 同族：**行为归属要去读构造点，不要去读名字。**
 
 ---
 
@@ -3931,6 +3957,106 @@ cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0",
 
 ---
 
+### 5.48 S53：空目录建站——“删掉 Go 的地基”
+
+前面五十二轮搬的都是“已经有了一个站”之后的事。这一轮搬的是那之前：
+**一个空文件夹、一个人、一个浏览器，怎么变成一个项目**。这是最后一块
+“没有 Go 就没人能开始”的地基（§7-81）。
+
+#### 第一步：先拆清楚它是几件事
+
+Go 那份写在一个地方，但它其实由四层叠起来：
+
+| 层 | 位置 | 做什么 |
+|---|---|---|
+| 那台临时服务器 | `internal/cli/first_run.go` | 只开三条路由，其余一律 503 |
+| 流程状态 | `internal/setup/setup.go` | 建站一次、只一次，两个表单不互相覆盖 |
+| 那两个端点 | `internal/api/setup.go` 的 `NewSite` 分支 | 读表单 / 写项目 |
+| 写项目本身 | `internal/cli/init_cmd.go` 的 `plan`+`create` | 与 `kite init` **同一份** |
+
+最后一行是整件事的关键：**浏览器建站和终端建站造出来的是同一个项目**。
+Go 是这样（`firstRun` 调 `init` 的那两个函数），所以 Rust 侧也让
+`first_site` 走 `init::scaffold`，`Plan` 只多两个字段（`description`、`timezone`）。
+
+#### 第二步：谁该建站——一个只出现在构造点上的区别
+
+`kite run` 会建站，`kite serve` 不会。这不是两条代码路径，是 Go 里一个布尔值：
+`commandShape.create` 只在 `newRunCmd` 里为 true。理由是：
+**一个“看站”的命令不该在作者没要求的地方造一个站。**
+
+Rust 照同一个理由，但不用第二个子命令，也不用第二个 flag：
+
+```rust
+// rust/crates/kite-cli/src/serve.rs
+#[arg(skip)]
+create: bool,
+
+// 只有一个地方置 true
+fn into_serve(self) -> Serve { Serve { create: true, .. } }
+```
+
+`#[arg(skip)]` 是“它是字段，不是参数”。三条拒答（目录非空 / 没 `--write` /
+监听的不是本机）就按这个顺序，**文案与 Go 逐字相同**——那是作者唯一能得到的解释。
+
+#### 第三步：那台临时服务器不属于真服务器
+
+最容易走错的写法是给 `serve` 加一个“空目录模式”。Rust 的做法是另写一个
+`first_site.rs`，理由写在文件头上：**真服务器是从一个项目里打开的，而这一台的意义
+恰好在于还没有项目**。所以它不需要页面层、不需要主题、不需要预热、不需要
+watcher；它需要的是：
+
+* `/api/v1/setup` GET+POST、`/api/v1/auth/session`、`/api/v1/openapi.json`
+* `/admin/` 与它的静态文件（`web::router` 原样挂上）
+* 别的 API 一律 **503 `setup_required`**，说“这个文件夹里还没有站，先建一个”
+* 别的路径 302 到 `/admin/`
+
+**503 而不是 501**：501 是“这个实现的这个路由还没搬”，503 是“这个服务器现在
+做不了这件事”。两句话对作者的意义完全不同。
+
+#### 第四步：什么时候退出
+
+Go 在建站后 5 秒 `Shutdown`，然后同进程转去服务真站。Rust 用
+`with_graceful_shutdown(created.answered())`：**只在项目真的写下去之后**才关 listener，
+而且 graceful——那保证了写表单的那个请求先拿到应答，浏览器不会在一个刚被拆掉的
+地址上等。
+
+**ctrl-c 不是第二条出路。** 它是“退出进程”，不是“结束这个流程”：什么都没写，
+也就没有什么要清。这一条让 `first_site` 不必依赖 tokio 的 `signal` feature
+（工作区里没有开），也省了一次 `select!` 竞争。
+
+#### 第五步：验证（四组）
+
+| 对拍 | 端口 | 结果 |
+|---|---|---|
+| 端面（`/setup`、`/auth/session`、`/contents`、`/site`、乱路径、POST contents、`/` 跟随后） | 1941/1942 | 全 same，**唯一 DIFF = `/api/v1/openapi.json`**（§7-82） |
+| 写表单（坏 title / 坏 baseURL / 坏 language / 未知字段 / 好表单） | 1951/1952 | 5 例 code+body 全 same，好表单 200 |
+| 建出的项目（字节） | — | `kite.yaml` 252B、`kitew` 3279B、`kitew.ps1` 6074B、两个 workflow、`.gitignore` **全 same** |
+| 错误体（curl 字节级） | 1961/1962 | 6 例全 same，含“双坏字段时 baseURL 先报” |
+| 建完之后（同进程继续服务） | 1971 | `/` 200 18319B、`/posts/` 200 18428B、`/rss.xml` 200 416B、`/api/v1/site` 200 282B、`/admin/` 200 |
+| 三条拒答（serve 空目录 / run 非空目录 / run 监听 0.0.0.0） | 1981-1986 | 3/3 same |
+
+**Go 多 `index.db-shm`，Rust 多 `.kite/outputs` + `public/`**：后者是因为 Rust
+建完站继续跑，顺手把站预渲染了（S49）。不是建站差异。
+
+#### 这一轮踩到的两个坑
+
+1. **`#[arg(skip)]`**：漏了它，clap 在 debug 构建里 panic（`Argument 'create' is
+   positional`），而 release 下**不响**——它会安静地把第一个位置参数吃掉。
+   命令行面先用 debug 二进制验一遍（铁律 #196）。
+2. **`--addr` 的两种写法**：Go 是 `host:port`，Rust 是 `host` + `--port`。
+   对拍脚本里同一个变量不能两边通用，否则会去查一个不存在的解析错误（铁律 #197）。
+
+#### 验证
+
+* `kite-cli --bins` **261**（+6：`first_site` 3 条 + `init` 3 条，含一条**过真 socket**的
+  全流程：读表单 → 坏表单被拒且不写盘 → 好表单 → 服务自己停 → `config::load` 认）
+* `kite-index` 28、`kite-site` 144 全过
+* clippy `-D warnings` 干净、fmt 干净
+* `kite init` 产物与 Go **逐字节相同**（`kite.yaml` + 文件清单）
+* e2e **20/21**（唯一红 = `github.spec.ts` 的 OAuth 链接，§7-119 既有）
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -4212,6 +4338,8 @@ cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0",
 | D275 | 12-17 | **不用 `experimental_multiprocess_wal`** | 试过：500 错误 + 更多 BUSY，比不用更糟。只读跨实现读 WAL 是可用的正路 |
 | D276 | 12-17 | **watcher 的去抖与 Go 同为 120ms** | 原来是 250ms。`textOf(id)` 这类“写完立刻读”的调用在 250ms 窗口里读到旧索引，e2e 于是 404。不是性能取舍——是同一个客户端问同一个服务器，两个实现该给同一个答案（铁律 #188） |
 | D277 | 12-18 | **“谁写索引”用显式 `--omit-index`，不用 `--exit-with-stdin` 推断** | 子进程这个身份不能回答它是不是应答者：一个转发所有请求（包括写）的父进程，等于把索引留给了没人。S52 之前 `owns_the_index()` = `!exit_with_stdin`，两者在 e2e 里恰好一致，但都是间接的。`--exit-with-stdin` 退回它的本职（父进程没了就退出）。**行为零变动**，变的是这句话从推断变成声明（铁律 #191） |
+| D278 | 12-19 | **空目录建站归 `kite run`，不归 `kite serve`；它是独立服务器，不是真服务器的一个 mode** | 两条都是“行为归属”的判断。第一条：第一次运行是一个**动作**（作者的第一次），不是服务的一个属性——一个“看站”的命令不该在作者没要求的地方造一个站（铁律 #198）。在 Rust 里它是 `Serve` 上一个 `#[arg(skip)]` 字段，只在 `Run::into_serve` 里置 true，而不是第二个子命令：除这一条行为外，两者完全相同。第二条：真服务器是从一个项目里打开的，而这台的意义恰好在于**还没有项目**——它没有页面层、没有主题、没有 watcher，别的 API 一律 503（不是 501：501 是“没搬”，503 是“现在做不了”）。两条合成一件事：**第一次打开不该要一个已经存在的项目** |
+
 
 
 ---
@@ -4232,9 +4360,12 @@ cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0",
    S34 `GET|DELETE /github`、S35 `POST /setup` 与等待中的门、S36 站点渲染（逐字节，两站 67 页）、
    S37 `POST /preview`、S38 `rss.xml`/`sitemap.xml`（含 Range/416/HEAD）与 `/previews` 全部四条（开/重画/关/看）。
    **S42 开始搬 CLI 面**：`kite new` 与 `kite doctor` 已逐字节（含 `--fix-ids` 的落盘字节与拒绝串/exit code）。
+   **S53 搬了空文件夹首跑（§7-81）**：三条拒答文案、`/setup` 的读与写、建出项目的落盘字节、
+   建完之后同进程继续服务，全部逐字节。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
    剩下的单位仍是屏幕：`PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、
-   空文件夹首跑（§7-81）、CLI 剩余 ~17 条命令、develop 模式的 live-reload（§7-86）。
+   `/api/v1/openapi.json`（§7-82）、`kite serve` 的 flag 面（§7-115/116）、
+   CLI 剩余 ~12 条命令、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -4524,10 +4655,15 @@ cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0",
     所以那三个键现在是“永远不出现”而不是“答成空”。同样没搬的还有它写的 `.kite/secrets/github.json` 的
     **创建**（对拍里是测试直接写这个文件，形状按 `githubAccount`）。哪天搬它，需要一套能“假装成 GitHub”的
     本地服务（或录制的响应），否则对拍只能比“拒绝的那一支”。
-81. **空文件夹首跑未搬**（S35）：Go 有两条首跑路——服务器的 flow（`setup.New`，S35 已搬）与
-    CLI 在**空文件夹**里建站（`setup.NewSite`，`internal/cli/first_run.go`）。后者才设 `new_site:true`。
-    Rust 的 `serve.rs` 只会在“非 loopback + 无账号”时建 flow，所以 `new_site` 在 serve 上**恒假**
-    （字段保留、分支不造假）。搬它时要比的是“空文件夹 + `kite new`”整套落盘字节。
+81. ~~**空文件夹首跑未搬**~~ → **已完成（S53，D278）**：`first_site.rs` 是一个独立的服务器
+    （`/setup` GET+POST、`/auth/session`、`/admin/` 与静态文件；其余 API 503 `setup_required`，
+    其余路径 302 到 `/admin/`），用 `init::Plan::described` + `init::scaffold` 写项目，
+    所以**浏览器建站与终端建站是同一个项目**。`Serve` 新增 `#[arg(skip)] create`，
+    只在 `Run::into_serve` 里置 true：`kite serve` 在空目录仍原样报 `find_root` 的错误。
+    三条拒答与 Go 逐字相同；建出的 `kite.yaml`/`kitew`/`kitew.ps1`/两个 workflow/`.gitignore`
+    逐字节相同。仍未相同的一件是**建完之后那台服务器自己的行为**：Go 继续用它的 serve
+    面板，Rust 走 `serve::run`（面板文本是页面层，D242 允许不同）；`/api/v1/openapi.json`
+    仍是 501（§7-82），这是本轮对拍唯一一条 DIFF。
 82. **setup 的白名单里 `openapi.json` 没对拍**（S35）：gate 放行它（与 Go 的 `setupPaths` 一致），
     但 Rust 侧根本没有这份文档的生成器（它是 Go 的 spec 派生出来的）。现在直连 Rust 问
     `/api/v1/openapi.json` 拿到的是 404/501，而 Go 是 200。**任何一个客户端都不在等待期间读它**，

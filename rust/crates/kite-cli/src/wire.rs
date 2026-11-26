@@ -240,7 +240,7 @@ pub struct SetupState {
 /// of a credential and an anonymous request has no business learning it.
 /// `required` is reported regardless, since a client cannot decide whether to
 /// draw a sign-in form without it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct SessionInfo {
     pub required: bool,
     pub authenticated: bool,

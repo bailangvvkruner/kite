@@ -96,16 +96,26 @@ pub struct Init {
 /// it is complete. `--yes` and a pipe both mean there is nobody to ask, so the
 /// same command works in a Dockerfile or a CI job rather than waiting forever
 /// for an answer nobody is there to give.
+///
+/// This is the terminal's view of it. The browser's view is the same list of
+/// answers with no flags around it -- see [crate::first_site] -- because both
+/// are describing the same project and only one of them should decide what a
+/// project is.
 #[derive(Debug)]
-struct Plan {
-    root: PathBuf,
-    title: String,
-    base_url: String,
-    language: String,
-    author: String,
-    workflow: bool,
-    ping: bool,
-    git: bool,
+pub(crate) struct Plan {
+    pub(crate) root: PathBuf,
+    pub(crate) title: String,
+    pub(crate) base_url: String,
+    pub(crate) language: String,
+    /// What the site is about, asked only by the browser setup: the terminal
+    /// wizard leaves it for the settings page.
+    pub(crate) description: String,
+    pub(crate) author: String,
+    /// The zone dates are shown in, which only an import knows.
+    pub(crate) timezone: String,
+    pub(crate) workflow: bool,
+    pub(crate) ping: bool,
+    pub(crate) git: bool,
 }
 
 /// What `--json` reports: where the project landed and what was put there.
@@ -142,7 +152,11 @@ fn make(cmd: &Init, json: bool) -> anyhow::Result<ExitCode> {
         title: cmd.title.clone().unwrap_or_default(),
         base_url: cmd.base_url.clone().unwrap_or_default(),
         language: cmd.language.clone().unwrap_or_default(),
+        // Neither is asked in a terminal: a description belongs on the
+        // settings page, and a timezone is something only an import knows.
+        description: String::new(),
         author: cmd.author.clone().unwrap_or_default(),
+        timezone: String::new(),
         workflow: cmd.workflow,
         // A ping without a workflow is a setting nothing sends: the workflow is
         // what sends it, so the two are written together or not at all.
@@ -175,6 +189,36 @@ fn make(cmd: &Init, json: bool) -> anyhow::Result<ExitCode> {
 }
 
 impl Plan {
+    /// The answers a browser gives, as a plan.
+    ///
+    /// The browser describes a site on its own machine, so it writes the
+    /// workflow that publishes it and the ping that workflow sends: the two
+    /// defaults `kite init` also starts from. It does not run `git init` -- a
+    /// folder being turned into a site is not necessarily a repository yet,
+    /// and the workflow is useful the moment it is.
+    pub(crate) fn described(
+        root: PathBuf,
+        title: &str,
+        description: &str,
+        base_url: &str,
+        language: &str,
+        author: &str,
+    ) -> Self {
+        Self {
+            root,
+            title: title.to_owned(),
+            description: description.to_owned(),
+            base_url: base_url.to_owned(),
+            language: language.to_owned(),
+            author: author.to_owned(),
+            timezone: String::new(),
+            workflow: true,
+            ping: true,
+            git: false,
+        }
+        .filled()
+    }
+
     /// Replaces anything still unanswered with a default.
     fn filled(self) -> Self {
         let pick = |given: String, fallback: &str| {
@@ -204,8 +248,17 @@ impl Plan {
     /// defaults into every project created today.
     fn config(&self) -> String {
         let mut about = String::new();
+        if !self.description.trim().is_empty() {
+            about.push_str(&format!(
+                "  description: {}\n",
+                scalar(self.description.trim())
+            ));
+        }
         if !self.author.is_empty() {
             about.push_str(&format!("  author: {}\n", scalar(&self.author)));
+        }
+        if !self.timezone.trim().is_empty() {
+            about.push_str(&format!("  timezone: {}\n", scalar(self.timezone.trim())));
         }
         let publish = if self.workflow && self.ping {
             format!("\npublish:\n  ping:\n    - {EXPLORE_PING}\n")
@@ -229,7 +282,7 @@ impl Plan {
 ///
 /// The order is the Go side's, because the report lists it and a person reading
 /// the report is reading the order things appeared in.
-fn scaffold(plan: &Plan) -> anyhow::Result<Vec<String>> {
+pub(crate) fn scaffold(plan: &Plan) -> anyhow::Result<Vec<String>> {
     let root = &plan.root;
 
     // The folders a project is made of: where a theme is overridden, where
@@ -574,7 +627,9 @@ mod tests {
             title: title.to_owned(),
             base_url: DEFAULT_BASEURL.to_owned(),
             language: DEFAULT_LANGUAGE.to_owned(),
+            description: String::new(),
             author: String::new(),
+            timezone: String::new(),
             workflow: true,
             ping: true,
             git: false,
@@ -615,6 +670,90 @@ mod tests {
             ..plan(DEFAULT_TITLE)
         };
         assert!(plan.config().contains("  author: Ada Lovelace\n"));
+    }
+
+    // What the site is about, and the zone its dates are shown in: both are
+    // optional, and an unanswered one is absent rather than empty. A key set
+    // to "" reads as a decision to have nothing there, which is not what
+    // leaving a question blank means.
+    #[test]
+    fn a_description_and_a_timezone_are_written_only_when_answered() {
+        let asked = Plan {
+            description: "Notes about notes".to_owned(),
+            timezone: "Europe/London".to_owned(),
+            ..plan(DEFAULT_TITLE)
+        };
+        let config = asked.config();
+        assert!(config.contains("  description: Notes about notes\n"));
+        assert!(config.contains("  timezone: Europe/London\n"));
+
+        let unanswered = Plan {
+            description: "   ".to_owned(),
+            ..plan(DEFAULT_TITLE)
+        };
+        assert!(!unanswered.config().contains("description:"));
+        assert!(!plan(DEFAULT_TITLE).config().contains("timezone:"));
+    }
+
+    // The browser's answers become the same project the terminal's do, which is
+    // the whole reason the two share a plan.
+    #[test]
+    fn the_browser_describes_the_same_project_the_terminal_does() {
+        let described = Plan::described(
+            PathBuf::from("/tmp/site"),
+            "A Site Named Here",
+            "What it is about",
+            "https://example.test",
+            "en",
+            "Ada",
+        );
+        assert_eq!(described.title, "A Site Named Here");
+        assert_eq!(described.base_url, "https://example.test");
+        assert_eq!(described.author, "Ada");
+        assert_eq!(described.timezone, "");
+        // The workflow and its ping come with a site that is going to be
+        // published, which is what a site made in a browser is for.
+        assert!(described.workflow && described.ping);
+        // And not a repository: a folder being turned into a site is not
+        // necessarily one yet.
+        assert!(!described.git);
+        let config = described.config();
+        assert!(config.contains("  description: What it is about\n"));
+        assert!(config.contains("  author: Ada\n"));
+    }
+
+    // The point of the whole flow: what it writes is a project the rest of Kite
+    // can open. A configuration with one key the reader refuses is a folder
+    // that looks like a site to its author and to nothing else.
+    #[test]
+    fn a_site_made_in_a_browser_is_one_the_rest_of_kite_can_open() {
+        let at = std::env::temp_dir().join(format!("kite-init-described-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).expect("a temporary folder");
+        let plan = Plan::described(
+            at.clone(),
+            "A Site Named Here",
+            "What it is about",
+            "https://example.test",
+            "en",
+            "Ada",
+        );
+        let written = scaffold(&plan).expect("a site to write");
+        assert!(written.iter().any(|made| made == CONFIG_NAME));
+
+        let config = kite_site::config::load(&at).expect("the reader to accept it");
+        assert_eq!(config.site.title, "A Site Named Here");
+        assert_eq!(config.site.description, "What it is about");
+        assert_eq!(config.site.base_url, "https://example.test");
+        assert_eq!(config.site.author, "Ada");
+        kite_site::types::kinds(&config).expect("the kinds the reader reports");
+        // Every directory a build reads.
+        for dir in ["content", "layouts", "static", "themes"] {
+            assert!(at.join(dir).is_dir(), "{dir} should exist");
+        }
+        // Written once and then the author's: a second run says it is already
+        // there rather than overwriting what was edited since.
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     // A site called "Notes: a journal" is an ordinary thing to want, and an

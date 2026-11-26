@@ -208,7 +208,13 @@ async fn described(state: &State) -> wire::SiteSettings {
 /// A refusal is the field and what is wrong with it, not an answer: the shape of
 /// an answer is the caller's to choose, and a reply that is a whole response is
 /// carried by every successful return as well.
-fn described_values(site: &wire::SiteSettings) -> Result<Vec<(String, String)>, (String, String)> {
+///
+/// Shared with [crate::first_site], which writes the same answers into the same
+/// file for a folder that has no configuration to rewrite yet: a project made
+/// in a browser should be refused exactly what a settings page would refuse.
+pub(crate) fn described_values(
+    site: &wire::SiteSettings,
+) -> Result<Vec<(String, String)>, (String, String)> {
     let mut values: Vec<(String, String)> = vec![
         ("site.baseURL".to_owned(), site.base_url.trim().to_owned()),
         ("site.language".to_owned(), site.language.trim().to_owned()),

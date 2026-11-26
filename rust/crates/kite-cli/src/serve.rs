@@ -37,6 +37,11 @@ impl Run {
             open: !self.no_open,
             exit_with_stdin: false,
             omit_index: false,
+            // The one thing `run` does that `serve` does not: a folder with
+            // nothing in it gets a site made in the browser. That is the
+            // shortest path from a checkout to a page on screen, and on the
+            // first run the checkout is a folder somebody just made.
+            create: true,
         }
     }
 }
@@ -94,6 +99,16 @@ pub struct Serve {
     /// index to nobody.
     #[arg(long, hide = true)]
     omit_index: bool,
+
+    /// offer to create a site when there is none here
+    ///
+    /// `kite run`'s own answer to an empty folder, and not `kite serve`'s: a
+    /// server started to look at a site should not offer to make one somewhere
+    /// the author did not ask. It is a field rather than a second command
+    /// because everything else about the two is the same, and the difference
+    /// is exactly this one behaviour.
+    #[arg(skip)]
+    create: bool,
 }
 
 impl Serve {
@@ -129,7 +144,30 @@ impl Serve {
         // it is closed before it is reachable by an account from the environment
         // or from a file. A read-only server cannot use the flow, which writes
         // both an account and the site's description, so it is still refused.
-        let root = crate::project::find_root(&std::env::current_dir()?)?;
+        let here = std::env::current_dir()?;
+        let mut made_here = false;
+        let root = match crate::project::search(&here)? {
+            Some(root) => root,
+            // No project at or above here. A folder that holds nothing but
+            // dotfiles is one an author just made, and `kite serve --write`
+            // there says so by offering to make one -- the browser form, which
+            // is `kite init` for somebody not in a terminal.
+            //
+            // Anywhere else the refusal is the opening's own: a folder with
+            // somebody's files in it is not a directory to turn into a site,
+            // and guessing which of their files were meant to be content is
+            // not a thing to guess.
+            None => {
+                if !self.create {
+                    return Err(crate::project::find_root(&here).unwrap_err());
+                }
+                made_here = made_a_site(&here, &self).await?;
+                crate::project::find_root(&here)?
+            }
+        };
+        // The browser is already on the studio it created the site in, so it
+        // is not sent a second one.
+        let open = self.open && !made_here;
         let elsewhere = reachable_from_elsewhere(&self.addr);
         let claimed = crate::auth::open(&root)?.is_some();
         let waiting = elsewhere && !claimed;
@@ -197,7 +235,7 @@ impl Serve {
         if !crate::web::built() {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
-        if self.open {
+        if open {
             // Asked for only when the listener is bound, so a browser is never
             // sent to a port that nothing is on. It is a convenience, so a
             // machine with no browser (a container, a headless box) still
@@ -218,14 +256,60 @@ impl Serve {
     }
 }
 
-/// Opens the site in the browser a person is already looking at.
+/// Creates a site in a folder that holds none, through the browser.
 ///
+/// Three things have to be true, and all three are about not making a site
+/// nobody asked for:
+///
+/// - the folder is empty of anything but dotfiles, so nothing of the author's
+///   is about to become content by accident;
+/// - the server may write, because a server that may not write cannot create
+///   one, and saying so is more useful than a form that fails at the end;
+/// - the address is this machine's. A site anybody on the network could create
+///   is a server anybody could claim, so making one is a thing to do here.
+///
+/// It answers whether a site was created, which is `false` for a form somebody
+/// closed without finishing. That is not a failure: the caller then reports
+/// the missing project the way it always would have.
+///
+/// The three refusals are the same sentences the Go side refuses with, word for
+/// word, because they are the only explanation a person gets for why a folder
+/// they just made will not open.
+async fn made_a_site(here: &std::path::Path, serve: &Serve) -> anyhow::Result<bool> {
+    if !crate::first_site::empty(here)? {
+        anyhow::bail!(
+            "project: no {} found in this directory or any parent\n\nrun kite run in an empty \
+             folder to create a site there, or kite init here",
+            kite_site::config::NAME
+        );
+    }
+    if !serve.write {
+        anyhow::bail!(
+            "project: no {} found in this directory or any parent\n\nrun it with --admin and \
+             --write to create a site here",
+            kite_site::config::NAME
+        );
+    }
+    if reachable_from_elsewhere(&serve.addr) {
+        anyhow::bail!(
+            "project: no {} found in this directory or any parent\n\nrun kite init here, or create \
+             the site on localhost first",
+            kite_site::config::NAME
+        );
+    }
+    crate::first_site::run(here, &serve.addr, serve.port, serve.open).await
+}
+
+/// Opens the site in the browser a person is already looking at.
 /// What it runs is the platform's own way of handing a URL to whatever is
 /// registered for it, which is what the Go side runs: `rundll32` on Windows,
 /// `open` on macOS, `xdg-open` elsewhere. Nothing waits for it: a browser
 /// outlives the command that started it, and a server that waited for one to
 /// close would stop serving when it did.
-fn open_browser(url: &str) {
+///
+/// Shared with [crate::first_site], which opens it on the form before there is
+/// any site to serve.
+pub(crate) fn open_browser(url: &str) {
     let open = |program: &str, args: &[&str]| {
         std::process::Command::new(program)
             .args(args)
@@ -258,7 +342,10 @@ fn told_address(addr: &str, port: u16) -> String {
 
 /// Where a client of this server should go, given what it was asked to listen
 /// on and the port the operating system handed out.
-fn told_where(addr: &str, port: u16) -> String {
+///
+/// Shared with [crate::first_site], whose address is the one thing it can say
+/// before there is a project to describe.
+pub(crate) fn told_where(addr: &str, port: u16) -> String {
     match addr {
         "" | "0.0.0.0" | "::" => told_address("localhost", port),
         elsewhere => told_address(elsewhere, port),

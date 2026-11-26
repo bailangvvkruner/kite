@@ -24,6 +24,23 @@ use crate::url::Resolver;
 /// `index.Path`, and the one path both implementations agree on.
 pub const INDEX_PATH: &str = ".kite/cache/index.db";
 
+/// The root of the project `dir` is inside of, if there is one.
+///
+/// The same walk as [find_root], and separated from it because "there is no
+/// project here" is two different things to two callers: an error a command
+/// stops on, or the answer that says a folder is still empty. A caller that
+/// can act on the absence should have it as a value rather than reading an
+/// error message to find out which kind of failure it is holding.
+pub fn search(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    // Made absolute the way Go's `filepath.Abs` does it: no symlink is resolved,
+    // so the root a build reports is the path the author typed.
+    let abs = std::path::absolute(dir)?;
+    Ok(abs
+        .ancestors()
+        .find(|at| at.join(config::NAME).is_file())
+        .map(Path::to_path_buf))
+}
+
 /// The root of the project `dir` is inside of, found by walking up until a
 /// `kite.yaml` turns up.
 ///
@@ -32,18 +49,13 @@ pub const INDEX_PATH: &str = ".kite/cache/index.db";
 /// site a command run at the top does. Without the walk, that command would
 /// describe no project at all.
 pub fn find_root(dir: &Path) -> anyhow::Result<PathBuf> {
-    // Made absolute the way Go's `filepath.Abs` does it: no symlink is resolved,
-    // so the root a build reports is the path the author typed.
-    let abs = std::path::absolute(dir)?;
-    for at in abs.ancestors() {
-        if at.join(config::NAME).is_file() {
-            return Ok(at.to_path_buf());
-        }
+    match search(dir)? {
+        Some(root) => Ok(root),
+        None => anyhow::bail!(
+            "project: no {} found in this directory or any parent",
+            config::NAME
+        ),
     }
-    anyhow::bail!(
-        "project: no {} found in this directory or any parent",
-        config::NAME
-    )
 }
 
 /// The root a command should work in: the project this directory is inside
