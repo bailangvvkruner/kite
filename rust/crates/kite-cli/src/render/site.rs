@@ -658,7 +658,7 @@ impl Site {
     /// The path is the file's own name because that is the address the page is
     /// published at: what a host serves for whatever the site does not answer.
     pub(crate) fn drawn_404(&self) -> String {
-        generated(self.not_found_injected("/404.html", "/404.html"))
+        self.not_found_injected("/404.html", "/404.html")
     }
 
     /// The directory the project was read from.
@@ -855,7 +855,7 @@ impl Site {
         let Some(route) = self.routes.get(self.key(path)) else {
             return Answer {
                 found: false,
-                html: generated(self.not_found_injected(path, path)),
+                html: self.not_found_injected(path, path),
             };
         };
         let html = match route {
@@ -872,18 +872,22 @@ impl Site {
         match html {
             Ok(html) => Answer {
                 found: true,
-                html: match self.injected(html, route, path) {
-                    Ok(html) => generated(html),
+                // The credit goes in before the plugins do: Go registers it on
+                // the hook bus at `DefaultPriority` and a plugin's injection
+                // right after, so a page carrying both has the meta tag first.
+                // The order is the file's bytes, which is a contract.
+                html: match self.injected(generated(html), route, path) {
+                    Ok(html) => html,
                     // A plugin whose template will not draw is a reason not to
                     // publish the page at all: a page with half its code in it
                     // is neither the page the theme drew nor the one the
                     // plugin meant.
-                    Err(_err) => generated(self.not_found_injected(path, path)),
+                    Err(_err) => self.not_found_injected(path, path),
                 },
             },
             Err(_err) => Answer {
                 found: false,
-                html: generated(self.not_found_injected(path, path)),
+                html: self.not_found_injected(path, path),
             },
         }
     }
@@ -895,7 +899,8 @@ impl Site {
     /// it is told that it is drawing one, which is what `pages: [notFound]`
     /// asks about.
     fn not_found_injected(&self, path: &str, url: &str) -> String {
-        let html = self.not_found(path);
+        // Credited first, injected second: the same order a found page is.
+        let html = generated(self.not_found(path));
         if self.injectors.is_empty() {
             return html;
         }
@@ -2249,5 +2254,22 @@ mod tests {
             kite_site::skim::excerpt("The *opening* of it."),
             "The opening of it."
         );
+    }
+
+    #[test]
+    fn the_credit_is_written_before_the_first_plugin_has_its_say() {
+        // Go registers the generator on the hook bus at `DefaultPriority` and
+        // a plugin's injection at `DefaultPriority+1`, so a page carrying both
+        // has the meta tag above the plugin's. A build diff caught this: the
+        // two lines were the right lines in the wrong order, which is a
+        // different file.
+        let theme = "<html><head><title>a</title></head><body></body></html>";
+        let page = "<meta name=\"probe\" content=\"from-a-plugin\">\n";
+        let after = generated(theme.to_owned());
+        let at = after.find("</head>").expect("a head to close");
+        let both = format!("{}{page}{}", &after[..at], &after[at..]);
+        let credit = both.find("name=\"generator\"").expect("a credit");
+        let plugin = both.find("name=\"probe\"").expect("the plugin's line");
+        assert!(credit < plugin, "the credit comes first: {both}");
     }
 }

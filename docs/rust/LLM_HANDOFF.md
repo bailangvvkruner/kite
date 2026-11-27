@@ -20,7 +20,14 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.50（S55）与 §7。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.53（S58）与 §7。
+> 一句话现状（S58 结束，2026-11-27）：**把“搬了多少”量成了数字**，并修掉了一个只有对拍能看见的错。
+> **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
+> 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
+> **API**：66 条路由里 **47 条真的作答、19 条 501**，作答的**状态码与 Go 零差异**（§7-142）。
+> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（修 S58 的次序 bug 之前是 7/9）。
+> **e2e 20/21**（唯一红 `github.spec.ts` = `PUT /github` 501，§7-119）。
+> 19 条 501 里最前面的是 studio 两个**可见页面**：`GET /themes`、`GET /plugins`。
 > 一句话现状（S55 结束，2026-12-19）：**从空文件夹到发布、再到打自己的主题和插件，一条 Rust 的路已经不缺环节**。
 > `--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
 > `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`/api/v1/openapi.json`（§7-82）、
@@ -38,9 +45,11 @@
 > **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，表单填完就地写项目，
 > 产物与 Go 逐字节相同，建完同进程接着服务真站；
 > 性能 **14 胜 0 负**（文章页 c=64 33,182 rps vs Go 853）；
-> CLI 已搬 **`version` / `build` / `serve` / `run` / `new` / `init` / `doctor` 七条 + `theme`/`plugin` 的 `new`/`pack` 四条**，剩 ~12 条；
-> e2e 全量 **20 passed / 1 failed**（唯一那条是 `github.spec.ts` 的 OAuth 链接，§7-119）；
-> 下一步：`theme`/`plugin` 剩下的子命令（list/add/remove/use/verify），再往下是其余 CLI。
+> CLI 已搬 **9 条**（`version`/`new`/`init`/`doctor`/`build`/`serve`/`run`/`theme`/`plugin`），
+> 其中 `theme`/`plugin` 各 5 条子命令（`new`/`pack`/`list`/`use`/`remove` 与 `new`/`pack`/`list`/`enable`/`disable`）；
+> e2e 全量 **20 passed / 1 failed**（唯一那条是 `github.spec.ts`，根因是 `PUT /github` 还 501）；
+> 下一步的优先级由“用户会不会撞到”决定：`GET /themes` + `GET /plugins` → `PUT /github` → `POST /export`
+> → `GET /openapi.json`，然后才是 `theme add`/`verify` 与剩下的 12 条 CLI。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
@@ -51,7 +60,7 @@
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
-| R7 CLI | **进行中** | `version`/`build`/`serve`/`run`/`new`/`init`/`doctor` + `theme`/`plugin` 的 `new`/`pack` 已搬，剩 ~12 条 |
+| R7 CLI | **进行中** | 9 条命令；已搬的 flag 面全等，剩 12 条命令 + `theme`/`plugin` 的 add/remove/verify |
 | R8–R9 | 未开始 | |
 
 ---
@@ -4676,6 +4685,89 @@ DIFF serve /404.html                       ← 已知（§7-136）
 
 ---
 
+### 5.53 S58：把“搬了多少”量出来，并修掉一个只有对拍能看见的错
+
+用户要求“纯 Rust 对比 Go 版本”。这不是又搬一个模块，而是第一次**把覆盖面变成数字**：
+在此之前，HANDOFF 里写的是“还剩 ~17 条命令”“注入只落地一半”这种句子，
+而句子不能当验收。
+
+#### 第一步：先定义什么算“有”
+
+三条判据，每条都能跑：
+
+| 问题 | 判据 | 为什么是它 |
+|---|---|---|
+| 命令有没有 | 顶层 `--help` 里有这一行 | 命令面就是 `--help` 的输出 |
+| API 有没有 | 这条路由答的是不是 501 | 未搬的 handler 自己说 `not ported yet` |
+| 字节对不对 | 同一个站两棵树，`public/` 逐文件 SHA256 | 用户的门槛在 `/api/v1`，最终门槛在字节 |
+
+第一条最容易被高估：Go 的 `--help` 里有 21 条，Rust 有 9 条。第二条最容易做错：
+**“路由表里有”不等于“有人答”**——Rust 的 `ROUTES` 是 66 条、与 Go 逐条相同，
+但只有 47 条有 handler，剩下 19 条**诚实地说 501**（api.rs 的 `fail(NOT_IMPLEMENTED, …)`）。
+这个形状是对的：路由表是 API 的表面，实现进度不是表面。
+
+#### 第二步：对拍抓到的那个错
+
+`build-cmp.ps1` 跑两个语料，`site1`（无插件）**14/14 同**，`inj`（两个插件）**7/9 → 差 7 个页面**。
+差的不是内容，是**三行的顺序**：
+
+```
+go: <meta name="generator" content="Kite">
+    <meta name="probe-head" content="from-settings">
+rs: <meta name="probe-head" content="from-settings">
+    <meta name="generator" content="Kite">
+```
+
+原因在 Go 的注册顺序，不在任何一个渲染函数里：`site.go` 先 `builtin.Register(bus, …)`
+（优先级 `hook.DefaultPriority` = 100），随后 `loadPlugins` 把每个插件的注入用
+`DefaultPriority+1+i` 注册。总线按 `(priority, order)` 稳定排序，所以**credit 永远在注入之前**。
+Rust 写的是 `generated(injected(html))`——两个函数各自都对，合起来次序反了。
+
+修法不是“把 `generated` 挪个位置”，而是**把顺序写成一句话**：`injected(generated(html), …)`，
+并在 `not_found_injected()` 里同样先 credit 再注入（404 也是一个 target，D296）。
+单测 `the_credit_is_written_before_the_first_plugin_has_its_say` 钉住这条次序——
+它断言的不是“有两行”，而是“这两行谁在前”。
+
+#### 第三步：量出来的四个数字
+
+| | 数 | 怎么来的 |
+|---|---|---|
+| CLI 顶层命令 | Go 21（含 `help`/`completion`）/ Rust 9 | 各自 `--help` |
+| 已搬命令的 flag 面 | 13 条命令全等；`serve` 差 5、`run` 差 11 | 同上 |
+| API 路由作答 | **47 / 66**（19 条 501），作答的**状态码 0 差异** | `api-cover.ps1` 逐条打 |
+| build 产物 | `site1` 14/14、`inj` 9/9 逐字节 | `build-cmp.ps1` |
+
+`api-cover.ps1` 有一个陷阱值得记下来：未搬的路由返回 501，但**“不是 501”不等于“搬对了”**——
+所以脚本同时记 Go 的状态码，19 条未搬之外**一条都不一样都没有**。
+如果只看 Rust 侧不是 501，会漏掉“两边都答 200 但一个答错”的那类问题。
+
+#### 第四步：缺的那 19 条里，有两条是可见页面
+
+按“用户会不会撞到”排序，最前面的不是边角：
+
+1. `GET /themes`、`GET /plugins` — studio 的**主题页与插件页**（`useThemes.ts`/`usePlugins.ts`）。
+   它们在 Rust 上 501 意味着装上纯 Rust 二进制，这两页是空的。
+2. `PUT /github` — “Connect GitHub”的提交动作，e2e `github.spec.ts` 红的就是它。
+3. `POST /export` — 导出按钮。
+4. `GET /openapi.json` — 按 spec 生成的客户端。
+
+**这四条都在读路径上，都是一段 JSON，没有新依赖。** 与“还要接 WASM”不是同一类工作。
+
+#### 验证
+
+- 单测 `kite-cli --bins` **299 passed**（+1：credit 次序）
+- clippy `-D warnings`、fmt 干净、release build=0
+- `build-cmp.ps1`：`site1` **14/14**、`inj` **9/9** 逐字节同（修前 7/9）
+- `api-cover.ps1`：**47 作答 / 19 未搬 / 0 状态码差异**
+- `cmd-cmp.ps1`：`theme list`、`plugin list`（含 `--json`）**逐字节同**；`version` 差 `go` 键的值、
+  `doctor` 差 `root`（都在预期内，见 §5.53 的表）
+- `inj-cmp.ps1` 与 `inj-serve.ps1` 仍 3/3、3/4（§7-136 不变）
+- e2e **20/21**（`github.spec.ts` 红，§7-119）
+
+完整报告（含复现命令）：`D:\aaa\tmp\RUST-VS-GO.md`。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -4973,6 +5065,8 @@ DIFF serve /404.html                       ← 已知（§7-136）
 | D294 | 12-21 | **注入器在 `Site::of` 里建，失败进 `problems`；渲染失败退成 404** | 打不开的插件（目录/清单不符、`at` 缺失、模板语法错）在**读站点时**就成立，所以它是一行构建问题，不是第一次访问该页时的惊吓。`apply` 失败则整页不发布，改答站点的 404：一页带半个插件的 HTML 既不是主题画的，也不是插件想给的。**两种失败都是响的** |
 | D295 | 12-21 | **`asset "x.css"` 指向 `plugins/<id>/x.css`，没有 `assets/`** | Go 是 `links.Rel(path.Join(plugin.Dir, id, name))`。直觉会写成 `plugins/<id>/assets/<name>`——那样在 Go 侧指向一个不存在的文件，而页面上只是图片不显示。**地址是约定，路径拼法是约定的实现**（铁律 #214） |
 | D296 | 12-21 | **404 也注入：`pages: [notFound]`** | Go 的 404 是一个 target，走同一条 `TransformHTML`。Rust 的 404 有三处出口（`answer` 未命中、`answer` 渲染失败、`drawn_404`），三处都过 `not_found_injected`。页在 `answer` 里漏掉 404 是对拍抓出来的（`public/404.html` 一边有注入一边没有），不是想到的（铁律 #215） |
+| D297 | 11-27 | **“搬了多少”要能跑出来，不能写成句子** | 三条判据各自可执行：命令看 `--help` 的行、API 看是不是 501（未搬的 handler 自己会说）、字节看两棵树的 SHA256。第二轮 `api-cover` 抓到 19 条 501，其中 `GET /themes`/`GET /plugins` 是两个**可见页面**不是边角；“还剩 ~17 条命令”这种句子以前掩盖了这件事 |
+| D298 | 11-27 | **`generated` 在插件注入之前施加（次序是字节，不是风格）** | Go 的次序是 hook 注册序的产物：`builtin.Register` 用 `DefaultPriority`(100)，插件注入用 `101+i`，总线按 `(priority, order)` 稳排 → credit 永远先写。Rust 原来 `generated(injected(…))`，两边各自都对、合起来错。修法是把它写成 `injected(generated(…), …)` 并在 `not_found_injected` 里同样次序，单测断言“谁在前”而不只是“有两行”（铁律 #215/#216） |
 
 
 
@@ -5523,3 +5617,42 @@ DIFF serve /404.html                       ← 已知（§7-136）
      但 `{{ X }}` → `{{ X }}`（本来就没有点，一个字节都不动）。两种写法在 minijinja 里读到同一个值，
      所以“改哪个”不是对错问题；选“不动”是因为它让“我只改我必须改的”成为可检查的规则。
      第一条单测写错过这个期望（以为是“总是去空白”），红了一次——**测试写错与实现写错长得一样**。
+138. **覆盖面就是三条可执行的判据（S58 定型）**：命令看 `--help` 的行数、API 看是否 501、
+     字节看两棵树的 SHA256。三条都不能用“读代码”代替：读代码会得出“`ROUTES` 有 66 条所以 66 条都有”，
+     实际上 47 条作答。反面也一样：47 条不许胜过“也不是 501”就收工，还要与 Go 的状态码逐条对——
+     0 差异那一条才是结论。
+139. **按“用户会不会撞到”排序，而不是按模块排序（S58）**：19 条 501 里最前面的不是边角，
+     是 studio 的两个列表页（`GET /themes`、`GET /plugins`）——装纯 Rust 二进制，那两页就是空的。
+     按模块排会把它们放在“themes/plugins 族”里，看起来和 `PUT /github` 同级；按撞击面排，
+     它们前面没有任何东西。
+140. **两个引擎各自都对、合起来错的那类 bug，只有对拍能抓（S58，D298）**：generator 与插件注入
+     的次序不是任何一侧的 bug——Go 的次序是 hook 注册序的产物，Rust 的两次调用各自正确。
+     差的是一个**组合关系**。单测能做到的是把组合写成断言（`credit < plugin`），
+     做不到的是“想到要断这条”——那是 `build-cmp.ps1` 的 9 个文件差异指过来的。
+141. **`serve` 差 5 个 flag、`run` 差 11 个，两边不是同一类差异（S58 量出）**：
+     `serve` 的 `--impl`/`--rust-bin` 是**迁移期外壳**，删 Go 时必须消失，不是待补项；
+     `--cache`/`--cache-query`/`--pprof` 是待定（§7-128）。
+     `run` 的 11 条不同：Rust 的 `run` 是“固定预设 + `--no-open`”，Go 的把 serve 全部 flag 摊开。
+     **行为等价**（都开 drafts/admin/watch/live-reload/write），但**命令面不等**：Go 能写
+     `kite run --watch=false`，Rust 只能 `kite run`。这是可以补的，不是设计分歧，但补之前要先定
+     “`run` 到底是预设还是全旗标”。
+142. **19 条 501 里，前四条是一整层使用面（S58）**：`GET /themes`、`GET /plugins`
+     （studio 两个**可见页面**）、`PUT /github`（Connect GitHub）、`POST /export`（导出）。
+     前四条都在**读路径**上、都是一段 JSON、都没有新依赖，与“还要接 WASM”不是同一类工作。
+     排在它们后面的才是 `theme add`/`verify`（要接索引与 `kite.lock`）与 12 条 CLI。
+     **判据是“用户会不会撞到”，不是“模块搬完没”——按模块排会把可见页面放在边角位置。**
+143. **`api-cover.ps1` 的 66 条是路由表，不是实现表（S58）**：Rust 的 `ROUTES` 与 Go 逐条相同，
+     但只有 47 条有 handler。未搬的 handler 自己说 `501 not ported yet: METHOD /api/v1/path`——
+     **诚实地说不行**是正确形状，因为它让“搬没搬”成为一个可测的布尔量，而不是读代码。
+     反例：若未搬的路由直接回 404，这 19 条就会被当成“路由不存在”而不是“还没做”。
+144. **loopback 上根本没有 setup 流程，探针站必须从环境变量拿账户（S58）**：`POST /setup` 在
+     `--admin` + loopback 下两侧都回 `409 already_set_up`——因为 `setup.New` 只在“studio 从外部
+     可达且无密码”时才建（`internal/serve/server.go` L221）。这不是版本差，是设计：
+     “把服务器给一个账户才能从外部可达”在那个窗口里是唯一的事。
+     所以 API 探针要登录就必须给 `KITE_ADMIN_USER`/`KITE_ADMIN_PASSWORD`，不能指望 setup 表单。
+     **一个在测试里看着像版本差的东西，可能是一个让人在设计上就不该走的路。**
+145. **`help` 在 Go 是一条命令，在 clap 里不是（S58 对比时发现）**：`kite help` 在 Go 里 exit 0、
+     打印完整帮助；Rust 报 `error: unrecognized subcommand 'help'`、exit 2。所以“顶层命令
+     21 vs 9”里那 12 条包含了 `help`——它与 §7-96 是同一类（入口形状不同）。
+     既然 help/usage 文本不算约定（用户已裁），`help` 也不应该算必须逐字节对齐的命令；
+     但**“21 条都试过”这件事要写清楚**，否则 21 这个数字会被读成“Rust 真撑不住 12 条”。
