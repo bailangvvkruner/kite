@@ -70,6 +70,9 @@ pub struct Site {
     /// describes the site until then, and a deploy that needs to know when to
     /// run again is told this rather than looking for itself.
     next_due: Option<i64>,
+    /// The enabled plugins' injections, in the order `plugins.enabled` names
+    /// them: the order they are written into a page.
+    injectors: Vec<crate::render::inject::Injector>,
 }
 
 /// A page a path names.
@@ -579,6 +582,37 @@ impl Site {
         let taxonomies = types::taxonomy_names(&kinds);
         let routes = routes(&pages, &kinds, &taxonomies, &config);
 
+        // The plugins, read after the site so that an injection can be told
+        // what the site is. A plugin that cannot be read is a problem for the
+        // build to say: a switch left on with nothing behind it is the one
+        // thing worse than a switch left off.
+        let mut injectors = Vec::new();
+        let links = crate::url::Resolver::new(&config, &kinds);
+        let info = crate::render::inject::SiteInfo {
+            title: &config.site.title,
+            description: &config.site.description,
+            base_url: &config.site.base_url,
+            language: &config.site.language,
+        };
+        for id in &config.plugins.enabled {
+            let settings: BTreeMap<String, serde_json::Value> = config
+                .plugins
+                .settings
+                .get(id)
+                .map(|one| {
+                    one.iter()
+                        .map(|(key, value)| (key.clone(), crate::render::inject::json_of(value)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match crate::render::inject::Injector::new(root, id, &settings, &info, &links) {
+                Ok(Some(one)) => injectors.push(one),
+                Ok(None) => {}
+                Err(why) => problems.push(why),
+            }
+        }
+        problems.sort();
+
         Ok(Site {
             root: root.to_path_buf(),
             config,
@@ -597,6 +631,7 @@ impl Site {
             taxonomies,
             next_due,
             problems,
+            injectors,
         })
     }
 
@@ -623,7 +658,7 @@ impl Site {
     /// The path is the file's own name because that is the address the page is
     /// published at: what a host serves for whatever the site does not answer.
     pub(crate) fn drawn_404(&self) -> String {
-        generated(self.not_found("/404.html"))
+        generated(self.not_found_injected("/404.html", "/404.html"))
     }
 
     /// The directory the project was read from.
@@ -820,7 +855,7 @@ impl Site {
         let Some(route) = self.routes.get(self.key(path)) else {
             return Answer {
                 found: false,
-                html: generated(self.not_found(path)),
+                html: generated(self.not_found_injected(path, path)),
             };
         };
         let html = match route {
@@ -837,12 +872,110 @@ impl Site {
         match html {
             Ok(html) => Answer {
                 found: true,
-                html: generated(html),
+                html: match self.injected(html, route, path) {
+                    Ok(html) => generated(html),
+                    // A plugin whose template will not draw is a reason not to
+                    // publish the page at all: a page with half its code in it
+                    // is neither the page the theme drew nor the one the
+                    // plugin meant.
+                    Err(_err) => generated(self.not_found_injected(path, path)),
+                },
             },
             Err(_err) => Answer {
                 found: false,
-                html: generated(self.not_found(path)),
+                html: generated(self.not_found_injected(path, path)),
             },
+        }
+    }
+
+    /// The site's own page for a path it does not have, with the plugins that
+    /// cover a page it does not have in it.
+    ///
+    /// A plugin is not told which page was missing -- there is no page -- but
+    /// it is told that it is drawing one, which is what `pages: [notFound]`
+    /// asks about.
+    fn not_found_injected(&self, path: &str, url: &str) -> String {
+        let html = self.not_found(path);
+        if self.injectors.is_empty() {
+            return html;
+        }
+        let info = crate::render::inject::PageInfo {
+            url,
+            permalink: self.absolute(url),
+            kind: "notFound",
+            title: "",
+            id: "",
+            type_: "",
+            params: BTreeMap::new(),
+            published_at: None,
+        };
+        let mut html = html;
+        for injector in &self.injectors {
+            match injector.apply(html.clone(), &info) {
+                Ok(one) => html = one,
+                // A page it could not draw is the page the theme drew: a
+                // missing page with half its code in it is worse than one
+                // with none.
+                Err(_err) => return html,
+            }
+        }
+        html
+    }
+
+    /// A page with every enabled plugin's code in it.
+    ///
+    /// The page is told what it is -- home, single, a listing -- and what it is
+    /// a page of, which is what a plugin's own conditions are read against.
+    /// Nothing is done to a page when no plugin is enabled, so the cost of the
+    /// feature is paid only by a site that asked for it.
+    fn injected(&self, html: String, route: &Route, path: &str) -> Result<String, String> {
+        if self.injectors.is_empty() {
+            return Ok(html);
+        }
+        let (kind, item) = match route {
+            Route::Home { .. } => ("home", None),
+            Route::List { .. } => ("list", None),
+            Route::Taxonomy { .. } => ("taxonomy", None),
+            Route::Term { .. } => ("term", None),
+            Route::Single(at) => ("single", Some(*at)),
+        };
+        let (url, title, id, type_, params, published_at) = match item {
+            Some(at) => {
+                let page = &self.pages[at];
+                (
+                    page.url.as_str(),
+                    page.item.title.as_str(),
+                    page.item.id.as_str(),
+                    page.item.kind.as_str(),
+                    crate::render::inject::params_of(&page.item),
+                    page.item.published_at,
+                )
+            }
+            None => (path, "", "", "", BTreeMap::new(), None),
+        };
+        let info = crate::render::inject::PageInfo {
+            url,
+            permalink: self.absolute(url),
+            kind,
+            title,
+            id,
+            type_,
+            params,
+            published_at,
+        };
+        let mut html = html;
+        for injector in &self.injectors {
+            html = injector.apply(html, &info)?;
+        }
+        Ok(html)
+    }
+
+    /// A path on the site as an address a browser can be given from anywhere.
+    fn absolute(&self, url: &str) -> String {
+        let base = self.config.site.base_url.trim_end_matches('/');
+        match base.is_empty() {
+            true => url.to_owned(),
+            false => format!("{base}{url}"),
         }
     }
 

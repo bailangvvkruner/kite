@@ -15,6 +15,7 @@
 //! and its module. A plugin is refused for those when it is *loaded*, which is
 //! when its code is about to run.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -28,11 +29,29 @@ pub const MANIFEST: &str = "plugin.yaml";
 /// The plugin contract this build implements.
 pub const API_VERSION: &str = "kite/plugin/v1";
 
-/// One piece of code a plugin puts on pages.
+/// The kinds of page an injection can be limited to, in Go's order: the list
+/// is printed in an error, so the order is part of the sentence.
+pub const PAGE_KINDS: [&str; 6] = ["home", "single", "list", "taxonomy", "term", "notFound"];
+
+/// One `inject` entry of a `plugin.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Injection {
-    /// The template, given the settings and the page.
+    /// Where the code goes: `head`, before `</head>`, or `body`, before
+    /// `</body>`.
+    pub at: String,
+    /// Limits it to kinds of page, such as `single`; empty is every page.
+    pub pages: Vec<String>,
+    /// Limits it to the pages of these content kinds, such as `post`.
+    pub kinds: Vec<String>,
+    /// Limits it to settings holding these values, as `{provider: giscus}`. A
+    /// list stands for any of its values.
+    pub when: BTreeMap<String, serde_json::Value>,
+    /// Leaves out the pages whose front matter holds these values, as
+    /// `{comments: false}` for a post that turns its comments off. A list
+    /// stands for any of its values, and `false` is also written `no` or `off`.
+    pub skip: BTreeMap<String, serde_json::Value>,
+    /// The template, given the settings, the site and the page.
     pub html: String,
 }
 
@@ -95,24 +114,74 @@ impl Manifest {
 /// checks a plugin it loads: it has to say what it is, be written to this
 /// build's contract, and do something.
 pub fn check(text: &str) -> Result<Manifest, String> {
-    let manifest: Manifest = serde_yaml::from_str(text).map_err(|err| err.to_string())?;
+    let manifest = parse(text)?;
+    validate(&manifest)?;
+    Ok(manifest)
+}
+
+/// Reads the descriptor and checks nothing about it.
+pub fn parse(text: &str) -> Result<Manifest, String> {
+    serde_yaml::from_str(text).map_err(|err| err.to_string())
+}
+
+/// Reads a plugin the way a site finds one: by the name of its directory.
+///
+/// The manifest names the plugin as well, and a manifest naming another would be
+/// installed under one name and configured under another, so the two have to
+/// agree. The errors are the sentences Go's `plugin.Open` uses, because this is
+/// what `plugin list` prints in its `problem` column.
+pub fn open(root: &Path, id: &str) -> Result<Manifest, String> {
+    if !crate::kind::valid_plugin_id(id) {
+        return Err(format!("plugin: {id:?} is not a plugin id"));
+    }
+    let dir = root.join(DIR).join(id);
+    if !dir.is_dir() {
+        return Err(format!("plugin {id} is not installed in {DIR}"));
+    }
+    let text = std::fs::read_to_string(dir.join(MANIFEST))
+        .map_err(|err| format!("plugin: read {MANIFEST}: {err}"))?;
+    let manifest = parse(&text).map_err(|err| format!("plugin: parse {MANIFEST}: {err}"))?;
+    validate(&manifest)?;
+    if manifest.id != id {
+        // The names are the other way round from how they read: Go names the
+        // manifest's id first and the directory second, which is what a site
+        // has to reconcile when the two disagree.
+        return Err(format!(
+            "plugin {}: its directory is called {id}; the two have to match",
+            manifest.id
+        ));
+    }
+    if !manifest.hooks.is_empty() {
+        // Go compiles the module here. This build runs no hooks at all, so a
+        // plugin that declares one cannot be run by it, and saying that now is
+        // better than enabling it and having nothing happen at build time.
+        return Err(format!(
+            "plugin {id} declares hooks, which this build does not run"
+        ));
+    }
+    Ok(manifest)
+}
+
+/// The rules a plugin's descriptor has to keep, in the words Go's
+/// `Manifest.Validate` uses.
+fn validate(manifest: &Manifest) -> Result<(), String> {
     let id = manifest.id.as_str();
     if id.is_empty() {
         return Err(format!("plugin: id is required in {MANIFEST}"));
     }
     if !crate::kind::valid_plugin_id(id) {
         return Err(format!(
-            "plugin: {MANIFEST}: id {id:?} is not lowercase words joined by -"
+            "plugin: id {id:?} is not lowercase words joined by -"
         ));
     }
-    if manifest.name.trim().is_empty() {
-        return Err(format!("plugin {id}: name is required in {MANIFEST}"));
+    if manifest.name.is_empty() {
+        return Err(format!("plugin {id}: name is required"));
     }
-    if manifest.version.trim().is_empty() {
-        return Err(format!("plugin {id}: version is required in {MANIFEST}"));
+    if manifest.version.is_empty() {
+        return Err(format!("plugin {id}: version is required"));
     }
     if manifest.api_version.is_empty() {
-        return Err(format!("plugin {id}: apiVersion is required in {MANIFEST}"));
+        return Err(format!("plugin {id}: apiVersion is required"));
     }
     if manifest.api_version != API_VERSION {
         return Err(format!(
@@ -122,16 +191,40 @@ pub fn check(text: &str) -> Result<Manifest, String> {
     }
     if manifest.inject.is_empty() && manifest.hooks.is_empty() {
         return Err(format!(
-            "plugin {id} does nothing: it injects no code and runs no hooks"
+            "plugin {id} neither injects anything nor declares a hook"
         ));
     }
-    if manifest.inject.iter().any(|one| one.html.trim().is_empty()) {
-        return Err(format!(
-            "plugin {id} injects a piece of code with nothing in it"
-        ));
+    for (at, injection) in manifest.inject.iter().enumerate() {
+        // The ordinal is one-based, as Go counts it in the sentence.
+        let where_ = format!("plugin {id}: inject {}", at + 1);
+        if injection.at != "head" && injection.at != "body" {
+            return Err(format!(
+                "{where_}: at is {:?}, want head or body",
+                injection.at
+            ));
+        }
+        if injection.html.trim().is_empty() {
+            return Err(format!("{where_}: html is empty"));
+        }
+        for kind in &injection.pages {
+            if !PAGE_KINDS.contains(&kind.as_str()) {
+                return Err(format!(
+                    "{where_}: {kind:?} is not a kind of page (want {})",
+                    PAGE_KINDS.join(", ")
+                ));
+            }
+        }
+        // A rule conditioned on a setting the plugin does not declare is one
+        // that can never fire, which a person cannot see from the manifest.
+        // Go checks it against the descriptor's settings form; this build has
+        // no form for a plugin, so only the shape of the map is checked.
+        for key in injection.when.keys() {
+            if key.is_empty() {
+                return Err(format!("{where_}: when names an empty setting"));
+            }
+        }
     }
-    crate::requires::requires("plugin", id, &manifest.requires, kite_core::VERSION)?;
-    Ok(manifest)
+    crate::requires::requires("plugin", id, &manifest.requires, kite_core::VERSION)
 }
 
 /// Reads a plugin's descriptor from its directory, without checking it.
@@ -234,7 +327,9 @@ mod tests {
     fn the_sites_a_plugin_loads_from_are_read_from_its_own_code() {
         let manifest = Manifest {
             inject: vec![Injection {
+                at: "head".to_owned(),
                 html: "<script src=\"https://giscus.app/client.js\"></script>".to_owned(),
+                ..Injection::default()
             }],
             ..Manifest::default()
         };
@@ -244,6 +339,57 @@ mod tests {
         declared.hosts = vec!["unpkg.com".to_owned(), "giscus.app".to_owned()];
         assert_eq!(declared.hosts(), vec!["giscus.app", "unpkg.com"]);
         assert_eq!(declared.grant().inject, 1);
+    }
+
+    #[test]
+    fn an_injection_that_does_not_say_where_it_goes_is_refused() {
+        let mut manifest = Manifest {
+            id: "probe".to_owned(),
+            name: "Probe".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: API_VERSION.to_owned(),
+            ..Manifest::default()
+        };
+        manifest.inject = vec![Injection {
+            html: "<meta>".to_owned(),
+            ..Injection::default()
+        }];
+        // A missing `at` is the empty string, which is the sentence Go prints.
+        assert_eq!(
+            validate(&manifest),
+            Err("plugin probe: inject 1: at is \"\", want head or body".to_owned())
+        );
+        manifest.inject[0].at = "middle".to_owned();
+        assert_eq!(
+            validate(&manifest),
+            Err("plugin probe: inject 1: at is \"middle\", want head or body".to_owned())
+        );
+        manifest.inject[0].at = "body".to_owned();
+        assert_eq!(validate(&manifest), Ok(()));
+    }
+
+    #[test]
+    fn an_injection_naming_a_page_that_is_not_one_is_refused() {
+        let manifest = Manifest {
+            id: "probe".to_owned(),
+            name: "Probe".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: API_VERSION.to_owned(),
+            inject: vec![Injection {
+                at: "head".to_owned(),
+                pages: vec!["single".to_owned(), "post".to_owned()],
+                html: "<meta>".to_owned(),
+                ..Injection::default()
+            }],
+            ..Manifest::default()
+        };
+        assert_eq!(
+            validate(&manifest),
+            Err(
+                "plugin probe: inject 1: \"post\" is not a kind of page (want home, single, list, taxonomy, term, notFound)"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]

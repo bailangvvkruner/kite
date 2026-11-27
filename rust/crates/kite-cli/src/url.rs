@@ -49,6 +49,10 @@ impl Style {
 }
 
 /// Builds the site's links.
+///
+/// It is cloned into a plugin's injector so that a template's `asset` function
+/// can answer without borrowing the site for as long as the site is alive.
+#[derive(Debug, Clone)]
 pub struct Resolver {
     /// The base URL's path without its trailing slash: empty for a site at the
     /// root of its host, `/blog` for one under a path.

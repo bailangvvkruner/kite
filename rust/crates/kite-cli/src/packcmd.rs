@@ -69,6 +69,19 @@ pub enum ThemeCmd {
 
     /// List the themes a site can use and which one it uses
     List,
+
+    /// Build the site with an installed theme
+    Use(ThemeName),
+
+    /// Delete an installed theme that is not in use
+    Remove(ThemeName),
+}
+
+/// A command that names one theme.
+#[derive(Debug, Args)]
+pub struct ThemeName {
+    /// The name of the theme, as it is spelled in themes/
+    pub name: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -78,6 +91,15 @@ pub enum PluginCmd {
 
     /// Pack a plugin as the zip archive a release carries
     Pack(Pack),
+
+    /// List the plugins in plugins/ and which are enabled
+    List,
+
+    /// Run a plugin, after the ones already enabled
+    Enable(ThemeName),
+
+    /// Stop running a plugin
+    Disable(ThemeName),
 }
 
 #[derive(Debug, Args)]
@@ -115,6 +137,14 @@ pub fn run_theme(cmd: ThemeCmd, json: bool) -> std::process::ExitCode {
             Ok(code) => code,
             Err(err) => fail(format!("{err:#}")),
         },
+        ThemeCmd::Use(one) => match crate::themecmd::run_use(&one.name) {
+            Ok(code) => code,
+            Err(err) => fail(format!("{err:#}")),
+        },
+        ThemeCmd::Remove(one) => match crate::themecmd::run_remove(&one.name) {
+            Ok(code) => code,
+            Err(err) => fail(format!("{err:#}")),
+        },
     }
 }
 
@@ -122,6 +152,18 @@ pub fn run_plugin(cmd: PluginCmd, json: bool) -> std::process::ExitCode {
     match cmd {
         PluginCmd::New(one) => new(PLUGIN, &one, json),
         PluginCmd::Pack(one) => pack(PLUGIN, &one, json),
+        PluginCmd::List => match crate::plugincmd::run_list(json) {
+            Ok(code) => code,
+            Err(err) => fail(format!("{err:#}")),
+        },
+        PluginCmd::Enable(one) => match crate::plugincmd::run_switch(&one.name, true) {
+            Ok(code) => code,
+            Err(err) => fail(format!("{err:#}")),
+        },
+        PluginCmd::Disable(one) => match crate::plugincmd::run_switch(&one.name, false) {
+            Ok(code) => code,
+            Err(err) => fail(format!("{err:#}")),
+        },
     }
 }
 

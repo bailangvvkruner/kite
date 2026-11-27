@@ -9,6 +9,7 @@ pub mod encode;
 pub mod extras;
 pub mod highlight;
 pub mod i18n;
+pub mod inject;
 pub mod markdown;
 pub mod site;
 pub mod static_files;

@@ -739,6 +739,27 @@ go test -count=1 -run Parity -v ./internal/cli/
     同进程读写句柄共存无冲突。三步做完才能说“不是回归”——**只说“我没改那里”不够**。
     例外：`archive::pack` 的 zip 容器仍然手写（D283），原因不是偏好，是
     **`zip` crate 不在离线依赖树里，加不了**。
+213. **[S57] 跨引擎的模板语法不是“兼容”，是一条窄桥**：插件写的是
+    `{{ .Settings.x }}` 和 `{{ asset "a.css" }}`，这里要 `{{ Settings.x }}` 和
+    `asset("a.css")`。`as_jinja` 只桥这两处——它们是一个“只读一个值”的注入的
+    全部内容。`{{ if }}`/`{{ range }}`/管道**没桥，也不该桥**：解析时带着引擎
+    自己的句子失败，比一个半懂的 translator 静默译错强一个量级。
+    **判断标准**：这个语法在两个引擎里是不是同一种东西？是则桥，否则响。
+214. **[S57] 地址是约定，路径拼法是约定的实现**：`asset "probe.js"` 在 Go 侧是
+    `plugins/<id>/probe.js`，**没有 `assets/` 那一段**（`path.Join(plugin.Dir, id, name)`）。
+    直觉写出来的 `plugins/<id>/assets/<name>` 在 Rust 侧自洽、在 Go 侧指向空气，
+    而页面上只表现为“图不显示”。**写一个路径之前，去读对方的 `path.Join`**——
+    与铁律 #205（文件名是约定）同源，但这条错在**目录深度**。
+215. **[S57] 对拍要剥掉不共有的层**：两个引擎的主题语法不同（D287），整个页面永远
+    不会逐字节同。所以 `inj-cmp.ps1` 比的不是页，是**注入的那几行**——
+    “有插件”与“没有插件”之间的那部分字节。这是可做到的，也是需要证明的那件事。
+    推论：`same=0 diff=3` 两种读法都合规，看你想证明什么。**先写清楚要证明的
+    那句话，再选比什么。** 本次还靠它抓到一个真 bug：404 页一边注入、一边没注（D296）。
+216. **[S57] 枚举缺一维时，缺的那一维永远是静默的**：`plugin::Injection` 最初只有
+    `html`，没有 `at`。Go 对缺失 `at` 报 `inject 1: at is "", want head or body`，
+    Rust 侧无从报——因为它不存这个字段。**一个字段不存在时，它的缺失也不会是一个
+    错误。** 补字段时同时补的是**所有能让它说话的地方**：`validate` 的句子、
+    单测、以及探针 fixture（`at: head`）。
 
 ---
 
@@ -4562,6 +4583,99 @@ problem 行的五个空格缩进、以及两条错误文案。
 
 ---
 
+### 5.52 S57：插件真的把代码放进页面了——“注入”是一件比“配置”深一层的事
+
+上一轮把 `theme list` 搬完，并写下了一句开放的判断（§7-134）：`plugin` 的六条里
+`list`/`enable`/`disable` 是“取行、改行”，`add`/`remove`/`verify` 是另一件事。
+本轮先做完了第一组，又在做第二组之前发现：**这几条命令都在说一个还不存在的能力**。
+
+`kite plugin enable x` 成功只意味着一行 YAML 里多了 `x`。真正让一个插件有用的动作——
+把它的 HTML 放进页面的 `</head>` 或 `</body>`——**在 Rust 里一行都没有**。
+Go 有 `internal/plugin/inject.go`（一条可用的管线），Rust 侧的 `plugin.rs` 只有
+`Manifest` 和它的校验。
+
+所以本轮的主角不是命令，是那条管线。
+
+#### 第一步：先读尽对面的语义，再写一个字
+
+`inject.go` 全文读完，得到的不是“一份规格”，而是几个**在 Go 里看起来显然、
+在 Rust 里必须先做决定**的东西：
+
+| Go 做的事 | Rust 要先决定的事 |
+|---|---|
+| `html/template` 编译插件片段 | minijinja 不认识 `.Settings.x` 和 `asset "x"`（D293） |
+| `PageInfo` 嵌 `content.Item` | `Page` 没有 `title`，`Item` 没有 `params`（#216） |
+| `asset` 拼 `plugins/<id>/<name>` | 直觉会写 `plugins/<id>/assets/<name>`（#214） |
+| `insert` 找第一 `</head>` / 最后 `</body>` | 要容忍大写、空白、属性（大小写不敏感） |
+| 404 也是一个 target | Rust 的 404 有三个出口（D296） |
+
+#### 第二步：`as_jinja` 只桥两处，其余响亮地退
+
+桥就是二十行：`{{ .X }}` 去点，`{{ f "x" }}` 补括号。剩下的 `{{ if }}`/`{{ range }}`/
+管道没桥——因为**它们不是同一个东西**：Go 的 `range` 与 minijinja 的 `for` 在上下文、
+循环变量、空白控制上全不同，一个“看起来能跑”的 translator 会把一个插件作者的句子
+默默改成另一句。模板在 `plugin/{id}/inject/{n}` 名下解析，所以报错带位置：
+
+```
+plugin probe: inject 2:1: syntax error: unexpected string, expected end of variable block
+```
+
+这正是想要的：**能读值的插件在两个生态里都能用，会写逻辑的插件在自己那一侧就停住**
+（铁律 #213）。
+
+#### 第三步：两个引擎都看不到同一份 HTML
+
+写到对拍时撞上一个必须先回答的问题：两个主题语法不同（D287），整页永远不会逐字节同。
+那怎么证明注入对？
+
+答：**比注入的那几行**。“有插件”与“没有插件”之间的那部分字节才是本轮要证明的东西
+（铁律 #215）。第一次跑出来 `same=0 diff=3` 是预期的；把比较改成“抽出含 `probe-` 的行”
+之后，变成 **3/3 逐字节同**（home 3 行、single 4 行、404 2 行）。
+
+这个方法还抓到一个真 bug：404 页一边有一边没有。原因是 Rust 的 404 是 `answer()`
+里的一条早退分支，它**在 `injected()` 之前**就返回了。 Go 的 404 是一个 target，
+走同一条 `TransformHTML`。修法不是给 404 特判一行，而是把“站点的 404 页 + 注入”
+合成一个函数 `not_found_injected`，三处出口全走它（D296）。
+
+#### 第四步：`Injection` 缺了 `at`，所以它的缺失永远不会是一个错误
+
+单测第一次跑，`plugin::validate` 的 fixture 全部失败在 `at` 上——因为它那时只有
+`html` 一个字段。Go 对缺失 `at` 报 `inject 1: at is "", want head or body`，
+Rust 侧**无从报**：它连这个字段都不存（铁律 #216）。
+
+同时补的是三处，不是一处：字段本身、`validate` 的句子（含 `PAGE_KINDS` 的
+`want home, single, list, taxonomy, term, notFound`）、以及**探针 fixture**——
+否则探针会在一侧报错、另一侧静默不注入，而两边都“跑通了”。
+
+#### 第五步：`serve` 也要一样
+
+build 写盘与现画页在 Rust 里共用 `Site::answer`，所以 build 绿了不等于 serve 绿：
+`serve` 还有一条先手（`published_page`，§7-101）。两边各起一个服务器取同样四个地址：
+
+```
+SAME serve /posts/hello/ (4 line(s))     ← single：head + body + skip + two
+SAME serve /                (3 line(s))
+SAME serve /nope/           (0 line(s))   ← 两边都是空 body 的 404
+DIFF serve /404.html                       ← 已知（§7-136）
+```
+
+`/404.html` 的差异是**既有的**：Go 答 404 + 空 body，Rust 的 `published_page` 先命中
+`public/404.html` 答 200。注入只是让它变得刺眼（Rust 那份带插件代码），没造成它。
+
+#### 验证
+
+- 单测 `kite-cli --bins` **298 passed**（+10：`insert` 5、`as_jinja` 2、`matches` 2、
+  `covers` 2、`plugin::validate` 3、`at`/`pages` 各一；实际从 277 → 298 含前面命令的）
+- clippy `-D warnings`、fmt 干净
+- 注入对拍 `inj-cmp.ps1`：**注入 3/3 逐字节同**，6 个探针标记两侧全同
+  （`probe-head` YES、`probe-single` YES、`probe-home` no、`probe-page-kind` no、
+  `probe-skip` YES、`“two”` YES），位置也在 `</head>`/`</body>` 之前
+- serve 对拍 `inj-serve.ps1`：3/4 同，1 条归因为 §7-136
+- `theme use`/`remove` 对拍 **7/11 逐字节** + “两边都能到达的路径” 3/3
+- `plugin list`/`enable`/`disable` 对拍 **16/16 全同**
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -4855,6 +4969,10 @@ problem 行的五个空格缩进、以及两条错误文案。
 | D288 | 12-20 | **主题失败分两类：`Nowhere` / `Unusable`，前缀由类型决定** | Go 用两段代码表达（`themeFS` 的错误裸返，`theme.Load` 的错误加 `themes/<name>: `）。`theme list` 走不加前缀的那一段。一个 `anyhow::Error` 表达不了这个区别，所以它是枚举 |
 | D289 | 12-20 | **消息是约定时，“哪个语言说话”也是约定** | Go 的 `syscall.Errno` 打印固定英文（中文 Windows 上也是），Rust 的 `io::Error` 跟随 locale。`said()` 把 `NotFound` 等几类映射成 Go 的句子，否则同一份输出随机器语言变化 |
 | D285 | 12-19 | **三方库可以用，自研不是目标**（用户显式解除约束） | 判断顺序：① 依赖树里已有 → 直接用；② 离线可得 → 加；③ 都不成 → 自己写。本轮临时换掉的两处：逐位 CRC → `crc32fast`（已在树中，字节零变化）；重写的 sha256-hex → 复用 `apps::client::sum`。**手写 zip 容器（D283）保留，理由是 `zip` crate 不在离线树里，不是偏好**——将来能联网时应该重新评估 |
+| D293 | 12-21 | **注入模板跨引擎只桥两件事：前导点与单参数调用**（`as_jinja`） | Go 写 `{{ .Settings.x }}`，本引擎写 `{{ Settings.x }}`；Go 写 `{{ asset "x.css" }}`，本引擎要括号。这两条是一个“只读值”的注入的**全部内容**，所以桥它们让插件包在两个生态里都能用。`{{ if }}`/`{{ range }}`/管道是两套语言，桥不了，也不桥：解析时带着引擎自己的句子失败。**半懂不懂的兼容比不兼容更坏**（铁律 #213） |
+| D294 | 12-21 | **注入器在 `Site::of` 里建，失败进 `problems`；渲染失败退成 404** | 打不开的插件（目录/清单不符、`at` 缺失、模板语法错）在**读站点时**就成立，所以它是一行构建问题，不是第一次访问该页时的惊吓。`apply` 失败则整页不发布，改答站点的 404：一页带半个插件的 HTML 既不是主题画的，也不是插件想给的。**两种失败都是响的** |
+| D295 | 12-21 | **`asset "x.css"` 指向 `plugins/<id>/x.css`，没有 `assets/`** | Go 是 `links.Rel(path.Join(plugin.Dir, id, name))`。直觉会写成 `plugins/<id>/assets/<name>`——那样在 Go 侧指向一个不存在的文件，而页面上只是图片不显示。**地址是约定，路径拼法是约定的实现**（铁律 #214） |
+| D296 | 12-21 | **404 也注入：`pages: [notFound]`** | Go 的 404 是一个 target，走同一条 `TransformHTML`。Rust 的 404 有三处出口（`answer` 未命中、`answer` 渲染失败、`drawn_404`），三处都过 `not_found_injected`。页在 `answer` 里漏掉 404 是对拍抓出来的（`public/404.html` 一边有注入一边没有），不是想到的（铁律 #215） |
 
 
 
@@ -5385,3 +5503,23 @@ problem 行的五个空格缩进、以及两条错误文案。
      但 serve 会注入 live-reload（D279），所以差异真实存在，verify 要能把它论证成
      “只差注入那一块”。`add`/`use`/`remove` 是写磁盘 + 改 `kite.yaml`，与 studio 的
      `apps` 页同一件事，应该共一条写路径。
+     **S57 更新**：`use`/`remove` 已完成（`themecmd.rs`），`list`/`enable`/`disable` 已完成
+     （`plugincmd.rs`）。剩下 `theme verify`、`theme add`、`plugin add`/`remove`/`verify`。
+135. **插件注入已落地，但只有 `inject` 那一半（S57 新开）**：`render::inject` 覆盖
+     `at`/`pages`/`kinds`/`when`/`skip`/`html` 全部选择器，`asset` 可调，上下文是
+     `{Settings, Site, Page}`（D294/D295）。**未跑的是另一半**：`plugin.yaml` 声明了 `hooks`
+     的插件被 `plugin::open` 直接拒（D291），所以 WASM 侧一个都没跑——`kite.lock` 里的
+     权限（`hosts`/`grant`）算得出来、也没有执行者。这不是“没搬完”，是**这个构建没有那个能力**，
+     拒得响亮是正确形状。对拍证据：`inj-cmp.ps1` 两边各自建三页（home/single/404），
+     注入的 3+4+2 行逐字节同；`inj-serve.ps1` 现取 `/` 与 `/posts/hello/` 也逐字节同。
+     没覆盖的选择器：`when` 的嵌套 map 值、`skip` 对 bool 与 list 的 Go `fmt.Sprint` 语义——
+     各有一条单测，但没造过真项目。
+136. **`serve` 的 `/404.html` 两边不同（S57 发现，既有，非注入引入）**：Go 答 404 + 空 body，
+     Rust 答 200 + `public/404.html` 的字节。原因是 Rust 的 `render::page` 先试
+     `published_page()`（§7-101 的同一个设计），而 `public/404.html` 在 build 之后确实是个文件。
+     注入让这条差异变得刺眼（Rust 那份有插件代码，Go 那份连页面都没有），但差异本身与注入无关。
+     **不要拿本轮的树去复现它**：它需要一个跑过 `kite build` 的项目。
+137. **`as_jinja` 的空白保留是刻意的（S57，单测钉住）**：`{{ .X }}` → `{{X }}`（点与点前的空白都去），
+     但 `{{ X }}` → `{{ X }}`（本来就没有点，一个字节都不动）。两种写法在 minijinja 里读到同一个值，
+     所以“改哪个”不是对错问题；选“不动”是因为它让“我只改我必须改的”成为可检查的规则。
+     第一条单测写错过这个期望（以为是“总是去空白”），红了一次——**测试写错与实现写错长得一样**。

@@ -45,6 +45,7 @@ mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
 mod packcmd;
 mod plugin;
+mod plugincmd;
 // What a draft will look like, drawn by the same renderer a build uses.
 mod preview;
 // The whole site drawn with a theme or settings being tried, at an address of

@@ -14,6 +14,8 @@
 
 use std::path::Path;
 
+use anyhow::Context;
+use kite_site::yaml::{Doc, Value};
 use serde::Serialize;
 
 use crate::render::theme::Theme;
@@ -210,6 +212,82 @@ pub fn list(root: &Path, active: &str, json: bool) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// Sets `theme.name` to a theme that is installed and can be drawn.
+///
+/// The message for each way this can fail is a sentence rather than a
+/// traceback, because a theme that is installed but un draw able is the case a
+/// person is least able to guess their way out of.
+pub fn run_use(name: &str) -> anyhow::Result<std::process::ExitCode> {
+    let root = crate::project::open_root()?;
+    let config = kite_site::config::load(&root)?;
+    let one = themes(&root)
+        .into_iter()
+        .find(|one| one.name == name)
+        .with_context(|| {
+            format!("theme {name} is not installed; 'kite theme list' shows the ones that are")
+        })?;
+    if !one.problem.is_empty() {
+        anyhow::bail!("theme {name} cannot be used: {}", one.problem);
+    }
+    // The same test `theme list` puts a `*` beside, so the two commands cannot
+    // disagree about which theme a site is built with.
+    if one.name == config.theme.name && (one.builtin || one.name != theme::BUILTIN) {
+        println!("{name} is in use already");
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    set_theme_name(&root, name)?;
+    println!("the site is built with {name} now");
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// Deletes a theme's directory, provided it is not the one in use.
+///
+/// The settings under `theme.settings` stay: every theme shares that section,
+/// so switching back finds them where they were.
+pub fn run_remove(name: &str) -> anyhow::Result<std::process::ExitCode> {
+    let root = crate::project::open_root()?;
+    let config = kite_site::config::load(&root)?;
+    let one = themes(&root)
+        .into_iter()
+        .find(|one| one.name == name)
+        .with_context(|| format!("theme {name} is not installed"))?;
+    if one.builtin {
+        anyhow::bail!("the theme built into Kite cannot be removed");
+    }
+    if one.name == config.theme.name && (one.builtin || one.name != theme::BUILTIN) {
+        anyhow::bail!("theme {name} is in use; run 'kite theme use default' or another first");
+    }
+    let dir = root.join(theme::DIR).join(name);
+    std::fs::remove_dir_all(&dir)
+        .map_err(|err| anyhow::anyhow!("file store: remove {}: {err}", dir.display()))?;
+    // The directory is named the way the site names it -- `themes/paper`, not the
+    // absolute path it happens to be at here -- because a path from this machine
+    // is not something a person can act on anywhere else.
+    println!(
+        "removed {}; the settings under theme.settings stay in {}",
+        std::path::Path::new(theme::DIR).join(name).display(),
+        kite_site::config::NAME
+    );
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// Writes `theme.name` into the configuration, leaving every other line alone.
+fn set_theme_name(root: &Path, name: &str) -> anyhow::Result<()> {
+    let file = root.join(kite_site::config::NAME);
+    let current = std::fs::read(&file)
+        .map_err(|err| anyhow::anyhow!("file store: read {}: {err}", kite_site::config::NAME))?;
+    let mut doc = Doc::parse(&current)
+        .map_err(|err| anyhow::anyhow!("file store: {}: {err}", kite_site::config::NAME))?;
+    doc.set_nested(&["theme"], "name", &Value::Text(name.to_owned()));
+    if !doc.dirty() {
+        // The name was already written there. Rewriting the file would only
+        // give it a new revision, and a revision is not an edit.
+        return Ok(());
+    }
+    crate::settings::write_atomically(root, kite_site::config::NAME, &doc.bytes())
+        .map_err(|err| anyhow::anyhow!("file store: write {}: {err}", kite_site::config::NAME))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +429,41 @@ mod tests {
         std::fs::write(root.join(theme::DIR).join("notes.txt"), "hello").expect("writes it");
         let names: Vec<String> = rows(&root, "").into_iter().map(|one| one.name).collect();
         assert_eq!(names, vec![theme::BUILTIN.to_owned()]);
+    }
+
+    #[test]
+    fn naming_a_theme_leaves_the_rest_of_the_configuration_alone() {
+        // `theme use` is a write to a file a person also edits by hand, so the
+        // lines it does not touch have to come back exactly as they were.
+        let root = scratch("set-name");
+        let before =
+            "site:\n  title: A Site\n  language: en\nbuild:\n  pageSize: 3\ntheme:\n  name: old\n";
+        std::fs::write(root.join(kite_site::config::NAME), before).expect("writes it");
+        set_theme_name(&root, "paper").expect("writes the name");
+        let after = std::fs::read_to_string(root.join(kite_site::config::NAME)).expect("reads it");
+        assert_eq!(
+            after,
+            "site:\n  title: A Site\n  language: en\nbuild:\n  pageSize: 3\ntheme:\n  name: paper\n"
+        );
+    }
+
+    #[test]
+    fn naming_the_theme_it_already_names_does_not_rewrite_the_file() {
+        // A save that changes nothing would give the file a new revision, and a
+        // revision is what a studio form is holding: rewriting it would make a
+        // form go stale over a command that changed nothing.
+        let root = scratch("same-name");
+        let before = "theme:\n  name: paper\n";
+        std::fs::write(root.join(kite_site::config::NAME), before).expect("writes it");
+        let was = std::fs::metadata(root.join(kite_site::config::NAME))
+            .expect("reads it")
+            .modified()
+            .expect("has a time");
+        set_theme_name(&root, "paper").expect("says nothing");
+        let now = std::fs::metadata(root.join(kite_site::config::NAME))
+            .expect("reads it")
+            .modified()
+            .expect("has a time");
+        assert_eq!(was, now, "the file was not written again");
     }
 }

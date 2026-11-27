@@ -386,7 +386,7 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> anyhow::Re
 ///
 /// The set is small and fixed: the five that would end an attribute or a tag,
 /// and `+`, which Go escapes so that a query string survives an address bar.
-fn escaped(text: &str) -> String {
+pub(crate) fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {

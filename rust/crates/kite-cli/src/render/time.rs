@@ -29,6 +29,11 @@ pub fn year(at: &Instant) -> i32 {
     at.year()
 }
 
+/// A moment as Go writes one into JSON: RFC 3339, in UTC.
+pub fn rfc3339(unix: i64) -> String {
+    instant(unix).to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+}
+
 /// One of a page's dates, in every shape a theme asks for.
 #[derive(serde::Serialize)]
 pub struct Date {
