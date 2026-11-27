@@ -223,7 +223,7 @@ mod tests {
             &root,
             "one",
             &format!(
-                "id: one\nname: A Plugin\nversion: 1.0.0\napiVersion: {}\nhooks: [build]\n",
+                "id: one\nname: A Plugin\nversion: 1.0.0\napiVersion: {}\nhooks: [transform_html]\n",
                 plugin::API_VERSION
             ),
         );

@@ -294,6 +294,21 @@ fn installed_dir(root: &Path, name: &str) -> Result<Option<std::path::PathBuf>, 
             crate::theme::MANIFEST
         ))
     })?;
+    // The descriptor is checked here rather than when a page fails to draw: a
+    // theme whose settings a form cannot show is not a theme to build with, and
+    // the sentence saying which line is wrong is worth more before the build
+    // than during it. The checks and their wording are the Go side's, because
+    // this is what `theme list` and the studio print.
+    crate::theme::validate(&manifest).map_err(|err| Failure::Unusable(anyhow::anyhow!(err)))?;
+    // A theme written for a Kite it is not running on is refused rather than
+    // drawn and left to fail somewhere in a template.
+    crate::requires::requires(
+        "theme",
+        &manifest.name,
+        &manifest.requires,
+        kite_core::VERSION,
+    )
+    .map_err(|err| Failure::Unusable(anyhow::anyhow!(err)))?;
     if !manifest.supports_static() {
         return Err(Failure::Unusable(anyhow::anyhow!(
             "the theme says it cannot be built into a static site"

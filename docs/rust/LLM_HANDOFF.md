@@ -20,14 +20,16 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.53（S58）与 §7。
-> 一句话现状（S58 结束，2026-11-27）：**把“搬了多少”量成了数字**，并修掉了一个只有对拍能看见的错。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.54（S59）与 §7。
+> 一句话现状（S59 结束，2026-11-27）：**studio 的主题页与插件页答上了**——包括“它为什么不能用”那一列。
 > **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
 > 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
-> **API**：66 条路由里 **47 条真的作答、19 条 501**，作答的**状态码与 Go 零差异**（§7-142）。
-> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（修 S58 的次序 bug 之前是 7/9）。
+> **API**：66 条路由里 **52 条真的作答、14 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
+> **主题/插件的 JSON**：6 条路由 × 2 种语言 = 12 条，**8 条逐字节**；那 4 条差异全来自**一个 Go 模板主题**
+> （`paper`），换成 `default` 就是 12/12（§7-146、铁律 #218）。
+> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同。
 > **e2e 20/21**（唯一红 `github.spec.ts` = `PUT /github` 501，§7-119）。
-> 19 条 501 里最前面的是 studio 两个**可见页面**：`GET /themes`、`GET /plugins`。
+> 14 条 501 里最前面的是 `PUT /github`（Connect GitHub）与 `POST /export`（导出）。
 > 一句话现状（S55 结束，2026-12-19）：**从空文件夹到发布、再到打自己的主题和插件，一条 Rust 的路已经不缺环节**。
 > `--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
 > `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`/api/v1/openapi.json`（§7-82）、
@@ -56,11 +58,11 @@
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层；剩 `PUT /github`、`POST /site/pin`、`POST /export` |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）；剩 `PUT /github`、`POST /export`、`POST /site/pin` 与那 14 条里其余的写面 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
-| R7 CLI | **进行中** | 9 条命令；已搬的 flag 面全等，剩 12 条命令 + `theme`/`plugin` 的 add/remove/verify |
+| R7 CLI | **进行中** | 9 条命令；已搬的 flag 面全等，剩 12 条命令 + `theme`/`plugin` 的 add/verify |
 | R8–R9 | 未开始 | |
 
 ---
@@ -769,6 +771,16 @@ go test -count=1 -run Parity -v ./internal/cli/
     Rust 侧无从报——因为它不存这个字段。**一个字段不存在时，它的缺失也不会是一个
     错误。** 补字段时同时补的是**所有能让它说话的地方**：`validate` 的句子、
     单测、以及探针 fixture（`at: head`）。
+217. **[S59] 一条绿的 spec 不能替一个没写的 spec 说话**：`web/e2e/` 里没有任何 spec 碰
+     `/themes` 或 `/plugins`，所以 S58 那两页还在 501 时 e2e 依然是 20/21 绿。e2e 的覆盖面是
+     “被测过的那几条路”，不是“studio 能看见的所有页”。补位的是另一类判据：`api-cover.ps1`
+     （是不是 501）与 `theme-plugin-json-cmp.ps1`（两个引擎的同一份 JSON）。
+     **绿了一整套测试之后要问的是“它没盖住什么”，不是“还差什么没绿”。**（§7-150）
+218. **[S59] 差异要先归到一个对象上，再谈数量**：主题/插件的 12 条 JSON 对拍是 8 同 4 异，
+     而那 4 条全出自**同一个 Go 模板主题** `paper`——它在本引擎里 `problem` 非空、i18n 包不读，
+     于是 `screenshot` 空、`schema` 换成 `values`、标题回落到清单原文。换成 `default` 就是
+     **12/12**。同一把尺子量两次得出两个数，不是数字骗人，是**尺子换了对象**。
+     所以“8/12”这句话本身不完整，完整的是“8/12，异的那 4 条是一个已知不可画的比喻”。（§7-146）
 
 ---
 
@@ -814,6 +826,10 @@ rust/
       src/trash.rs           `DELETE /contents/{id}` 与 `POST …/restore`（同一个函数，D106）
       src/taxonomies.rs      `GET /taxonomies`：名字来自 registry、`terms` 是 distinct slug 的个数、URL 与词页同一套前缀
       src/content_types.rs   `GET /content-types`：注册表 + 主题 layouts + 站点自己的“未分类”词
+      src/themes.rs          `GET /themes`、`/themes/{name}`、`/themes/{name}/screenshot`：列表、详情（schema/values/stored/layouts）、字节与 ETag；坏主题照样占一行、带 `problem`（S59）
+      src/plugins.rs         `GET /plugins`、`/plugins/{id}`：装了哪些、开没开、注入在哪、为什么不能用（S59）
+      src/packs.rs           主题/插件的 `i18n/*.yaml`，给 studio 读的那一半：语言 → 去地区 → 同前缀按名字（D300/S59）
+      src/themecmd.rs        `kite theme list|use|remove`，与 `GET /themes` 共用 `themes::info`：命令行与 studio 不说两套话
       src/render/            站点渲染（S36）：`site`（页面形状与路由）/ `markdown`（comrak + 改写回 Go 的形态）/ `theme`（minijinja 环境 + Go 的转义表）/ `i18n`（词表合并）/ `time`（Go 布局）/ `highlight`（syntect → chroma 类名）
       themes/default/        内嵌默认主题：base/home/list/taxonomy/term/404 + `page/{single,links}.html` + partials + i18n/*.yaml + style.css（build.rs 生成文件表、include_str!）
       src/theme.rs           读一个主题的描述符（`theme.yaml`）：内嵌默认主题共用仓库那一份，别的不回落
@@ -4764,7 +4780,150 @@ Rust 写的是 `generated(injected(html))`——两个函数各自都对，合�
 - `inj-cmp.ps1` 与 `inj-serve.ps1` 仍 3/3、3/4（§7-136 不变）
 - e2e **20/21**（`github.spec.ts` 红，§7-119）
 
-完整报告（含复现命令）：`D:\aaa\tmp\RUST-VS-GO.md`。
+完整报告：`docs/rust/COMPARISON.md`（含复现命令）。
+
+---
+
+### 5.54 S59：studio 的主题页与插件页——两张表，以及“为什么它不能用”那一列
+
+S58 把覆盖面量成了数字，最前面那一行不是边角：`GET /themes` 与 `GET /plugins`
+是 studio 的两个**可见页面**（`useThemes.ts` / `usePlugins.ts`）。装上纯 Rust
+二进制，那两页是空的。本轮把它们答上——顺带答上了它们的三条详情路由
+（`GET /themes/{name}`、`GET /themes/{name}/screenshot`、`GET /plugins/{id}`）。
+
+这一轮的重点不是“多五条路由”，而是这三件事：
+
+| 问题 | 答在哪 |
+|---|---|
+| 列表写什么 | `themes.rs` / `plugins.rs`，字段与 `omitempty` 逐条对 Go 的 struct tag |
+| 一个不能用的主题/插件怎么出现 | **照样列出，带 `problem`**，不是漏掉 |
+| 这些话从哪来 | `packs.rs`：`i18n/*.yaml` 的 `theme.title`/`plugin.title`/`theme.settings.accent.label` |
+
+#### 第一步：字段不是“照着填”，是照 struct tag 填
+
+Go 的 `ThemeInfo` 有 12 个字段，8 个带 `omitempty`；`ThemeDetail` 在它上面
+嵌了 `Schema`/`Values`/`Stored`/`Layouts`，其中 `schema` 是 `omitempty`、
+`values`/`stored` 永远在。Rust 的 `wire::ThemeInfo` 逐一对应，包括：
+
+* `author` 是**结构体**而不是字符串（`ThemeAuthor{name,url}`，`url` 省略）；
+  Go 的 `Author{Name,URL}` 就是这么序列化的——一眼看上去像字符串的字段，
+  在 wire 上是一个对象。这条对插件同样成立（`PluginAuthor`）。
+* `builtin`/`active`/`enabled`/`injects` 四个 bool **不带** `omitempty`：
+  `false` 是一个答案（“不用这个”“没开”），不是一个空缺。
+* `stored` 永远是数组（可以是 `[]`），`values` 永远是对象（可以是 `{}`）——
+  因为 Go 里它们是 `[]string` / `map[string]any`，且没有 `omitempty`。
+* 有一个 Rust 自己踩到的细节：`schema` 在没有表单时**整个键不出现**，否则会写出
+  `"schema":[]`，而 Go 那边根本不写这个键。`ThemeDetail` 里 `schema` 是
+  `wire::Schema`（= `Vec<kite_site::schema::Field>`），空则整键跳过；`layouts` 是
+  `skip_serializing_if = "Vec::is_empty"`，与 Go 的 `omitempty` 对齐。
+
+两条单测把键序钉住（`a_theme_detail_writes_its_keys_in_the_go_sides_order`、
+`a_plugin_detail_writes_its_keys_in_the_go_sides_order`）：它们比的是
+**序列化出来的字符串**，不是字段存在与否。为什么这值得一条单测：JSON 的键序
+不是约定（对拍比的是格式化后按语义对齐的 JSON），但**同一份代码的两次输出
+必须一样**，而 `serde` 的 flatten 会悄悄改变顺序——测试是唯一能看见这件事的地方。
+
+#### 第二步：不能用的那个，仍然是列表里的一行
+
+`GET /themes` 与 `theme list` 用的是同一个 `themecmd::themes(root)`（两者都吃
+`Vec<Installed>`），所以命令行与 studio 不会给出两种答案。区别在 `themes::info`：
+它对每个主题都填 `problem`（`"this theme is written for Go's templates; …"` 这类），
+并把 `screenshot` 留空——**没有可服务的地址**。
+`GET /themes/{name}` 对同一个主题仍然答 200：名字、版本、作者都在，
+`schema` 不出现、`values` 是 `{}`。
+
+这是 D299 的理由：一个“因为坏了所以不在列表里”的主题，会让 owner 看到的是
+**目录存在但页面上没有**，而那是最难排查的形状。同理 `plugins::installed`
+对 `plugin::open` 失败的插件保留 `manifest`（`plugin::manifest(dir)` 只解析不校验），
+让那一行还能显示它的名字与版本。
+
+#### 第三步：`layout.for_type("")` —— 空 kind 不是“没有 kind”
+
+`GET /themes/{name}` 的 `layouts` 走的是 `content_types::layouts_for(layouts, "")`。
+Go 的 `layoutsFor` 里写的是 `if kind != "" && !l.ForType(kind) { continue }`：
+**空 kind 意味着“全部”**。Rust 原来是 `.filter(|l| l.for_type(kind))`，
+而 `for_type("")` 在 `types: [page]` 上是 `false`——所以带 `types` 的 layout
+（默认主题的 `links`，只给 `page` 用）在详情里**静默消失**。
+
+这是本轮唯一一个“写的时候完全看不出来”的 bug：`for_type` 自己的语义没错
+（“这一项能选它吗”），错的是调用点把 `""` 当成了一个 kind。修法是让
+`kind.is_empty()` 成为短路条件，并在 `content_types.rs` 的单测里补上这条。
+判据很直白：`GET /themes/default` 里 Go 有 `layouts: [{"name":"links",…}]`，
+Rust 没有——那是 155 个字节（`,"layouts":[{"name":"links",…}]`），bug 的形状有了尺寸。
+
+#### 第四步：i18n 包——一次读，两处用，但读法不同
+
+主题/插件的“另一种语言”有两个消费者，**文件相同、语义不同**：
+
+| 谁 | 读什么 | 层叠 |
+|---|---|---|
+| 渲染器（`render::i18n`，已有） | 页面上的词 | 语言 → 英语（缺就回落到英语） |
+| studio（`packs.rs`，本轮） | 描述里的词 | 只要这一种语言的包；没有就回答“没有” |
+
+`packs::pick` 的顺序是 Go 的：`zh-cn` → `zh` → 任何一个 `zh-` 开头的包（按名字）。
+第三种是 Go 的 `Pack` 在 `zh-CN` 找不到时退到 `zh-*` 的那一步；用 `BTreeMap`
+的遍历序兑现“按名字排序”，所以同一个请求两次不会得到两个答案。
+
+一个包**读不出来**（文件名不是语言、YAML 坏了）是**插件/主题不可用**，
+不是“没有翻译”：`plugin::open` 在这一步直接返回 Err，于是它在列表里带
+`problem`。这与 Go 的 `plugin.Open` 一致——Go 在那儿也读包。
+
+键的形状是点分：`theme.settings.accent.label`、`plugin.settings.word.label`。
+`packs::schema` 的规则只有一条：**section 是标题，不加深一层**；group 与
+repeat 才加 `fields.`。写错了的后果是“标题翻译了、标题底下的字段没翻译”，
+页面上看起来像“翻译了一半”，而实际是**少了一层前缀**。
+
+#### 第五步：主题截图，以及一个不模仿的 panic
+
+`GET /themes/{name}/screenshot` 走的是 `http.ServeContent` 的形状：字节、
+`ETag`（字节 sha256 的前 16 位十六进制）、`Cache-Control: no-cache`、
+`Accept-Ranges: bytes`、按扩展名的 `Content-Type`。对拍结果：23,220 字节、
+SHA256 相同、头部逐条相同。
+
+`GET /themes/broken/screenshot`（清单读不出来的主题）两侧**不同**，且这一次
+是 Go 的 bug：
+
+```
+go  000  http: panic serving …: runtime error: invalid memory address or nil pointer dereference
+rs  404  {"error":{"code":"not_found","message":"this theme has no screenshot"}}
+```
+
+`internal/api/themes.go:83`：`findTheme` 在主题坏掉时返回 `one.Theme == nil`，
+而 `handleThemeScreenshot` 只在 `if one.Theme != nil` 里取 `name`，
+之后的 `fs.ReadFile(one.Theme.Root, name)` 却是无条件解引用。Go 的标准库把
+panic 兜在一个连接里，所以客户端看到的只是连接断了（curl 的 `000`）。
+
+Rust 不模仿它。理由不是“我们更好”，而是**模仿一个 nil 解引用需要刻意写一个
+会 panic 的分支**——那是唯一一种“为了对拍去制造 bug”的写法。记在 §7-148。
+
+#### 量出来的数字
+
+| | S58 | 本轮 | 怎么来的 |
+|---|---|---|---|
+| API 作答 | 47 / 66 | **52 / 66** | `api-cover.ps1` |
+| 501 | 19 | **14** | 同上 |
+| 作答但状态码不同 | 0 | **0** | 同上（Go 的状态码逐条比） |
+| 主题/插件 JSON（6 路由 × 2 语言） | — | 8 逐字节 / 4 异 | `theme-plugin-json-cmp.ps1` |
+| 头部（列表/详情 × ETag） | — | 4/4 同 | `theme-hdr-cmp.ps1` |
+| build 两语料 | 14/14、9/9 | **14/14、9/9** | `build-cmp.ps1` |
+| e2e | 20/21 | **20/21** | 唯一红仍是 `github.spec.ts` |
+| 单测 `kite-cli --bins` | 299 | **319** | `cargo test -p kite-cli --bins` |
+
+那 4 条 JSON 差异**全部来自同一个对象**：`paper` 是一个 Go 模板主题。
+换成 `default` 主题，12 条就是 12/12（§7-133 早就写过“`problem` 是相对本引擎的”，
+本轮是它第一次落在 API 上）。**差异要先归到一个对象上，再谈数量**（铁律 #218）。
+
+#### 验证
+
+- `cargo test --workspace`：**496 条全绿**（319 + 3 + 2 + 28 + 144，另 13 条 `#[tokio::test]` 已计入 319）
+- clippy `--workspace --all-targets -- -D warnings` 干净；`cargo fmt --check` exit=0
+- `api-cover.ps1`：**52 作答 / 14 未搬 / 0 状态码差异**，`session: yes` 两侧
+- `theme-plugin-json-cmp.ps1`：8 same / 4 diff（同属 `paper` 一个主题）
+- `theme-hdr-cmp.ps1`：4/4 同（列表无 ETag，详情是配置修订号）
+- `shot-broken-cmp.ps1`：`/themes/broken` 200/200 同前缀；截图 Go 000（panic）/ Rust 404
+- `build-cmp.ps1`：`site1` **14/14**、`inj` **9/9**
+- `cmd-cmp.ps1`：4 same / 4 diff（`version` 的 `go` 值、`doctor` 的 `root`）
+- e2e：**20 passed / 1 failed**（`github.spec.ts`，`PUT /github` 仍 501）
 
 ---
 
@@ -5067,6 +5226,10 @@ Rust 写的是 `generated(injected(html))`——两个函数各自都对，合�
 | D296 | 12-21 | **404 也注入：`pages: [notFound]`** | Go 的 404 是一个 target，走同一条 `TransformHTML`。Rust 的 404 有三处出口（`answer` 未命中、`answer` 渲染失败、`drawn_404`），三处都过 `not_found_injected`。页在 `answer` 里漏掉 404 是对拍抓出来的（`public/404.html` 一边有注入一边没有），不是想到的（铁律 #215） |
 | D297 | 11-27 | **“搬了多少”要能跑出来，不能写成句子** | 三条判据各自可执行：命令看 `--help` 的行、API 看是不是 501（未搬的 handler 自己会说）、字节看两棵树的 SHA256。第二轮 `api-cover` 抓到 19 条 501，其中 `GET /themes`/`GET /plugins` 是两个**可见页面**不是边角；“还剩 ~17 条命令”这种句子以前掩盖了这件事 |
 | D298 | 11-27 | **`generated` 在插件注入之前施加（次序是字节，不是风格）** | Go 的次序是 hook 注册序的产物：`builtin.Register` 用 `DefaultPriority`(100)，插件注入用 `101+i`，总线按 `(priority, order)` 稳排 → credit 永远先写。Rust 原来 `generated(injected(…))`，两边各自都对、合起来错。修法是把它写成 `injected(generated(…), …)` 并在 `not_found_injected` 里同样次序，单测断言“谁在前”而不只是“有两行”（铁律 #215/#216） |
+| D299 | 11-27 | **一个用不了的主题/插件照样进列表，带 `problem` 一列** | 从列表里消失，owner 看到的是“目录在、页面上没有”——最难排查的形状。`themes::info` 与 `theme list` 共用一个函数，所以命令行与 studio 不会给出两种答案；坏主题的 `screenshot` 留空表示“没有可服务的地址”，不是“没截过图”（§7-146） |
+| D300 | 11-27 | **studio 的 i18n 与渲染器的 i18n 是两个模块（`packs.rs` vs `render::i18n`）** | 同一个 `i18n/*.yaml`，两种读法：渲染器要**合并**（缺词回落到英语，页面上不能出现空字符串），列表页只要**这一种语言的包**、没有就照清单原文写。一个带参数的函数会把两种语义压成一个，于是“回落到英语”会悄悄漏进描述里 |
+| D301 | 11-27 | **Rust 不模仿 Go 在坏主题截图上的 nil panic** | `internal/api/themes.go:83` 在 `one.Theme == nil` 时仍解引用；标准库把 panic 关在一个连接里，客户端看到的是断连（curl 的 `000`）。模仿它要**刻意写一个会 panic 的分支**——那是唯一一种“为了对拍制造 bug”的写法。Rust 答 404 并说清为什么（§7-148） |
+| D302 | 11-27 | **`layouts_for` 的空 kind 是“全部”，不是“没有 kind”** | Go 的 `layoutsFor` 写 `if kind != "" && !l.ForType(kind)`；Rust 原来直接 `.filter(for_type(kind))`，于是只给 `page` 的 `links` 在详情里静默消失（155 字节）。`for_type("")` 自己的语义没错——错的是调用点把 `""` 当成了一个 kind（§7-149） |
 
 
 
@@ -5091,9 +5254,10 @@ Rust 写的是 `generated(injected(html))`——两个函数各自都对，合�
    **S53 搬了空文件夹首跑（§7-81）**：三条拒答文案、`/setup` 的读与写、建出项目的落盘字节、
    建完之后同进程继续服务，全部逐字节。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
-   剩下的单位仍是屏幕：`PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、
-   `/api/v1/openapi.json`（§7-82）、`kite serve` 的 flag 面（§7-115/116）、
-   CLI 剩余 ~12 条命令、develop 模式的 live-reload（§7-86）。
+    **S59 答上了 studio 的两张列表页**（`GET /themes`、`GET /plugins` 与它们的三条详情）。
+    剩下的单位仍是屏幕：`PUT /github`（connect，真网络面）、`POST /export`、`POST /site/pin`、
+    `/api/v1/openapi.json`（§7-82）、`kite serve` 的 flag 面（§7-115/116）、
+    CLI 剩余 ~12 条命令、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
 5. **谁是 indexer**：turso 与 Go 不能同时写同一个库（RETRO S2 风险 R2）。R2 期间建议「Go 写、Rust 只读」，R3 之后再换手。
@@ -5656,3 +5820,38 @@ Rust 写的是 `generated(injected(html))`——两个函数各自都对，合�
      21 vs 9”里那 12 条包含了 `help`——它与 §7-96 是同一类（入口形状不同）。
      既然 help/usage 文本不算约定（用户已裁），`help` 也不应该算必须逐字节对齐的命令；
      但**“21 条都试过”这件事要写清楚**，否则 21 这个数字会被读成“Rust 真撑不住 12 条”。
+
+146. **主题/插件列表的“能不能用”是相对本引擎的（S59 第一次落在一个 API 上）**：
+     对拍语料里有个 `paper` 主题，它是 Go 模板形状（`layouts/` 下是 `html/template`），
+     Rust 按 D287 判它不能画、`problem` 写那句“this theme is written for Go's templates…”
+     并且**不读它的 i18n 包**（一个不能画的主题没有可服务的词）。于是 12 条 JSON 里 4 条不同：
+     `screenshot` 为空、`schema` 换成 `values`、标题回落到清单原文。
+     **这不是回归**：换成 `default` 主题，12 条就是 12/12。与 §7-133 是同一件事，
+     只是以前它落在 `theme list` 的一行里，现在落在 API 上（铁律 #218）。
+147. **API 作答 52 / 66，14 条仍 501（S59 量出）**：66 条路由，52 条真的作答且**状态码与 Go
+     零差异**；14 条 501 是 `GET /openapi.json`、`POST /site/pin`、`PUT /github`、`POST /export`、
+     `PUT|DELETE /contents/{id}/media/{name}`、`GET|PUT|DELETE /taxonomies/{t}/terms/{term}`、
+     `POST /themes`、`DELETE /themes/{name}`、`POST /plugins`、`DELETE /plugins/{id}`、
+     `PUT /plugins/{id}/enabled`。判据仍是铁律 #143：未搬的 handler 自己说 `501 not ported yet`。
+     下一轮按撞击面排：`PUT /github` → `POST /export` → 主题/插件的写面。
+148. **坏主题的截图：Go panic（连接断，000），Rust 404（S59 记录，不模仿）**：
+     `internal/api/themes.go:83` 在 `findTheme` 之后无条件解引用 `one.Theme`，一个 `screenshot:`
+     都读不出来的主题就让整个连接断掉（`runtime error: invalid memory address or nil pointer
+     dereference`）。Rust 答 `404 {"code":"not_found","message":"this theme has no screenshot"}`。
+     **为什么不用对拍把这条也弄绿**：模仿一个 nil 解引用要刻意写一个会 panic 的分支，
+     那是唯一一种“为了对拍去制造 bug”的写法（D301）。
+149. **`layouts_for` 里空 kind 是“全部”（S59 修，D302）**：`GET /themes/{name}` 的 `layouts`
+     走 `content_types::layouts_for(layouts, "")`。Go 的 `layoutsFor` 用
+     `if kind != "" && !l.ForType(kind)` 跳过，所以空 kind 不筛；Rust 原来无条件
+     `.filter(for_type(kind))`，而 `for_type("")` 对“只给 page”的 layout 答 false——
+     默认主题的 `links` 于是从详情里静默消失。修法是 `kind.is_empty() ||` 短路，并补一条
+     断言“空 kind 给全部”的单测（原来只有“page 只给 page”那一条，**它证明的是筛选生效，
+     不是筛选的上界**）。
+150. **e2e 里没有 `/themes`/`/plugins` 的 spec（S59 发现）**：`web/e2e/` 的 21 条 spec
+     覆盖编辑器、保存后索引、发布、设置、会话、列表、装应用、release——没有一条打开主题页
+     或插件页。所以这两页 501 时整套 e2e 仍只红一条（`github.spec.ts`）。**这不是“页面能用”，
+     是“页面没被看过”（铁律 #217）**。要补的话是一次真正的 studio 点击，不是再写一个 HTTP 探针。
+151. **同一个 `i18n/*.yaml`，两个消费者两种读法（S59，D300）**：渲染器的 `render::i18n`
+     要**合并**（语言 → 英语，缺词回落，页面上不能出现空字符串）；studio 的 `packs.rs`
+     只要**这一种语言的包**，没有就照清单原文写描述。写“主题的另一种语言”时如果只想到
+     渲染器，`GET /themes?language=zh-CN` 就会开始返回英语——而它看起来完全正常。

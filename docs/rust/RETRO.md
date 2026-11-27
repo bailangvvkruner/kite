@@ -4182,3 +4182,130 @@ loopback 上 **setup 流程根本不存在**。这不是版本差，是设计—
 
 **“还剩 ~17 条命令”这种句子，是一句自我安慰——它不是数字，不能当验收。**
 
+---
+
+## S59（11-27）：两张表，以及“为什么它不能用”那一列
+
+S58 把 19 条 501 按“用户会不会撞到”排了一遍，第一条就是 `GET /themes` 与
+`GET /plugins`。这一轮把它们答上，顺带三条详情路由。做完之后 API 是 **52 / 14**，
+e2e 还是 **20 / 21**——那个数字没动，因为红的那条是 `PUT /github`。
+
+### 第一步：字段不是照抄，是照 tag 抄
+
+Go 的 `ThemeInfo` 12 个字段，8 个 `omitempty`。照着名字填会写出几个看起来对、
+在网络上一个字节都不对的形状：
+
+- `author` 是**对象**（`{"name":"Kite","url":"…"}`），不是字符串。看 `theme.yaml`
+  里写着 `author: {name: Kite, url: …}` 很容易以为 wire 上是 `"Kite"`。
+- `builtin` / `active` / `enabled` / `injects` 不带 `omitempty`：`false` 是答案，不是空缺。
+- `values` 永远是 `{}`、`stored` 永远是 `[]`；`schema` 是**整个键不出现**，
+  不是 `"schema":[]`。我第一版就写了 `"schema":[]`，是 `serde` 的
+  `skip_serializing_if` 补上的。
+- `layouts` 在 Go 里是 `omitempty`，Rust 也得是。
+
+这不是风格问题：`GET /themes/default` 的 4 条差异里，一条就是 `schema` 的形式。
+**一个字段的“空”有四种写法（缺键 / `""` / `[]` / `{}`），Go 的 tag 说的是哪一种。**
+
+### 第二步：用不了的那个，还是要占一行
+
+`themes::info` 对一个 Go 模板主题（`layouts/` 下是 `html/template`）给出
+`problem: "this theme is written for Go's templates; …"`，但仍然返回名字、版本、
+作者，`screenshot` 留空。`GET /themes/{name}` 对它也是 200。
+
+直觉的做法是“它不能画，就别列出来”。但那样 owner 看到的是**目录在、页面上没有**：
+最像“文件没被读到”的形状，也是最难排查的一种。**说出来比藏起来便宜。**
+
+同一件事在插件上是 `plugin::open` 失败 → `plugins::installed` 仍然用
+`plugin::manifest`（只解析不校验）拿到名字和版本。
+
+### 第三步：`for_type("")` —— 一个空字符串当参数用
+
+`GET /themes/{name}` 的 `layouts` 走 `layouts_for(layouts, "")`。Go 写的是
+`if kind != "" && !l.ForType(kind)`，空 kind 意味着“不筛”。Rust 原来无条件
+`.filter(for_type(kind))`。
+
+`for_type("")` 自己没错——它回答的是“这一项能被 `""` 这个 kind 选吗”，
+对一个 `types: [page]` 的 layout 该答 false。错的是**调用点把“没有 kind”
+编码成了一个 kind 的名字**。
+
+后果是默认主题的 `links` 从详情里消失，`GET /themes/default` 因此比 Go 少
+155 个字节（`,"layouts":[{"name":"links",…}]` 这一段）。这是本轮唯一一个
+“写的时候完全看不出来”的 bug，抓到它的是 JSON 对拍：
+Go 有 `layouts:[…]`、Rust 没有。
+
+原来那条单测（`a_layout_that_names_kinds_is_offered_only_to_those`）是绿的，
+它证明的是“筛选生效”，不是“筛选的上界”。补的那条断言空 kind 给全部——
+**一条单测通过，不代表它周边没有缝。**
+
+### 第四步：12 条里 4 条不同，而它们是一个对象
+
+`theme-plugin-json-cmp.ps1` 跑 6 条路由 × 2 种语言 = 12 条：
+**8 条逐字节相同，4 条不同**。4 条全出在 `paper` 这一个主题上。
+
+`paper` 是我为对拍造的一个 fixture：拷默认主题的 `theme.yaml`、改名字、
+加一份 `zh-CN.yaml`。它是 Go 模板形状，所以 Rust 判它不能画、`problem` 非空、
+**i18n 包不读**（一个不能画的主题没有可服务的词）。于是：
+
+- `screenshot` 空（Go 指向 `screenshot.webp`，因为 Go 能画它）
+- `schema` vs `values`（Go 给了表单，Rust 说没有可配的）
+- 标题回落到清单原文（Go 读到了 `zh-CN.yaml` 的 `title: Paper`）
+
+换成 `default` 主题，12 条就是 12/12。
+
+**这件事的教训不是“8/12 也能交”**：8/12 这句话不完整。完整的是
+“8/12，异的那 4 条是一个已知不可画的比喻”。同一把尺子量两次得到两个数，
+不是数字骗人，是尺子换了对象。
+
+### 一个不模仿的 bug
+
+`/themes/broken/screenshot`（清单读不出来的主题）两侧不同，且这次是 Go 错的：
+
+```
+go  000  http: panic serving …: runtime error: invalid memory address or nil pointer dereference
+rs  404  {"error":{"code":"not_found","message":"this theme has no screenshot"}}
+```
+
+`internal/api/themes.go:83` 在 `findTheme` 之后无条件解引用 `one.Theme`。
+标准库把 panic 关在一个连接里，客户端看到的只是断连。
+
+要把这条也弄绿，得**刻意写一个会 panic 的分支**——为了对拍制造 bug。
+那是唯一一种“两边一样但都不对”的形状，不写。记在 §7-148。
+
+### 数字
+
+| | S58 | S59 |
+|---|---|---|
+| API 作答 / 501 | 47 / 19 | **52 / 14** |
+| 状态码差异 | 0 | **0** |
+| 主题插件 JSON | — | 8 同 / 4 异（一个对象） |
+| 头部 | — | 4 / 4 同 |
+| build（site1 / inj） | 14/14、9/9 | 14/14、9/9 |
+| e2e | 20/21 | 20/21 |
+| `kite-cli --bins` | 299 | **319** |
+
+### 验证
+
+- `cargo test --workspace` **496 条全绿**（319 + 3 + 2 + 28 + 144）
+- clippy `--workspace --all-targets -D warnings` 干净；`cargo fmt --check` exit=0
+- `api-cover.ps1`：**52 作答 / 14 未搬 / 0 状态码差异**，`session: yes`
+- `theme-plugin-json-cmp.ps1`：8 same / 4 diff（同属 `paper`）
+- `theme-hdr-cmp.ps1`：4/4 同
+- `shot-broken-cmp.ps1`：`/themes/broken` 200/200 同前缀；截图 Go 000 / Rust 404
+- `build-cmp.ps1`、`cmd-cmp.ps1` 与上轮一致
+- e2e **20 passed / 1 failed**（`github.spec.ts`，`PUT /github` 仍 501）
+
+### 未验证的假设
+
+1. **「52 条里的 0 差异是稳定的」**：仍然只比状态码。52 条里的 body 是靠
+   `theme-plugin-json-cmp.ps1`（12 条）与仓库里的 `*_parity_test.go` 覆盖的，
+   不是这一跑。
+2. **「4 条差异只有一个原因」**：我把它们归到 `paper` 是 Go 模板主题这一件事上。
+   没有造过一个“Rust 语法 + 有 i18n 包 + 有 screenshot”的主题来证明剩下的
+   12 条在那样的对象上也同（`default` 只是其中一个样本）。
+3. **「`e2e` 没盖住的主题页现在真的能用」**：我说得出口的是“路由不是 501、
+   JSON 与 Go 同”。`web/` 里没有 spec 点过那两页，所以“页面上不空”这件事
+   本轮没有证据——它是 §7-150。
+
+### 一句话
+
+**一个差异要先能指名到一个对象，才配被算成一个数字。**

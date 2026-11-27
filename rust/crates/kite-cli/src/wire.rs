@@ -470,6 +470,123 @@ pub struct ThemeMenu {
     pub depth: i64,
 }
 
+/// Who made a theme.
+#[derive(Debug, Serialize)]
+pub struct ThemeAuthor {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
+/// An installed theme, as the studio's theme page lists it.
+///
+/// A theme that cannot be drawn still has a name and a problem: saying a site
+/// has no such theme would be a worse answer than saying why it is broken.
+#[derive(Debug, Serialize)]
+pub struct ThemeInfo {
+    /// The name `theme.name` in `kite.yaml` chooses the theme by.
+    pub name: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<ThemeAuthor>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub license: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub homepage: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// The range of Kite versions the theme is made for.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub requires: String,
+    /// The theme built into Kite, which cannot be removed.
+    pub builtin: bool,
+    /// The theme in use.
+    pub active: bool,
+    /// Where a picture of the theme is served, if it has one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub screenshot: String,
+    /// Why the theme cannot be used. One with a problem cannot be switched to.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub problem: String,
+}
+
+/// A theme with what it can be configured with, and what it would be
+/// configured to.
+#[derive(Debug, Serialize)]
+pub struct ThemeDetail {
+    #[serde(flatten)]
+    pub info: ThemeInfo,
+    #[serde(skip_serializing_if = "Schema::is_empty")]
+    pub schema: Schema,
+    /// What the theme reads from `theme.settings` in `kite.yaml`: the stored
+    /// values it can use, and its own defaults for the rest.
+    pub values: BTreeMap<String, Any>,
+    /// The settings `kite.yaml` holds a value for. The others are the theme's
+    /// defaults, and follow the theme when it changes them.
+    pub stored: Vec<String>,
+    /// The templates the theme offers items to choose.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<LayoutOption>,
+}
+
+/// Who made a plugin.
+#[derive(Debug, Serialize)]
+pub struct PluginAuthor {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
+/// An installed plugin, in the language the request asks for when the plugin
+/// has a pack for it.
+#[derive(Debug, Serialize)]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<PluginAuthor>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub license: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub homepage: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub requires: String,
+    /// The site runs it.
+    pub enabled: bool,
+    /// It adds code to pages.
+    pub injects: bool,
+    /// The build hooks its module runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<String>,
+    /// The other sites its code has visitors' browsers load from, which is
+    /// worth knowing before turning it on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Why it cannot be used.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub problem: String,
+}
+
+/// A plugin with its settings: the form, what each field holds now, and which
+/// of them the site stores rather than defaults.
+#[derive(Debug, Serialize)]
+pub struct PluginDetail {
+    #[serde(flatten)]
+    pub info: PluginInfo,
+    #[serde(skip_serializing_if = "Schema::is_empty")]
+    pub schema: Schema,
+    pub values: BTreeMap<String, Any>,
+    pub stored: Vec<String>,
+}
+
 /// Projects an indexed row onto the wire, as `summaryOf` does.
 pub fn summary_of(
     row: &Row,
@@ -821,6 +938,106 @@ pub fn go_escape(json: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_detail_writes_its_keys_in_the_go_sides_order() {
+        let detail = ThemeDetail {
+            info: ThemeInfo {
+                name: "paper".to_owned(),
+                title: "Paper".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: "Written".to_owned(),
+                author: Some(ThemeAuthor {
+                    name: "Ada".to_owned(),
+                    url: "https://example.com".to_owned(),
+                }),
+                license: "MIT".to_owned(),
+                homepage: String::new(),
+                tags: vec!["a".to_owned(), "b".to_owned()],
+                requires: ">=0.1.0".to_owned(),
+                builtin: false,
+                active: true,
+                screenshot: "/api/v1/themes/paper/screenshot".to_owned(),
+                problem: String::new(),
+            },
+            schema: Vec::new(),
+            values: BTreeMap::new(),
+            stored: Vec::new(),
+            layouts: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&detail).unwrap(),
+            concat!(
+                r#"{"name":"paper","title":"Paper","version":"1.0.0","description":"Written","#,
+                r#""author":{"name":"Ada","url":"https://example.com"},"license":"MIT","#,
+                r#""tags":["a","b"],"requires":">=0.1.0","builtin":false,"active":true,"#,
+                r#""screenshot":"/api/v1/themes/paper/screenshot","values":{},"stored":[]}"#,
+            )
+        );
+
+        // A theme nothing is known about is the zero value the studio is handed
+        // while the theme cannot be read: its name twice, and no values.
+        let broken = ThemeDetail {
+            info: ThemeInfo {
+                name: "broken".to_owned(),
+                title: "broken".to_owned(),
+                version: String::new(),
+                description: String::new(),
+                author: None,
+                license: String::new(),
+                homepage: String::new(),
+                tags: Vec::new(),
+                requires: String::new(),
+                builtin: false,
+                active: false,
+                screenshot: String::new(),
+                problem: "theme broken: no theme.yaml".to_owned(),
+            },
+            schema: Vec::new(),
+            values: BTreeMap::new(),
+            stored: Vec::new(),
+            layouts: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&broken).unwrap(),
+            concat!(
+                r#"{"name":"broken","title":"broken","builtin":false,"active":false,"#,
+                r#""problem":"theme broken: no theme.yaml","values":{},"stored":[]}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn a_plugin_detail_writes_its_keys_in_the_go_sides_order() {
+        let detail = PluginDetail {
+            info: PluginInfo {
+                id: "probe".to_owned(),
+                name: "Probe".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: String::new(),
+                author: None,
+                license: String::new(),
+                homepage: String::new(),
+                requires: String::new(),
+                enabled: true,
+                injects: true,
+                hooks: Vec::new(),
+                hosts: vec!["giscus.app".to_owned()],
+                problem: String::new(),
+            },
+            schema: Vec::new(),
+            values: BTreeMap::new(),
+            stored: vec!["plugins.settings.probe.message".to_owned()],
+        };
+        assert_eq!(
+            serde_json::to_string(&detail).unwrap(),
+            concat!(
+                r#"{"id":"probe","name":"Probe","version":"1.0.0","enabled":true,"#,
+                r#""injects":true,"hosts":["giscus.app"],"values":{},"#,
+                r#""stored":["plugins.settings.probe.message"]}"#,
+            )
+        );
+    }
 
     #[test]
     fn a_time_is_written_in_utc_seconds() {

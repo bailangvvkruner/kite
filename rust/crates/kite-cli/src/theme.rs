@@ -10,9 +10,11 @@
 //! copy in the repository rather than one per implementation, and a site with
 //! no theme of its own gets the same answer from both sides.
 //!
-//! What is *not* here: a theme's word packs. A theme may say its labels in the
-//! site's language through `packs/`, and until that is ported a label a pack
-//! would have translated is answered as the theme wrote it.
+//! A theme may say its labels in the site's language through `i18n/`, which is
+//! [`crate::packs`]: [`Manifest::localized`] answers the descriptor in one
+//! language, and a key the pack does not have stays as the descriptor wrote it.
+//! That is for the API and not for the renderer: a page is drawn with the word
+//! pack of [`crate::render::i18n`], which layers a language over English.
 
 use std::path::{Path, PathBuf};
 
@@ -50,6 +52,14 @@ impl Layout {
     }
 }
 
+/// Who made a theme.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Author {
+    pub name: String,
+    pub url: String,
+}
+
 /// A menu a theme draws, which the site fills in.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -82,6 +92,9 @@ pub struct Manifest {
     /// The theme's own address, which the index compares against the repository
     /// it lists the theme under.
     pub homepage: String,
+    pub author: Author,
+    pub license: String,
+    pub tags: Vec<String>,
     /// The range of Kite releases the theme is written for.
     pub requires: String,
     /// What the theme can be built for: `static`, `dynamic`, or nothing, which
@@ -120,6 +133,140 @@ impl Manifest {
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case("dynamic"))
     }
+
+    /// The descriptor in one language, from the theme's pack for it: the title
+    /// and description, the label, help, placeholder and option labels of each
+    /// setting, and the label and description of each layout and menu.
+    ///
+    /// A theme that speaks no such language answers as it wrote itself, which is
+    /// the point of a pack rather than a gap in it; an empty pack is the same as
+    /// none at all.
+    pub fn localized(&self, words: Option<&crate::packs::Words>) -> Manifest {
+        if words.is_none_or(crate::packs::Words::is_empty) {
+            return self.clone();
+        }
+        let mut one = self.clone();
+        one.title = crate::packs::say(words, "theme.title", &self.title).to_owned();
+        one.description =
+            crate::packs::say(words, "theme.description", &self.description).to_owned();
+        one.settings = crate::packs::schema(&self.settings, "theme.settings.", words);
+        one.layouts = self
+            .layouts
+            .iter()
+            .map(|layout| {
+                let key = format!("theme.layouts.{}.", layout.name);
+                Layout {
+                    label: crate::packs::say(words, &format!("{key}label"), &layout.label)
+                        .to_owned(),
+                    description: crate::packs::say(
+                        words,
+                        &format!("{key}description"),
+                        &layout.description,
+                    )
+                    .to_owned(),
+                    ..layout.clone()
+                }
+            })
+            .collect();
+        one.menus = self
+            .menus
+            .iter()
+            .map(|menu| {
+                let key = format!("theme.menus.{}.", menu.name);
+                Menu {
+                    label: crate::packs::say(words, &format!("{key}label"), &menu.label).to_owned(),
+                    description: crate::packs::say(
+                        words,
+                        &format!("{key}description"),
+                        &menu.description,
+                    )
+                    .to_owned(),
+                    ..menu.clone()
+                }
+            })
+            .collect();
+        one
+    }
+}
+
+/// The picture the theme built into Kite ships.
+///
+/// It is the file beside the descriptor in the repository, not a copy of it: a
+/// theme's templates are written twice because the two draw with different
+/// engines, and a picture is not written at all.
+pub const BUILTIN_SCREENSHOT: &[u8] = include_bytes!("../../../../themes/default/screenshot.webp");
+
+/// The name that picture has, as the built-in theme's descriptor gives it.
+pub const BUILTIN_SCREENSHOT_NAME: &str = "screenshot.webp";
+
+/// Where a theme's picture of itself is, when it has one.
+///
+/// `dir` is the theme's own directory, or `None` for the theme built into Kite,
+/// whose files are in the binary rather than on disk. The names are the ones the
+/// Go side looks for: what the descriptor names, and otherwise the four names a
+/// picture of a theme usually has.
+pub fn screenshot_path(dir: Option<&Path>, manifest: &Manifest) -> Option<String> {
+    let candidates: Vec<String> = match manifest.screenshot.is_empty() {
+        true => [
+            "screenshot.png",
+            "screenshot.jpg",
+            "screenshot.jpeg",
+            "screenshot.webp",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect(),
+        false => vec![clean(&manifest.screenshot)],
+    };
+    for name in candidates {
+        if !valid_path(&name) {
+            continue;
+        }
+        let there = match dir {
+            Some(dir) => std::fs::metadata(dir.join(&name))
+                .map(|meta| !meta.is_dir())
+                .unwrap_or(false),
+            // The built-in theme's templates are the ones `build.rs` compiled
+            // in, which is also the list a page is drawn from: a picture it did
+            // not carry is one this build cannot serve. Its screenshot is the
+            // one file it keeps beside the descriptor instead of in that list.
+            None => {
+                name == BUILTIN_SCREENSHOT_NAME
+                    || crate::render::theme::FILES
+                        .iter()
+                        .any(|(file, _)| *file == name)
+            }
+        };
+        if there {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// A path inside a theme, as `path.Clean` writes one: no `.` steps, no doubled
+/// separators, and no trailing one.
+fn clean(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out.join("/")
+}
+
+/// A name a theme can hold: one path inside it, never one that steps out.
+fn valid_path(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// The file a named theme is read from, when it is one the site installed.
@@ -154,6 +301,103 @@ pub fn open(root: &Path, name: &str) -> Result<Manifest, String> {
 
 pub fn parse(text: &str) -> Result<Manifest, String> {
     serde_yaml::from_str(text).map_err(|err| err.to_string())
+}
+
+/// The apiVersion this build implements.
+pub const API_VERSION: &str = "kite/v1";
+
+/// Checks a descriptor before anything is drawn with it.
+///
+/// The order and the wording are the Go side's, because these sentences are what
+/// a person reads in `theme list` and in the studio when a theme they installed
+/// does not load. A theme that half lives is worse than one that says which line
+/// is wrong.
+pub fn validate(manifest: &Manifest) -> Result<(), String> {
+    let name = manifest.name.as_str();
+    if name.is_empty() {
+        return Err(format!("theme: name is required in {MANIFEST}"));
+    }
+    if manifest.api_version.is_empty() {
+        return Err(format!(
+            "theme {name}: apiVersion is required in {MANIFEST}"
+        ));
+    }
+    if manifest.api_version != API_VERSION {
+        return Err(format!(
+            "theme {name} declares apiVersion {:?}, this build implements {API_VERSION:?}",
+            manifest.api_version
+        ));
+    }
+    kite_site::schema::validate(&manifest.settings)
+        .map_err(|err| format!("theme {name}: {err}"))?;
+    valid_pagination(&manifest.pagination)
+        .map_err(|err| format!("theme {name}: pagination: {err}"))?;
+
+    let mut seen: Vec<&str> = Vec::new();
+    for layout in &manifest.layouts {
+        if !valid_layout_name(&layout.name) {
+            return Err(format!(
+                "theme {name}: layout name {:?} must be lowercase letters, digits, - or _",
+                layout.name
+            ));
+        }
+        if seen.contains(&layout.name.as_str()) {
+            return Err(format!(
+                "theme {name}: layout {:?} is declared twice",
+                layout.name
+            ));
+        }
+        seen.push(&layout.name);
+    }
+
+    let mut menus: Vec<&str> = Vec::new();
+    for menu in &manifest.menus {
+        if !kite_site::config::valid_menu_name(&menu.name) {
+            return Err(format!(
+                "theme {name}: menu name {:?} must be lowercase letters, digits and _, starting with a letter",
+                menu.name
+            ));
+        }
+        if menus.contains(&menu.name.as_str()) {
+            return Err(format!(
+                "theme {name}: menu {:?} is declared twice",
+                menu.name
+            ));
+        }
+        if !(0..=kite_site::config::MAX_MENU_DEPTH as i64).contains(&menu.depth) {
+            return Err(format!(
+                "theme {name}: menu {}: depth is 1 to {}",
+                menu.name,
+                kite_site::config::MAX_MENU_DEPTH
+            ));
+        }
+        menus.push(&menu.name);
+    }
+    Ok(())
+}
+
+/// A layout's name is spelled into front matter, so it is one lowercase word.
+fn valid_layout_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// The listings a page size may be given for, and the sizes that mean something.
+fn valid_pagination(sizes: &std::collections::BTreeMap<String, i64>) -> Result<(), String> {
+    for (kind, size) in sizes {
+        if !["home", "list", "term"].contains(&kind.as_str()) {
+            return Err(format!(
+                "{kind:?} is not a kind of listing (want home, list or term)"
+            ));
+        }
+        if *size < 0 {
+            return Err(format!(
+                "{kind}: {size} is not a page size (want 0 for all on one page, or more)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A theme's name is one directory, never a path.

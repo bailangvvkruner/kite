@@ -72,10 +72,12 @@ pub async fn get(state: &State) -> Response {
 /// A layout that names no kinds is offered to every kind, which is the common
 /// case: a theme that has one look for everything should not have to list the
 /// kinds it has never heard of.
-fn layouts_for(layouts: &[theme::Layout], kind: &str) -> Vec<wire::LayoutOption> {
+pub(crate) fn layouts_for(layouts: &[theme::Layout], kind: &str) -> Vec<wire::LayoutOption> {
     layouts
         .iter()
-        .filter(|layout| layout.for_type(kind))
+        // No kind named means every layout, including the ones that are offered
+        // to particular kinds only.
+        .filter(|layout| kind.is_empty() || layout.for_type(kind))
         .map(|layout| wire::LayoutOption {
             name: layout.name.clone(),
             // A layout with no label of its own is called by its name rather
@@ -115,5 +117,14 @@ mod tests {
         let layouts = [layout("links", &["page"])];
         assert_eq!(layouts_for(&layouts, "page").len(), 1);
         assert!(layouts_for(&layouts, "post").is_empty());
+    }
+
+    #[test]
+    fn no_kind_named_offers_every_layout() {
+        // A theme's own page offers every layout it has, since there is no kind
+        // to narrow it to: `layout.for_type("")` answers "no" for a layout
+        // offered to one kind, which is right for a menu and wrong here.
+        let layouts = [layout("links", &["page"]), layout("plain", &[])];
+        assert_eq!(layouts_for(&layouts, "").len(), 2);
     }
 }

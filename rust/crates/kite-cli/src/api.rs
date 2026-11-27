@@ -302,6 +302,22 @@ async fn answer(
         if path == "/taxonomies" {
             return crate::taxonomies::get(&state).await;
         }
+        if path == "/themes" {
+            // Which themes this project has, as the studio lists them.
+            return crate::themes::list(&state, headers).await;
+        }
+        if let Some(name) = capture("/themes/{name}", path) {
+            return crate::themes::get(&state, &name, headers).await;
+        }
+        if let Some(name) = capture("/themes/{name}/screenshot", path) {
+            return crate::themes::screenshot(&state, &name).await;
+        }
+        if path == "/plugins" {
+            return crate::plugins::list(&state, headers).await;
+        }
+        if let Some(id) = capture("/plugins/{id}", path) {
+            return crate::plugins::get(&state, &id, headers).await;
+        }
         if let Some(taxonomy) = capture("/taxonomies/{taxonomy}/terms", path) {
             return crate::taxonomies::terms(&state, &taxonomy, query).await;
         }

@@ -1,6 +1,6 @@
 # 纯 Rust 与 Go：对齐状态
 
-日期 2026-11-27。分支 `rust`，HEAD `3a66697` + 本轮（S58）。
+日期 2026-11-27。分支 `rust`，HEAD `19d4686` + 本轮（S59）。
 Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 
 所有数字都是本轮跑出来的，不是估的。每条都注明了怎么跑、跑在哪棵树上。
@@ -10,11 +10,9 @@ Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 ## 一句话
 
 **能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 少了 12 条命令**，
-**API 少了 19 个 handler**（66 条路由里 47 条真的作答）。缺的那部分不是页面的问题，
-是“除了写博客以外的运营动作”：导入、发布到 GitHub、查索引、开 API 文档、装应用。
-
-更重要的是其中两条：**`GET /themes` 与 `GET /plugins` 是 studio 的主题页与插件页**。
-装上纯 Rust 二进制，那两页是空的。
+**API 少了 14 个 handler**（66 条路由里 52 条真的作答）。studio 的两个可见列表页
+（`GET /themes`、`GET /plugins`）在本轮答上了，缺的那部分只剩“写面与导出”：
+连 GitHub、导出站点、按 spec 装主题/插件、打开 API 文档。
 
 ---
 
@@ -77,6 +75,8 @@ Go 的 `run` 是把 serve 的全部 flag 都摊开再给默认值。**行为等�
 | `version` / `version --json` | 差一处：`"go": "go1.27.4"` vs `"go": "rust1.100.0"`（键名是约定，值是事实） |
 | `doctor` / `doctor --json` | 差一处：`root` 是各自的目录（对拍脚本用了两棵树） |
 
+本轮重跑：**4 same / 4 diff**，四条差异全是上面这两类（各两条，即 `--json` 与其文本形式）。
+
 ---
 
 ## 3. build：逐字节
@@ -88,12 +88,9 @@ Go 的 `run` 是把 serve 的全部 flag 都摊开再给默认值。**行为等�
 | `site1`（无插件，2 篇文章 + 1 页面） | 14 | **14** | 0 | 0 |
 | `inj`（插件 probe + two，注入 head/body/404） | 9 | **9** | 0 | 0 |
 
-**本轮在这里抓到一个真 bug 并修了**（提交前的树是 7/9）：generator meta 与插件注入的
-**先后顺序**反了。Go 把 generator 注册在 hook bus 的 `DefaultPriority`（100），
-插件注入是 `101+i`，所以注入行永远在 credit **之后**；Rust 原来是 `generated(injected(...))`，
-credit 跑到注入行后面。7 个页面因此差 3 行——同样三行、不同顺序，就是不同的文件。
-改成 `injected(generated(...))`，两处（`answer()` 三出口、`not_found_injected()`）都按 Go 的次序；
-单测 `the_credit_is_written_before_the_first_plugin_has_its_say` 钉住。
+本轮重跑，未变。S58 在这里抓到的 `generator` / 插件注入次序 bug 已修（D298）：
+Go 把 generator 注册在 hook bus 的 `DefaultPriority`（100），插件注入是 `101+i`，
+所以注入行永远在 credit **之后**；Rust 现为 `injected(generated(…))`，两处出口同次序。
 
 ---
 
@@ -110,15 +107,17 @@ credit 跑到注入行后面。7 个页面因此差 3 行——同样三行、�
 
 ---
 
-## 5. API：66 条路由，47 条真的作答
+## 5. API：66 条路由，52 条真的作答
 
 `D:\aaa\tmp\api-cover.ps1`：同一个站起两个 server，逐条打 66 条路由。
 判据是"501 还是不是"——未搬的 handler 返回 `501 {"code":"internal","message":"not ported yet: …"}`，
 所以"搬没搬"就等于"是不是 501"。
 
-**47 条作答，19 条 501，作答的状态码与 Go 一条不差（0 差异）。**
+**52 条作答，14 条 501，作答的状态码与 Go 一条不差（0 差异）。**
+（S58 是 47/19：本轮答上的是 `GET /themes`、`GET /themes/{name}`、
+`GET /themes/{name}/screenshot`、`GET /plugins`、`GET /plugins/{id}` 这 5 条。）
 
-19 条 501：
+14 条 501：
 
 | 路由 | Go 答什么 |
 |---|---|
@@ -129,8 +128,8 @@ credit 跑到注入行后面。7 个页面因此差 3 行——同样三行、�
 | `PUT /contents/{id}/media/{name}` | 404 |
 | `DELETE /contents/{id}/media/{name}` | 404 |
 | `GET/PUT/DELETE /taxonomies/{t}/terms/{term}` | 404 ×3 |
-| `GET/POST /themes`、`GET/DELETE /themes/{name}`、`GET /themes/{name}/screenshot` | 200/400/200/400/200 |
-| `GET/POST /plugins`、`GET/DELETE /plugins/{id}`、`PUT /plugins/{id}/enabled` | 200/400/404/404/404 |
+| `POST /themes`、`DELETE /themes/{name}` | 400 |
+| `POST /plugins`、`DELETE /plugins/{id}`、`PUT /plugins/{id}/enabled` | 400 / 404 / 404 |
 
 **一个必须说清楚的限度**：登录是通的（`session: yes`，靠 `KITE_ADMIN_USER`/`KITE_ADMIN_PASSWORD`——
 **loopback 上根本没有 setup 流程**，表单只在 studio 从外部可达时才开，所以 `POST /setup` 两侧
@@ -138,7 +137,7 @@ credit 跑到注入行后面。7 个页面因此差 3 行——同样三行、�
 **还不算数的**：登录后的写面（PUT/POST 的 body、版本冲突、幂等）本轮只比了状态码，
 那部分靠仓库里的 `internal/serve/*_parity_test.go`。
 
-47 条作答的逐条状态码（Go = Rust）：
+52 条作答的逐条状态码（Go = Rust）：
 
 ```
 GET  /setup 200                POST /setup 409
@@ -159,6 +158,9 @@ POST /contents/x/restore 428   POST /preview 400
 POST /wordcount 200            GET  /contents/x/media 404
 POST /contents/x/media 404     GET  /taxonomies 200
 GET  /taxonomies/t/terms 404   POST /media 400
+GET  /themes 200               GET  /themes/default 200
+GET  /themes/default/screenshot 200
+GET  /plugins 200              GET  /plugins/probe 404
 GET  /apps 200                 GET  /apps/theme/default 404
 GET  /apps/.../screenshot 404  GET  /apps/.../icon 404
 POST /apps/.../install 404     GET  /apps/.../update 404
@@ -171,19 +173,54 @@ GET  /previews/t/index.html 404
 `PUT /account/credentials` 两侧都是 **409**（这个账户来自环境变量，改不了）——
 这些都是“一个 handler 看了请求并拒绝了”，而不是“还没做”。
 
-三条值得单独说：
-
-1. **`/themes` 与 `/plugins` 的 GET 是 studio 的主菜单**（`useThemes.ts`/`usePlugins.ts`），
-   不是可选装饰。它们在 Rust 上 501，意味着**装上纯 Rust 的二进制，studio 的主题页和插件页是空的**。
-   e2e 里 `apps.spec.ts` 走的 `/admin/apps` 是 `/apps` 那条（已搬、200），所以 e2e 绿；
-   但 `/admin/settings/theme` 与 `/admin/plugins` 会撞 501。
-   **这是本轮发现的、比"19 条未搬"更具体的一件事：缺的不是边角，是两个可见的页面。**
-2. `PUT /github` 是 studio 里"Connect GitHub"的提交动作，e2e `github.spec.ts` 红的就是它（§7-119）。
-3. `POST /export` 是"导出站点"按钮。
+`/themes` 与 `/plugins` 的 GET 在 S58 还是 studio 的两个空页面，本轮答上了（§5.54）。
 
 ---
 
-## 6. studio 的页面：能看到几个真页面
+## 6. 主题与插件：12 条 JSON 对比，8 条逐字节
+
+`D:\aaa\tmp\theme-plugin-json-cmp.ps1`：6 条路由 × 2 个 `Accept-Language`（无 / `zh-CN`）。
+JSON 按**格式化后**比，键序不是约定。
+
+| 路由 | 无语言 | `zh-CN` |
+|---|---|---|
+| `/themes/default` | **逐字节**（2948 B） | **逐字节**（2922 B） |
+| `/plugins` | **逐字节** | **逐字节** |
+| `/plugins/probe` | **逐字节** | **逐字节** |
+| `/plugins/two` | **逐字节** | **逐字节** |
+| `/themes` | 异（Rust 1084 vs Go 1007 B） | 异（1107 vs 947 B） |
+| `/themes/paper` | 异（Rust 589 vs Go 2946 B） | 异（589 vs 2868 B） |
+
+（括号里是 Rust vs Go：`/themes` 上 Rust **更大**，因为那句 `problem` 比 Go 的截图地址长；
+`/themes/paper` 上 Rust **更小**，因为 Go 给了 `schema` 表单而 Rust 只给 `values:{}`。）
+
+4 条差异是**同一个主题**：`paper` 是一个 Go 模板主题，Go 说能画、Rust 说
+`this theme is written for Go's templates; this build draws one with templates at the top of the theme directory`。
+所以 `/themes/paper` 的 `screenshot` 与 `schema` 换成了 `problem` 与空表单，
+`/themes` 列表里那一行也跟着变。**换成 `default` 主题，就是 12/12**（§7-133 的同一件事，§7-146）。
+
+头部也对过（`theme-hdr-cmp.ps1`）：列表两条（`/themes`、`/plugins`）两侧都**没有 ETag**，
+详情两条（`/themes/default`、`/plugins/probe`）两侧都是 `"sha256:7ad6c3d1…a0989798"`，
+与 `GET /settings` 的 ETag 逐字节相同——因为它是配置文件的修订号。
+
+主题截图（`GET /themes/default/screenshot`）：两侧 23,220 字节、SHA256 相同，
+`image/webp`、`etag="c48901e1d4615c5b"`、`cache-control: no-cache`、`accept-ranges: bytes`。
+
+### 一个不模仿的差异
+
+`GET /themes/broken/screenshot`（一个读不出清单的主题）：
+
+| | 答案 |
+|---|---|
+| Go | **000**：`http: panic serving …: runtime error: invalid memory address or nil pointer dereference`（`internal/api/themes.go:83`，`one.Theme` 在 `findTheme` 之后仍为 nil） |
+| Rust | 404 `{"error":{"code":"not_found","message":"this theme has no screenshot"}}` |
+
+Go 的这条是**上游的 bug**：一个 `screenshot: x.webp` 都不带的坏主题能让整个连接断掉。
+Rust 不会去模仿一个 nil 解引用；这条差异记录在 §7-148，不修，也不藏。
+
+---
+
+## 7. studio 的页面：能看到几个真页面
 
 e2e 21 条（`--workers=1`，`KITE_BIN` 指向 Rust 二进制）：**20 绿 1 红**。
 红的是 `github.spec.ts`（`PUT /github` 501）。
@@ -192,64 +229,86 @@ e2e 21 条（`--workers=1`，`KITE_BIN` 指向 Rust 二进制）：**20 绿 1 �
 设置（`settings`）、会话（`session`）、列表（`list`）、安装应用（`apps`）、release 提示（`release`）。
 **这意味着"能写博客"这条链路在纯 Rust 二进制上是完整的**：建站 → 登录 → 写 → 存 → 索引 → 预览 → 构建 → 页面。
 
+本轮还发现：`web/e2e/` 里**没有任何 spec 碰 `/themes` 或 `/plugins`**。所以这两个页面
+在 S58 是 501 时 e2e 仍然全绿（除了 `github`）；本轮它们是靠 `api-cover.ps1` 与
+`theme-plugin-json-cmp.ps1` 验的。**e2e 绿只代表被测过的那几条路。**（§7-150）
+
 ---
 
-## 7. 代码规模
+## 8. 代码规模
 
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
-| Go 非测试 | 152 | 41,094 | — |
-| Go 测试 | 124 | 36,376 | 814 个 `func Test*` |
-| Rust `kite-cli` | 72 | 34,275 | — |
-| Rust `kite-site` | 17 | 11,221 | — |
-| Rust `kite-index` | 6 | 1,683 | — |
-| Rust `kite-core` | 2 | 161 | — |
-| **Rust 合计** | **97** | **47,340** | **475 个 `#[test]`** |
+| Go 非测试（`internal/` + `cmd/`） | 152 | 41,094 | — |
+| Go 测试 | 124 | 36,376 | 813 个 `func Test*` |
+| Rust `kite-cli` | 75 | 36,111 | 309 |
+| Rust `kite-site` | 17 | 11,221 | 144 |
+| Rust `kite-index` | 6 | 1,683 | 28 |
+| Rust `kite-core` | 2 | 161 | 2 |
+| **Rust 合计** | **100** | **49,176** | **483 个 `#[test]`** |
 
-Rust 的单测数（475）只有 Go（814）的 58%，但 Rust 有 Go 没有的对拍脚本
-（`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`…），补的是"两个引擎之间的差"这一类
-Go 单测天生测不到的东西。
+`#[test]` 之外还有 **13 个 `#[tokio::test]`**，所以一次 `cargo test --workspace` 跑的是 **496 条**。
+（上一提交（HEAD）的同一个量是 97 文件 / 47,359 行 / 463+13；本轮 +3 文件、+20 条单测。）
 
-`kite-cli --bins` **299 全绿**；clippy `-D warnings` 干净；fmt 干净。
+如果把整个仓库都算上（多两个 `embed.go`：`web/`、`themes/`），Go 是 **154 文件 / 41,190 行**、
+**125 测试文件 / 36,577 行 / 815 个 `func Test*`**。表里用 `internal/`+`cmd/` 的口径，
+是为了与上一轮同口径比较。
+
+Rust 的单测数（483）只有 Go（813）的 59%，但 Rust 有 Go 没有的对拍脚本
+（`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`…），补的是
+"两个引擎之间的差"这一类 Go 单测天生测不到的东西。
+
+`kite-cli --bins` **319 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,799,232 字节。
 
 ---
 
-## 8. 还差什么（按"用户会不会撞到"排序）
+## 9. 还差什么（按"用户会不会撞到"排序）
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | `GET /themes`、`GET /plugins` | studio 的主题页、插件页空白 |
-| 2 | `PUT /github` | studio 连不上 GitHub（e2e 唯一红） |
-| 3 | `POST /export` | 导出按钮 |
-| 4 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
-| 5 | `theme add` / `plugin add` / `verify` | 从索引装主题/插件 |
-| 6 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
-| 7 | `--cache`/`--pprof` | 只有性能调优时 |
-| 8 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
+| 1 | `PUT /github` | studio 连不上 GitHub（e2e 唯一红） |
+| 2 | `POST /export` | 导出按钮 |
+| 3 | `POST /themes` / `DELETE /themes/{name}` | 从索引装/删主题（主题页的“安装”与“删除”） |
+| 4 | `POST /plugins` / `DELETE` / `PUT …/enabled` | 装/删/开关插件（插件页的全部写动作） |
+| 5 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
+| 6 | `POST /site/pin`、`terms/{term}` 三条、`media/{name}` 两条 | 钉子、改词条名、改/删单个附件 |
+| 7 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
+| 8 | `--cache`/`--pprof` | 只有性能调优时 |
+| 9 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
 
-前 4 条都在**读路径**上，且都是"一个 handler + 一段 JSON"，没有新依赖。
-第 5 条要接索引与 `kite.lock`。第 6 条里 `index`/`list`/`publish` 的底层都已就位。
+前 5 条里，`PUT /github` 要接真网络（`ureq` 已在依赖树里，§5.54），`POST /export` 是
+"一个 handler + 一个 zip 容器"（容器已手写在 `archive.rs`，D283）；其余都是同一类写面，
+要接索引与 `kite.lock`。
 
 ---
 
-## 9. 结论
+## 10. 结论
 
 - **"用 Rust 写博客"是完整的**：建站、写、存、索引、预览、构建、serve 都通，构建输出逐字节同。
-- **"替代 Halo 的 CMS"还差一层**：studio 的两个插件/主题列表页、GitHub 连接、导出。
+- **studio 的两个列表页本轮补齐**：主题页与插件页现在都能读出内容——包括“这个主题/插件为什么不能用”。
+- **"替代 Halo 的 CMS"还差一层**：主题/插件**列表**有了，**装/删/开关**还没有；
+  连 GitHub、导出站点也没有。插件仍然只有 `inject`，没有 WASM hooks。
 - **"纯 Rust、可删 Go"还差 CLI 面的 12 条命令**，其中 `index`/`list`/`publish` 只缺外壳；
   这 12 条包括 `help`——它在 Go 是真命令、在 clap 里只是 `--help`，不算必须对齐的那类。
-- 本轮修掉的 `generator` 顺序问题是**只有对拍能抓**的那一类：两个引擎各自都对，合起来才错。
+- 本轮量的 12 条 JSON 里 4 条差异全部来自**一个 Go 模板主题**：这不是 8/12 的进度，
+  是“换一把尺子就是 12/12”。**对拍的差异必须先归到一个对象上，再谈数量**（铁律 #218）。
+- Go 在 `/themes/broken/screenshot` 上的 nil panic 是上游 bug，Rust 不模仿（§7-148）。
 
 ---
 
-## 10. 复现
+## 11. 复现
 
 ```powershell
 # 构建输出逐字节
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\build-cmp.ps1
 
-# API 覆盖（47/66，501 = 未搬）
+# API 覆盖（52/66，501 = 未搬）
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\api-cover.ps1
+
+# 主题与插件的 JSON（12 条，按格式化 JSON 比）+ 头部
+powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\theme-plugin-json-cmp.ps1
+powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\theme-hdr-cmp.ps1
+powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\shot-broken-cmp.ps1
 
 # 命令逐字节
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\cmd-cmp.ps1

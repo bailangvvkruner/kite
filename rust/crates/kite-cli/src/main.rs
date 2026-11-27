@@ -44,8 +44,13 @@ mod doctor;
 mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
 mod packcmd;
+// What a theme or a plugin says about itself in other languages, which is not
+// the same set of files as the words its pages are drawn with.
+mod packs;
 mod plugin;
 mod plugincmd;
+// The plugins a site has, as the admin lists and describes them.
+mod plugins;
 // What a draft will look like, drawn by the same renderer a build uses.
 mod preview;
 // The whole site drawn with a theme or settings being tried, at an address of
@@ -71,6 +76,8 @@ mod taxonomies;
 mod theme;
 // Which themes a site can choose, and whether the one it named can be drawn.
 mod themecmd;
+// The same themes as the admin lists and describes them.
+mod themes;
 mod trash;
 mod update;
 mod url;

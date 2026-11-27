@@ -411,7 +411,7 @@ async fn body_of<T: serde::de::DeserializeOwned + Default>(
 
 /// The language a browser asks for, or nothing when it asks for no particular
 /// one.
-fn language(headers: &HeaderMap) -> String {
+pub(crate) fn language(headers: &HeaderMap) -> String {
     let Some(raw) = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|value| value.to_str().ok())

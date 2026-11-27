@@ -242,7 +242,7 @@ fn path_segments(value: &str) -> String {
 ///
 /// Encoding every non-ASCII byte would turn a Chinese slug into an unreadable
 /// address, so letters and digits of any script stay as they are.
-fn path_escape(value: &str) -> String {
+pub(crate) fn path_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if safe_in_path(ch) {

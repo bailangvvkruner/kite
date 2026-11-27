@@ -11,14 +11,16 @@
 //! has no such plugin: a package the site has that the index cannot be compared
 //! against is exactly what an owner needs to be told.
 //!
-//! What is not here: the contract the descriptor declares, its settings form,
-//! and its module. A plugin is refused for those when it is *loaded*, which is
-//! when its code is about to run.
+//! What is not here: the module a plugin's hooks run in. A plugin is refused
+//! for one when it is *loaded*, which is when its code is about to run.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use kite_site::schema::{Schema, Values};
 use serde::Deserialize;
+
+use crate::packs;
 
 /// Where a site keeps the plugins it installed.
 pub const DIR: &str = "plugins";
@@ -32,6 +34,17 @@ pub const API_VERSION: &str = "kite/plugin/v1";
 /// The kinds of page an injection can be limited to, in Go's order: the list
 /// is printed in an error, so the order is part of the sentence.
 pub const PAGE_KINDS: [&str; 6] = ["home", "single", "list", "taxonomy", "term", "notFound"];
+
+/// The hooks a module may export, in Go's order, for the same reason.
+const HOOKS: [&str; 3] = ["transform_markdown", "transform_html", "build_complete"];
+
+/// Who made a plugin.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Author {
+    pub name: String,
+    pub url: String,
+}
 
 /// One `inject` entry of a `plugin.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -69,10 +82,13 @@ pub struct Manifest {
     /// The range of Kite releases the plugin is written for.
     pub requires: String,
     pub description: String,
-    pub author: String,
+    pub author: Author,
     pub license: String,
     pub homepage: String,
     pub inject: Vec<Injection>,
+    /// The settings form the studio draws, and what an injection may be
+    /// conditioned on.
+    pub settings: Schema,
     /// The sites its code loads from that cannot be found in what it injects.
     pub hosts: Vec<String>,
     /// The functions its module exports to run during a build.
@@ -107,6 +123,24 @@ impl Manifest {
             loads: self.hosts(),
             hooks: self.hooks.clone(),
         }
+    }
+
+    /// The descriptor in one language, from the plugin's pack for it: the name,
+    /// the description, and the label, help, placeholder and option labels of
+    /// each setting.
+    ///
+    /// A string the pack does not have stays as the manifest wrote it, which is
+    /// what makes a half-translated plugin readable rather than blank.
+    pub fn localized(&self, words: Option<&crate::packs::Words>) -> Manifest {
+        if words.is_none_or(crate::packs::Words::is_empty) {
+            return self.clone();
+        }
+        let mut one = self.clone();
+        one.name = crate::packs::say(words, "plugin.title", &self.name).to_owned();
+        one.description =
+            crate::packs::say(words, "plugin.description", &self.description).to_owned();
+        one.settings = crate::packs::schema(&self.settings, "plugin.settings.", words);
+        one
     }
 }
 
@@ -151,6 +185,10 @@ pub fn open(root: &Path, id: &str) -> Result<Manifest, String> {
             manifest.id
         ));
     }
+    // A plugin whose word pack cannot be read is one the studio cannot
+    // describe, which Go treats as a plugin that does not load: the same file is
+    // read here as there, in the same words.
+    packs::load(&dir, &format!("plugin {id}"))?;
     if !manifest.hooks.is_empty() {
         // Go compiles the module here. This build runs no hooks at all, so a
         // plugin that declares one cannot be run by it, and saying that now is
@@ -194,6 +232,9 @@ fn validate(manifest: &Manifest) -> Result<(), String> {
             "plugin {id} neither injects anything nor declares a hook"
         ));
     }
+    if let Err(err) = kite_site::schema::validate(&manifest.settings) {
+        return Err(format!("plugin {id}: {err}"));
+    }
     for (at, injection) in manifest.inject.iter().enumerate() {
         // The ordinal is one-based, as Go counts it in the sentence.
         let where_ = format!("plugin {id}: inject {}", at + 1);
@@ -216,15 +257,56 @@ fn validate(manifest: &Manifest) -> Result<(), String> {
         }
         // A rule conditioned on a setting the plugin does not declare is one
         // that can never fire, which a person cannot see from the manifest.
-        // Go checks it against the descriptor's settings form; this build has
-        // no form for a plugin, so only the shape of the map is checked.
+        //
+        // A setting is looked up the way the form looks one up: a section is a
+        // heading rather than a field, so what is inside it is found as if it
+        // were not there, and the section itself is not a setting.
         for key in injection.when.keys() {
-            if key.is_empty() {
-                return Err(format!("{where_}: when names an empty setting"));
+            if manifest.settings.field(key).is_some() {
+                continue;
             }
+            return Err(format!(
+                "{where_}: when names {key:?}, which is not a setting"
+            ));
         }
     }
+    for host in &manifest.hosts {
+        if !valid_host(host) {
+            return Err(format!(
+                "plugin {id}: {host:?} in hosts is not a host name such as cdn.example.com"
+            ));
+        }
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for name in &manifest.hooks {
+        if !HOOKS.contains(&name.as_str()) {
+            return Err(format!(
+                "plugin {id}: {name:?} is not a hook (want {})",
+                HOOKS.join(", ")
+            ));
+        }
+        if seen.contains(&name.as_str()) {
+            return Err(format!("plugin {id}: hook {name:?} is declared twice"));
+        }
+        seen.push(name);
+    }
     crate::requires::requires("plugin", id, &manifest.requires, kite_core::VERSION)
+}
+
+/// A host is dot-joined labels, each starting and ending with a letter or a
+/// digit: `cdn.example.com`, not `localhost` and not `https://example.com`.
+fn valid_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || *b == b'-')
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+        })
 }
 
 /// Reads a plugin's descriptor from its directory, without checking it.
@@ -389,6 +471,39 @@ mod tests {
                 "plugin probe: inject 1: \"post\" is not a kind of page (want home, single, list, taxonomy, term, notFound)"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn a_rule_may_name_a_setting_inside_a_section_and_a_section_is_not_one() {
+        // A section is a heading, not a field: what it holds is found as if the
+        // section were not there, and the heading itself cannot be conditioned
+        // on, because nothing is stored under it.
+        let manifest = Manifest {
+            id: "probe".to_owned(),
+            name: "Probe".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: API_VERSION.to_owned(),
+            settings: serde_yaml::from_str(
+                "- key: look\n  type: section\n  label: Look\n  fields:\n    - key: weight\n      type: string\n      label: Weight\n",
+            )
+            .unwrap(),
+            inject: vec![Injection {
+                at: "head".to_owned(),
+                when: BTreeMap::from([("weight".to_owned(), serde_json::Value::from("bold"))]),
+                html: "<meta>".to_owned(),
+                ..Injection::default()
+            }],
+            ..Manifest::default()
+        };
+        assert_eq!(validate(&manifest), Ok(()));
+
+        let mut inside_out = manifest.clone();
+        inside_out.inject[0].when =
+            BTreeMap::from([("look".to_owned(), serde_json::Value::from("bold"))]);
+        assert_eq!(
+            validate(&inside_out),
+            Err("plugin probe: inject 1: when names \"look\", which is not a setting".to_owned())
         );
     }
 
