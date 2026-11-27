@@ -260,19 +260,11 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 }
 
 /// The CRC a zip entry carries: the same polynomial the reader checks against.
+///
+/// It is the same table-driven one `flate2` already carries, so packing a theme
+/// does not cost a bit-at-a-time pass over every byte of it.
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let carry = crc & 1 != 0;
-            crc >>= 1;
-            if carry {
-                crc ^= 0xedb8_8320;
-            }
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 /// The name of a file in an archive with forward slashes, or nothing when it is

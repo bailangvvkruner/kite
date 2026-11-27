@@ -506,7 +506,18 @@ impl Site {
     fn of(root: &Path, config: Config, drafts: bool) -> anyhow::Result<Self> {
         let kinds =
             types::kinds(&config).map_err(|err| anyhow::anyhow!("config: content.types: {err}"))?;
-        let theme = Theme::new(root, &config.site.language)?;
+        let theme =
+            Theme::new(root, &config.theme.name, &config.site.language).map_err(
+                |err| match err {
+                    // A name with no theme behind it is already a sentence about the
+                    // site rather than about a theme, so it stands on its own.
+                    crate::render::theme::Failure::Nowhere(err) => err,
+                    crate::render::theme::Failure::Unusable(err) => anyhow::anyhow!(
+                        "{}: {err:#}",
+                        crate::render::theme::origin(&config.theme.name)
+                    ),
+                },
+            )?;
         let prefix = path_prefix(&config.site.base_url);
         let style = Style::of(&config);
         let instant = now();

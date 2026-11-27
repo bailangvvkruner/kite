@@ -19,7 +19,12 @@ impl Words {
     /// A site speaks its language first and English second, and so does the
     /// theme: a key the site does not translate keeps the theme's wording
     /// rather than disappearing.
-    pub fn load(theme: &[(&str, &str)], root: &Path, language: &str) -> Self {
+    ///
+    /// `find` answers a theme's file by the name it carries inside the theme,
+    /// which is a list in the binary for the built-in theme and a directory for
+    /// one a site installed. Which of those it is changes nothing here: what a
+    /// word says is the theme's, not the packaging's.
+    pub fn load(find: impl Fn(&str) -> Option<String>, root: &Path, language: &str) -> Self {
         let mut words = Words::default();
         let mut languages = vec![language.to_owned()];
         if let Some((prefix, _)) = language.split_once('-')
@@ -31,15 +36,16 @@ impl Words {
 
         // The theme's own files are the base, English first so that a language
         // pack is a translation rather than a replacement.
-        for name in ["en", "en.yaml"] {
-            if let Some((_, text)) = theme.iter().find(|(path, _)| *path == name) {
-                words.add(text);
+        for name in ["i18n/en", "i18n/en.yaml", "en", "en.yaml"] {
+            if let Some(text) = find(name) {
+                words.add(&text);
             }
         }
         for language in &languages {
-            let name = format!("{language}.yaml");
-            if let Some((_, text)) = theme.iter().find(|(path, _)| *path == name) {
-                words.add(text);
+            for name in [format!("i18n/{language}.yaml"), format!("{language}.yaml")] {
+                if let Some(text) = find(&name) {
+                    words.add(&text);
+                }
             }
         }
         // Then the site's, which win.

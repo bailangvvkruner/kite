@@ -66,6 +66,9 @@ pub enum ThemeCmd {
 
     /// Pack a theme as the zip archive a release carries
     Pack(Pack),
+
+    /// List the themes a site can use and which one it uses
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -108,6 +111,10 @@ pub fn run_theme(cmd: ThemeCmd, json: bool) -> std::process::ExitCode {
     match cmd {
         ThemeCmd::New(one) => new(THEME, &one, json),
         ThemeCmd::Pack(one) => pack(THEME, &one, json),
+        ThemeCmd::List => match crate::themecmd::run_list(json) {
+            Ok(code) => code,
+            Err(err) => fail(format!("{err:#}")),
+        },
     }
 }
 
@@ -250,7 +257,7 @@ fn pack(kind: Kind, cmd: &Pack, json: bool) -> std::process::ExitCode {
         path: output.display().to_string(),
         files: files.len(),
         size: archive.len(),
-        sha256: sha256(&archive),
+        sha256: crate::apps::client::sum(&archive),
     };
     if json {
         match serde_json::to_string(&report) {
@@ -447,19 +454,6 @@ fn load(kind: Kind, files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-/// A theme's name is one directory, and is spelled the same way the site
-/// spells it: lowercase letters, digits, dots, `-` and `_`.
-fn sha256(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// A theme's name is one directory, and is spelled the way a directory on the

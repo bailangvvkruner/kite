@@ -1795,6 +1795,7 @@ dependencies = [
  "chrono",
  "clap",
  "comrak",
+ "crc32fast",
  "ed25519-dalek",
  "flate2",
  "futures-core",

@@ -708,6 +708,37 @@ go test -count=1 -run Parity -v ./internal/cli/
     “use lowercase letters, …”，因为那个名字复用了 `kind::valid_theme_name`（它确实
     要求小写，那是项目配置的规则）。`theme new` 接受的目录名不限大小写。
     对拍抓到两条红。**复用校验函数之前，先确认两处要的是同一个东西。**
+207. **[S55] 用户已明确：Rust 侧用三方库没问题（D285）**：不必为了“纯 Rust 自研”
+    而手写一个已经被 crate 写好、且已在依赖树里的东西。判断顺序是
+    **① 依赖树里已有 → 直接用 ② 离线可得 → 加 ③ 只有这三条都不成立才自己写**。
+    反例（本轮真实发生的两处）：
+    * 逐位 CRC 手写了 60 行 —— `crc32fast` 1.5.5 已经在树里（`flate2` 的依赖），
+      换成 `crc32fast::hash` 后**字节完全不变**（3615B），代码少 13 行；
+    * “归档的 sha256, in hex”又写了一遍 —— `apps::client::sum` 早就写着这一句，
+      连函数名都是同一个意思（铁律 #195 的变体：**先搜同义的函数名，再写**）。
+    **不是“少写代码”，是“少一条没人验证过的路径”。**
+208. **[S56] 一个选择器没被接线，就是一句无声的谎**：`theme.name` 写着一个不存在的
+    主题，Go 报错，Rust 静默地用内置主题把站画完。**能被配置、但不能被读取的字段，
+    比不存在的字段更危险**：它看起来生效了。写完一个配置项，第一件事是 grep 它的
+    读取点，而不是它写入的位置。
+209. **[S56] 两个引擎各自的“能不能用”，不是一个事实**：`theme list` 的 4/5 逐字节
+    相同，唯一差的是那个 Rust 语法主题：Rust 说能画，Go 说
+    `offers layout "links" to page but has no layouts/page/links.html`。**两边都对**。
+    当一个输出里有一列是“相对于我”，对拍的目标就不是 5/5，而是能说清每一条差异
+    为什么必须存在。
+210. **[S56] 前缀是上下文，不是装饰**：同一个失败（一个主题画不了），`theme list`
+    在行内已经说了是哪个，`build` 孤零零一句，所以后者要 `themes/mine: `。
+    `anyhow::Error` 分不出这两种，用枚举（`Failure::Nowhere`/`Unusable`）让**产生
+    错误的地方**决定，而不是让每个调用方记着加。
+211. **[S56] 错误文案的语言是输出的一部分**：`open theme.yaml: The system cannot find
+    the file specified.` 在中文 Windows 上也是英文，因为 Go 的 `syscall.Errno` 不
+    跟随 locale，而 Rust 的 `io::Error` 跟随。**逐字节对拍会抓到它**（这次是提前
+    映射，没红）。子系统错误消息进 stdout 之前，先问它跟不跟 locale 变。
+212. **[S56] 既有 flake 先定量、再归因、再决定不修**：`database is readonly` 在
+    **HEAD（一个字节本轮的改动都没有）** 跑 5 遍也 2/15 红，锁探针又证明 turso
+    同进程读写句柄共存无冲突。三步做完才能说“不是回归”——**只说“我没改那里”不够**。
+    例外：`archive::pack` 的 zip 容器仍然手写（D283），原因不是偏好，是
+    **`zip` crate 不在离线依赖树里，加不了**。
 
 ---
 
@@ -4383,6 +4414,154 @@ Go 那边 `PUT /github` 已搬而 connect 的那一半没搬——§7-80）。
 
 ---
 
+### 5.51 S56：一个主题被真的读到了——以及“两个引擎各有各的主题”
+
+这一轮从一条用户指令开始：**“用三方库也没问题”**。三件事，按它们的因果排序：
+一次替换、一次发现、一个命令。
+
+#### 第一步：三方库优先，是纪律而不是偏好
+
+`archive.rs` 里手写的 CRC32 表和 `packcmd.rs` 里手写的 SHA-256 十六进制，
+都换成了一行调用：`crc32fast::hash`（**依赖树里已经有 1.5.5**）和
+`crate::apps::client::sum`（仓库里已经有）。重打 paper 主题 **3615 字节，
+与换之前逐字节相同**——因为压缩字节本来就不是约定（D282），而这个事实现在
+有了第二个证据。
+
+判断顺序写进了铁律 #207：**依赖树里已有 → 直接用；离线可得 → 加；都没有 →
+才自己写**。手写 zip 容器是唯一留在第三种的情况，原因是离线取不到 `zip`
+crate（§7-131）。
+
+#### 第二步：`theme.name` 从来没被读过
+
+做 `theme list` 的时候撞上的：`Theme::new(root, language)` 只用编译期
+`build.rs` 生成的 `FILES`，**`config.theme.name` 一次都没传进来**。
+
+后果是可测的：`theme.name: bogus` 时 Go 报
+`site: theme "bogus" not found in themes/`，而 Rust **静默地用内置主题把站画
+完了**。一个说“你写错了”，一个把错的画成对的——后者更糟，因为它把错误
+变成了产物。
+
+`Theme::new` 改成 `(root, name, language)`，层叠变成：
+
+```
+内置 FILES  ←  themes/<name>  ←  站点 layouts/
+```
+
+这与 `static_files.rs::static_roots` 早就有的主题支持是同一个语义：静态文件
+从 `themes/<name>/{static,assets}` 取，模板却一直只从内置取。**一个站点的
+静态文件可以来自主题，页面却不行**，这个不对称本身就是那个 bug 的形状。
+
+#### 第三步：两个引擎不能共用一个主题目录
+
+`file:line` 这一层之所以是约定边界，是因为它两边都看得见。主题不是：
+
+| | Go | Rust |
+|---|---|---|
+| 模板在哪 | `themes/<n>/layouts/*.html` | `themes/<n>/*.html` |
+| 语法 | `html/template`（`{{ .Site.X }}`、`baseof.html`） | minijinja（`{% %}`、`{{ site.x }}`） |
+| manifest | `theme.yaml` | **同一个** `theme.yaml` |
+
+manifest 是共享的（`theme::DEFAULT` 用 `include_str!` 读仓库根那一个），所以
+**“这个主题是什么”两边一致，“怎么画”两边不一致**。这不是可以糊过去的分歧：
+拿 Go 的模板喂给 minijinja，得到的是解析错误；拿 minijinja 的喂给
+`html/template`，得到的是把 `{{ site.x }}` 当字面量印出去。
+
+所以 Rust 侧**按磁盘形状拒绝**，并且给出的是句子而不是解析错误：
+
+```
+themes/gomine: this theme is written for Go's templates; this build draws one
+with templates at the top of the theme directory
+```
+
+判定只看一件事：有没有 `layouts/` 子目录。有 → Go 主题。这比“试着解析、失败了
+再说”好，因为失败信息会指向模板里的第几行，而人需要知道的是“这整个主题不是
+给这个二进制的”。
+
+#### 第四步：错误的形状是两句话，不是一句
+
+Go 侧 `loadTheme` 有两段：`themeFS` 找不到主题 → 错误原样返回；`theme.Load`
+读到了但画不了 → 前面加 `themes/<name>: `。`theme list` 走的是**不加前缀**的
+那一段（它已经在表格行里说了是哪个）。
+
+一个 `anyhow::Error` 表达不了这个区别，所以它是一个枚举：
+
+```rust
+pub enum Failure {
+    Nowhere(anyhow::Error),   // themeFS：这个名字根本没有主题
+    Unusable(anyhow::Error),  // theme.Load：有，但画不出来
+}
+```
+
+build 路径给 `Unusable` 加 origin，`theme list` 一个都不加。**这不是翻译 Go
+的控制流，是让类型说出 Go 用两段代码说的事**——加不加前缀不再由调用者记着。
+
+同一步里还有一条容易漏的：`empty` 目录（无 manifest）的文案，Go 是
+
+```
+theme: read theme.yaml: open theme.yaml: The system cannot find the file specified.
+```
+
+**英文，且在中文 Windows 上也是英文**——`syscall.Errno` 打印的是固定句子，
+不跟随 locale。Rust 的 `io::Error` 会跟随系统语言，所以必须映射：
+
+```rust
+fn said(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "The system cannot find the file specified.",
+        ...
+    }
+}
+```
+
+消息是约定的一部分时，**“哪个语言说话”也是约定**。
+
+#### 第五步：`theme list` 的 4/5
+
+`D:\aaa\tmp\theme-list-cmp.ps1`，五种站，文本 + JSON 各一遍：
+
+| 站 | 文本 | JSON |
+|---|---|---|
+| 只有内置 | same | same |
+| 非法名字目录 `bad.name!` | same | same |
+| 叫 `default` 的目录 | same | same |
+| 空目录（无 manifest） | same | same |
+| 一个能画的 `good` 主题 | **DIFF** | **DIFF** |
+
+**8/10**。最后两条的差异是**唯一正确的差异**：那个 `good` 主题是 Rust 语法，
+Rust 能画（`problem` 空），Go 不能画（
+`theme default offers layout "links" to page but has no layouts/page/links.html`）。
+两边都在说“相对于我，这个主题是什么”——**这正是它们该说的**。
+
+四个逐字节相同的 case 里，包含：排序、`*` 标记、`builtin` 布尔、
+`to_string_pretty` 的两空格缩进、`omitempty` 化的 `title`/`version`/`problem`、
+problem 行的五个空格缩进、以及两条错误文案。
+
+#### 一个还没解开的张力
+
+`theme new` 打的是 **Go 语法**的 starter（S55 逐字节对齐的产物），而
+`theme list` 说 Go 主题“这个二进制画不了”。
+
+两者都对：`pack` 是**发布工具**（产物要给两边的生态用），`list`/`build` 是
+**渲染工具**（画本站）。迁移期它们必然朝着两个方向。纯 Rust 之后 starter
+要改成 minijinja 语法，那时这个张力自然消失——**这不是 bug，是过渡态的形状**，
+记在这里以免下一轮把它当成 bug 去“修”。
+
+#### 验证
+
+- 单测 `kite-cli --bins` **277 passed**（+5：内置行、active 标记、三条 problem
+  文案、Go 主题拒绝、`themes/` 下的散文件不算主题）
+- clippy `-D warnings`、fmt 干净
+- `theme list` 对拍 **8/10 逐字节相同**，2 条差异已归因
+- 自定义主题三情况（缺失/Go 语法/Rust 语法）实测
+- site1 逐字节回归 **14/14**（i18n 修复后）
+- 纯血 e2e **20 passed / 1 failed**——唯一红是 `github.spec.ts`（§7-119，从 S40
+  就红），`watching.spec.ts` 本次绿
+- **既有 flake 定量**：`database is readonly` 在 **HEAD（不含本轮改动）** 跑 5 遍
+  也 2/15 红（D274/#187 同类）。`D:\aaa\tmp\lockprobe` 证明 turso 同进程读写句柄
+  共存不冲突（case 1–4 全部 allowed）——**不当回归追**
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -4671,6 +4850,11 @@ Go 那边 `PUT /github` 已搬而 connect 的那一半没搬——§7-80）。
 | D282 | 12-19 | **zip 的压缩字节不是约定，解开之后拿到什么才是** | Go 的 `compress/flate` 与 `flate2` 对同一个输入产生不同字节（3696 vs 3343），而两边都能解开。zip 规定了怎么解，没规定怎么产生。所以 `theme pack`/`plugin pack` 的对拍**不比归档的 sha256**，而是两边互相解对方的包并比解开后的文件。代价：归档的字节不同，；收获：两边打出的包能互相安装（已实测 Rust→Go 与 Go→Rust 双向 8/8、2/2） |
 | D283 | 12-19 | **pack 的 zip 容器自己写，不引 `zip` crate** | 读的 `unpack` 已经自己写了（刻意不信任何声明：大小按字节数、路径查越界、非普通文件拒）。写的如果引一个 crate，就变成“两个 crate 彼此同意”，而这单要证明的是“与 Go 的包能互换”。容器写出 data descriptor（flags 位 3）+ `0x5455` 扩展时间戳，因为流式打包在吐字节前不知道大小和 CRC |
 | D284 | 12-19 | **打包的每一个不确定源都要么写死要么排序** | `packedAt` 是常量（Go 侧就是），条目名排序、目录递归排序、压缩级别固定。一条单测钉三件事：两次打包字节相同、倒序插的同一个 map 也相同。理由在 Go 的注释里：sha256 要能命名一个版本 |
+| D286 | 12-20 | **`Theme::new` 带 name：内置 → `themes/<name>` → 站点 `layouts/`** | 与 `static_files.rs::static_roots` 的既有语义对齐。改动前 `theme.name` 一次都没被读过，`theme.name: bogus` 静默画成内置主题——**把错误变成产物，比报错更坏** |
+| D287 | 12-20 | **Go 语法的主题显式拒绝，判定看 `layouts/` 目录在不在** | 两个引擎的目录布局与语法都不同（Go `layouts/` + `html/template`；Rust 顶层 + minijinja），不能共用一个主题目录。用磁盘形状判定并给出完整句子，好过让模板解析失败在第 37 行 |
+| D288 | 12-20 | **主题失败分两类：`Nowhere` / `Unusable`，前缀由类型决定** | Go 用两段代码表达（`themeFS` 的错误裸返，`theme.Load` 的错误加 `themes/<name>: `）。`theme list` 走不加前缀的那一段。一个 `anyhow::Error` 表达不了这个区别，所以它是枚举 |
+| D289 | 12-20 | **消息是约定时，“哪个语言说话”也是约定** | Go 的 `syscall.Errno` 打印固定英文（中文 Windows 上也是），Rust 的 `io::Error` 跟随 locale。`said()` 把 `NotFound` 等几类映射成 Go 的句子，否则同一份输出随机器语言变化 |
+| D285 | 12-19 | **三方库可以用，自研不是目标**（用户显式解除约束） | 判断顺序：① 依赖树里已有 → 直接用；② 离线可得 → 加；③ 都不成 → 自己写。本轮临时换掉的两处：逐位 CRC → `crc32fast`（已在树中，字节零变化）；重写的 sha256-hex → 复用 `apps::client::sum`。**手写 zip 容器（D283）保留，理由是 `zip` crate 不在离线树里，不是偏好**——将来能联网时应该重新评估 |
 
 
 
@@ -5177,3 +5361,27 @@ Go 那边 `PUT /github` 已搬而 connect 的那一半没搬——§7-80）。
      sha256 不同，而解开后的文件逐个字节相同。这是 D282 的后果，不是残留 bug。
      如果将来有一个**按归档 sha256 校验发布**的外部流程，它会只认其中一边——到那时才需要
      决定“谁的 deflate”。在那之前，互换性（D282 的实测）就是判据。
+131. **`zip` crate 与离线依赖树（S55 新开，小事但会再撞）**：`archive::pack` 的容器是手写的
+     （D283），而 D285 把“三方库可以用”当成了前提——两者不矛盾，但需要写下来：
+     **`zip` 不在 `Cargo.lock` 里，本机离线加不上**。所以下一次有人要改打包逻辑、
+     或者要读一种当前 reader 不支持的 zip（如 zip64 大文件、加密条目），
+     第一件要查的是**能不能联网**，而不是“怎么写”。
+     能联网时的行动：把容器换成 `zip`，但保留 `packedAt` 常量与排序（D284），
+     并用 `pack-cmp.ps1` 的 23 条重跑一遍（它比的是解开后的文件，所以换实现不阻力）。
+132. **`theme new` 打的是 Go 语法，`theme list` 说它不能用（S56 新开，过渡态）**：
+     starter 是 Go 目录布局 + `html/template`（S55 逐字节对齐的产物），而 Rust 的渲染器
+     只画顶层 + minijinja。两者都对：`pack` 是**发布工具**（产物给两边生态用），
+     `list`/`build` 是**渲染工具**（画本站）。迁移期它们必然朝两个方向。
+     纯 Rust 之后 starter 要改成 minijinja 语法（同时 `pack` 的对拍目标从“与 Go 相同”
+     变成“能被这一侧解开”）——**在那之前不要把它当 bug 修**。
+133. **`theme list` 的 `problem` 是相对本引擎的（S56 定型）**：对拍 8/10，差的 2 条
+     是同一个 Rust 语法主题：Rust 说能画，Go 说
+     `offers layout "links" to page but has no layouts/page/links.html`。
+     这不是“还差两条要对上”，而是**这一列本来就是相对量**。任何把 `theme list`
+     输出当成环境无关事实的下游（脚本、CI 断言）都会在这里错。
+134. **`theme verify`/`add`/`use`/`remove` 与 plugin 六条尚未搬（S56 续）**：
+     `list` 已进（`themecmd.rs`）。`verify`（Go: `internal/themecheck` 321 行，build 与
+     serve 两路逐字节比）在 Rust 侧不平凡——Rust 的 build 与 serve 共用 `Pages`，
+     但 serve 会注入 live-reload（D279），所以差异真实存在，verify 要能把它论证成
+     “只差注入那一块”。`add`/`use`/`remove` 是写磁盘 + 改 `kite.yaml`，与 studio 的
+     `apps` 页同一件事，应该共一条写路径。

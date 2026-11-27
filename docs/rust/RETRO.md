@@ -3850,6 +3850,144 @@ zip 的压缩流有无限多种合法写法（同一个输入可以有很多种 
 反过来也成立：**看起来一样的地方，可能有一边是错的**。`base.html` 与
 `baseof.html` 只差 4 个字符，内容是同一份；但渲染器只认其中一个。
 
+### 补记：用户说“用三方库也没问题”
+
+这一轮里有几处手写其实是“写完了才想起来的”：
+
+| 手写的 | 本来就在树里的 | 代价 |
+|---|---|---|
+| 60 行逐位 CRC | `crc32fast` 1.5.5（`flate2` 的依赖） | 每字节一个 8 循环，换后**字节零变化** |
+| “归档的 sha256, in hex” | `apps::client::sum`，连函数名都是同一个意思 | 一条没人验证过的路径 |
+
+第二处特别典型：我不是“不会用库”，是**没有先搜一遍**。搜一个词
+（`fn hex` / `sha256`）就会看见它。
+
+这两处已经换掉了（字节完全不变，3615B 对 3615B），但**手写的 zip 容器保留**——
+原因变了：不是“我想自己写”，是 `zip` crate 不在离线依赖树里，加不上。
+
+所以真正的教训不是“用库”，而是：**先确认约束是真的**。
+“纯 Rust 不该引库”是个假设，我今天才知道它不成立；“离线只能用手头有的”
+是个事实，查一下 `Cargo.lock` 就知道。两个长得很像，都有可能是假的。
+
 ### 一句话
 
 **比字节，要比那些“只有一种写法”的字节。**
+
+---
+
+## S56 · 2026-12-20 · `theme list`，以及一个从没被读过的配置项
+
+### 做了什么
+
+| 文件 | 内容 |
+|---|---|
+| `rust/crates/kite-cli/src/themecmd.rs` | 新建 355 行：`themes()`/`installed()`/`list_rows()`/`list()`/`run_list()` + 5 条单测 |
+| `rust/crates/kite-cli/src/render/theme.rs` | +253 行：`Theme::new(root, name, language)`，层叠内置→`themes/<n>`→站点 `layouts/`；`Failure{Nowhere,Unusable}`；`origin()`；`installed_dir()`；`said()` |
+| `rust/crates/kite-cli/src/render/i18n.rs` | `Words::load` 改收一个查找回调，主题词表不再是静态切片 |
+| `rust/crates/kite-cli/src/render/site.rs` | 一行：把 `config.theme.name` 传下去；错误按 `Failure` 两类分别加不加 origin |
+| `rust/crates/kite-cli/src/packcmd.rs` | `ThemeCmd::List` 变体 + `run_theme` 分支 |
+| `rust/crates/kite-cli/src/archive.rs` | 60 行逐位 CRC → `crc32fast::hash` |
+| `rust/crates/kite-cli/src/main.rs` | `mod themecmd;` |
+
+### 第一处：配置里写着一个名字，代码从来没有读过它
+
+这是这一轮真正的收获，而且是**做别的事时撞上的**：写 `theme list` 要判断
+“这个主题能不能画”，于是去调 `Theme::new`，才发现它的参数里没有 name。
+
+后果不是少一个功能，是**把错误变成了产物**：
+
+```
+theme.name: bogus
+  Go   → kite: site: theme "bogus" not found in themes/
+  Rust → （正常构建完成，用的是内置主题）
+```
+
+站看上去是好的。没人会去查。
+
+判断错了的地方：我以为 S40–S55 的页面逐字节回归（14/14、site1/site2）已经
+证明主题层是对的。**它们证明的是“默认主题画得对”**，而默认主题恰好就是内置主题——
+**测例全都踩在最不会出错的那个分支上**。一组总是通过回归，先问它有没有换个输入
+的能力。
+
+### 第二处：两个引擎的主题不是同一个东西
+
+我一开始想“让 Rust 也能读 Go 的主题”。不能。
+
+| | Go | Rust |
+|---|---|---|
+| 目录 | `themes/<n>/layouts/*.html` | `themes/<n>/*.html` |
+| 语法 | `html/template` | minijinja |
+| manifest | `theme.yaml` | 同一个 `theme.yaml` |
+
+manifest 共享，模板不共享。这件事在 S40 就写在 HANDOFF 里了（“两套引擎语法与
+目录都不同”），我这一轮又差点忘了——因为 `static_files.rs` **早就支持主题**，
+那部分让人以为“主题已经搬完了”。
+
+**一半搬完比完全没搬更像搬完了。**
+
+### 第三处：错误的形状是类型，不是字符串
+
+Go 用两段代码表达“这话要不要说主语”：`themeFS` 的错误裸返，`theme.Load` 的加
+`themes/<name>: `。我第一版用一个 `anyhow` 硬把两者装进去，然后在 caller 里
+判断前缀——写到一半就知道不对：**前缀是上下文，不是装饰**。
+
+改成枚举之后，加不加由错误产生的地方决定。这不是把 Go 的控制流翻译成类型，
+是**让类型说出 Go 用两个函数位置说出的事**。
+
+同一步里，`empty` 目录的文案让我发现另一件事：
+
+```
+Go   → open theme.yaml: The system cannot find the file specified.
+Rust → open theme.yaml: 系统找不到指定的文件。   （未修时）
+```
+
+Go 的 `syscall.Errno` 打固定英文，不跟 locale；Rust 的 `io::Error` 跟。
+**错误消息也是输出**，它跟不跟 locale 变，是一个必须回答的问题。
+
+### 第四处：8/10 而不是 10/10，且这是对的
+
+`theme list` 对拍：五个站 ×（文本 + JSON）。
+
+| 站 | 结果 |
+|---|---|
+| 只有内置 / 非法名字 / 叫 default 的目录 / 空目录 | 4 条 same（文本与 JSON 各一轮）|
+| 一个 Rust 语法的 `good` 主题 | DIFF（两边都“对”）|
+
+差的是 `problem` 列：Rust 说能画，Go 说
+`theme default offers layout "links" to page but has no layouts/page/links.html`。
+
+我的第一反应是“还差两条要对上”。不对：**这一列的定义就是相对于本引擎**。
+对拍的正确目标不是 5/5，是能说清每一条差异为什么必须存在。
+（铁律 #209 就是这么来的。）
+
+### 一个我决定**不**解开的张力
+
+`theme new` 打的 starter 是 Go 语法（S55 跟 Go 逐字节对齐的产物），而同一轮的
+`theme list` 说 Go 语法主题“这个二进制画不了”。两条命令互相打脸。
+
+我没有改它，因为两者服务不同目的：`pack` 是发布工具（产物给两边生态），
+`list`/`build` 是渲染工具（画本站）。纯 Rust 之后 starter 要换成 minijinja，
+那时张力自然消失。**记在 §7-132，而不是“修”掉它。**
+
+### 验证
+
+- 单测 **277 passed**（+5），clippy `-D warnings` + fmt 干净
+- `theme list` 对拍 **8/10 逐字节相同**，2 条已归因
+- site1 逐字节回归 **14/14**（i18n 修复后：`Skip to content` 曾因 `strip_prefix` 丢失）
+- 纯血 e2e **20 passed / 1 failed**（`github.spec.ts`，§7-119）
+- `database is readonly` 在 **HEAD** 跑 5 遍也 2/15 红 → 既有 flake，不当回归追
+
+### 未验证的假设
+
+1. **「serve 与 build 的页面逐字节相同」**：`Theme::new` 现在两边共用，但
+   serve 会注入 live-reload（D279）。`theme verify` 落地时这条会被真正测到；
+   现在它是推断。下一轮该做的是让 `verify` 输出“只差注入那一块”而不是“相同”。
+2. **「主题里的 `i18n/` 与内置顶层词表等价」**：我只测了内置主题叠加时
+   `Skip to content` 能拿到。一个装在 `themes/<n>/i18n/zh-CN.yaml` 的主题，
+   在 `language: zh-CN` 下拿不拿得到词，没测。
+3. **「`said()` 只会在没 manifest 时被调用到」**：我映射了三种 `ErrorKind`，
+   但只验证了 `NotFound`。权限拒绝、目录当文件两种情况没有实测输入。
+
+### 一句话
+
+**能被配置、但不能被读取的字段，比不存在的字段更危险——它看起来生效了。**

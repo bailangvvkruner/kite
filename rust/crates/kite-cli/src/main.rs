@@ -68,6 +68,8 @@ mod setup;
 mod site;
 mod taxonomies;
 mod theme;
+// Which themes a site can choose, and whether the one it named can be drawn.
+mod themecmd;
 mod trash;
 mod update;
 mod url;
