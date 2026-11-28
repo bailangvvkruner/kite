@@ -79,15 +79,24 @@ pub struct State {
 
 impl State {
     /// Opens the project this server was started in.
+    ///
+    /// `owns_index` is `Serve::owns_the_index`: it says that this process is
+    /// the project's indexer as well as its reader, and the read model has to
+    /// know, because the two handles Turso keeps one of per file would
+    /// otherwise disagree about which one is allowed to write.
     pub async fn open(
         root: &std::path::Path,
         writable: bool,
         may_open: bool,
         setup: Option<Arc<crate::setup::Setup>>,
         drafts: bool,
+        owns_index: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let project = Live::open(root)?;
-        let index = Arc::new(ReadModel::new(root.join(crate::project::INDEX_PATH)));
+        let index = Arc::new(ReadModel::new(
+            root.join(crate::project::INDEX_PATH),
+            owns_index,
+        ));
         let guard = Guard::new(crate::auth::open(root)?);
         Ok(Arc::new(Self {
             live: project,

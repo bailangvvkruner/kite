@@ -18,10 +18,20 @@
 //!   database, and a writer needs the shared-memory file beside that log to
 //!   itself for a moment. A reader holding either one is a writer that gets
 //!   `SQLITE_BUSY` -- or, on Windows, `permission denied` before it starts.
-//!   So every read opens the index read-only, answers, and drops the handle;
-//!   the open costs a `stat` and a header read, which is nothing next to the
-//!   query, and the indexer is never made to wait for a reader that has
-//!   already gone.
+//!   So every read opens the index, answers, and drops the handle; the open
+//!   costs a `stat` and a header read, which is nothing next to the query, and
+//!   the indexer is never made to wait for a reader that has already gone.
+//! * Read-only exactly when another process writes. Turso keeps one `Database`
+//!   per file per process and hands it to whoever opens the file next, whatever
+//!   flags they asked for. A read-only handle therefore does not just read: it
+//!   leaves behind an object that the next writable open in this process is
+//!   given instead of the writable one it asked for, and the answer to that
+//!   open is `database is readonly`. Since the writer and the reader are the
+//!   same process whenever this server keeps the index (see
+//!   `Serve::owns_the_index`), the reader opens it writable too, and the one
+//!   database is shared rather than fought over. When the Go server is the
+//!   indexer, this process never opens a writer and read-only is what keeps the
+//!   reader from even being able to.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -85,9 +95,16 @@ pub struct Term {
 /// The read model, as long as there is one.
 pub struct ReadModel {
     path: PathBuf,
+    /// Whether this process is also the one that writes the file.
+    ///
+    /// It decides the flags every read is opened with, and it has to: the
+    /// writer is not only another library here, it is the same process, and
+    /// Turso's one-database-per-file registry turns the wrong flags into a
+    /// writer that cannot open its own index (see the module's second habit).
+    writes: bool,
 }
 
-/// An open read-only index, alive for one query.
+/// An open index, alive for one query.
 ///
 /// The database is held rather than just the connection because dropping the
 /// connection is not enough: Turso keeps one database object per file per
@@ -99,21 +116,23 @@ pub struct Reader {
 }
 
 impl ReadModel {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    /// The read model of a project, told whether this process also writes it.
+    pub fn new(path: PathBuf, writes: bool) -> Self {
+        Self { path, writes }
     }
 
     /// A connection for the length of one read.
     ///
     /// Opened, used and dropped inside the call that needed it, rather than
-    /// kept across requests. A read-only handle still maps the shared-memory
-    /// file beside the write-ahead log, and holding that mapping while the Go
-    /// server tries to write costs it a `SQLITE_BUSY` it cannot retry out of:
-    /// reconcile runs once per watcher settle, and a settle that loses its
-    /// write is a save that never reaches the list. Opening a local database
-    /// is a `stat` and a header read, which is the cheap half next to the query
-    /// this is about to run -- so the handle is dropped with the answer, and
-    /// the writer is never made to wait for a reader that has already gone.
+    /// kept across requests. A handle -- read-only or not -- still maps the
+    /// shared-memory file beside the write-ahead log, and holding that mapping
+    /// while another process writes costs it a `SQLITE_BUSY` it cannot retry
+    /// out of: reconcile runs once per watcher settle, and a settle that loses
+    /// its write is a save that never reaches the list. Opening a local
+    /// database is a `stat` and a header read, which is the cheap half next to
+    /// the query this is about to run -- so the handle is dropped with the
+    /// answer, and the writer is never made to wait for a reader that has
+    /// already gone.
     async fn reader(&self) -> anyhow::Result<Option<Reader>> {
         // Absent until the first index is written, and a project without one
         // answers "nothing" rather than opening a database that is not there:
@@ -126,10 +145,12 @@ impl ReadModel {
             .path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("index path is not utf-8: {}", self.path.display()))?;
-        // See `connect`: read only, because the writer is often another
-        // process and always another library.
+        // Read only when the writer is another process, and read-write when it
+        // is this one: the registry above hands the object to whichever open
+        // comes next, so a read-only handle left alive by this server makes its
+        // own writer's open come back "database is readonly".
         let db = Builder::new_local(path)
-            .read_only(true)
+            .read_only(!self.writes)
             .build()
             .await
             .map_err(|err| anyhow::anyhow!("open {}: {err}", self.path.display()))?;
@@ -711,5 +732,53 @@ fn optional_integer(value: Value) -> anyhow::Result<Option<i64>> {
     match value {
         Value::Null => Ok(None),
         other => Ok(Some(integer(other)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Turso hands the next open of a file the database this process already
+    /// has, whatever flags that open asked for. A server that owns the index
+    /// answers a list with a handle per query and reconciles on every watcher
+    /// settle, so the two are open at once: a reader opened read-only leaves an
+    /// object behind that the writer's open is given instead, and the pass says
+    /// `database is readonly` and never reaches the list. The reader has to be
+    /// opened the way the writer will want the file.
+    #[tokio::test]
+    async fn a_reader_does_not_poison_the_writer_of_its_own_index() {
+        let root = tempfile::tempdir().unwrap();
+        kite_index::write::Writer::open(root.path())
+            .await
+            .unwrap()
+            .reconcile(&[])
+            .await
+            .unwrap();
+
+        let model = ReadModel::new(root.path().join(crate::project::INDEX_PATH), true);
+        // Held across the writer's open, the way an answer in flight is.
+        let reader = model.reader().await.unwrap().expect("the index is there");
+        assert!(model.get("no-such-id").await.is_ok());
+
+        let writer = kite_index::write::Writer::open(root.path())
+            .await
+            .expect("the writer opens over a reader of the same file");
+        writer
+            .reconcile(&[])
+            .await
+            .expect("and reconciles through it");
+        drop(reader);
+    }
+
+    /// The same file, read by a process that is not its writer: nothing is
+    /// there until the indexer has written something, and asking must not make
+    /// an index that the indexer would disagree with.
+    #[tokio::test]
+    async fn a_project_with_no_index_answers_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let model = ReadModel::new(root.path().join(crate::project::INDEX_PATH), false);
+        assert!(model.get("anything").await.unwrap().is_none());
+        assert!(!root.path().join(crate::project::INDEX_PATH).exists());
     }
 }

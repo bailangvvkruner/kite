@@ -244,6 +244,7 @@ impl Serve {
             !elsewhere,
             waiting.then(crate::setup::Setup::new),
             self.drafts,
+            self.owns_the_index(),
         )
         .await?;
         // The read model the studio reads from. Indexing before the socket is
