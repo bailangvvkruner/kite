@@ -20,45 +20,33 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.54（S59）与 §7。
-> 一句话现状（S59 结束，2026-11-27）：**studio 的主题页与插件页答上了**——包括“它为什么不能用”那一列。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.55（S60）与 §7。
+> 一句话现状（S60 结束，2026-11-28）：**studio 的两张列表页答上了，`--impl=rust` 那条路上三个真 bug 也修掉了**。
 > **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
 > 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
 > **API**：66 条路由里 **52 条真的作答、14 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
+> 14 条里最前面的是 `PUT /github`（Connect GitHub）与 `POST /export`（导出）。
 > **主题/插件的 JSON**：6 条路由 × 2 种语言 = 12 条，**8 条逐字节**；那 4 条差异全来自**一个 Go 模板主题**
 > （`paper`），换成 `default` 就是 12/12（§7-146、铁律 #218）。
-> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同。
-> **e2e 20/21**（唯一红 `github.spec.ts` = `PUT /github` 501，§7-119）。
-> 14 条 501 里最前面的是 `PUT /github`（Connect GitHub）与 `POST /export`（导出）。
-> 一句话现状（S55 结束，2026-12-19）：**从空文件夹到发布、再到打自己的主题和插件，一条 Rust 的路已经不缺环节**。
-> `--impl=rust` 下 **API、站点渲染、静态文件层都已逐字节对齐**，除了一小撮：
-> `PUT /github`（connect，真网络面）、`POST /site/pin`、`POST /export`、`/api/v1/openapi.json`（§7-82）、
-> `serveMade`（模板生成图）、插件 assets 根、用户插件 hooks。读取面十六条（`/setup` `/site` `/auth/session` `/account`
-> `/account/avatar` `/content-types` `/publish` `/github` `/settings` `/taxonomies*` `/contents` `/contents/{id}`
-> `/contents/{id}/media` `/apps` `/apps/{kind}/{id}` 与它的截图/图标）
-> + 写面十九条（上面十八条 + **`POST /preview`**）+ 预览四条（开/重画/关/看）+ **静态文件层**（bundle →
-> 项目 `static/` → 主题 `static/` → 主题 `assets/`，含压缩/Range/前置条件）。
-> 服务对拍 **102 条**、站点渲染两站 **66/67 页逐字节**（剩 1 页是高亮块内部，§7-84）、
-> 内容模型 **`order: weight`** 已落地；
-> 整站输出 **`kite build`** 八站对拍全同（site2 只有 D173 一处）；
-> **`kite serve` 现在是一个反向代理式的服务器**：后台重建器把站写成 `public/`（与 `kite build` 逐字节相同），
-> 页面从已发布的字节发出（`ETag` + `304`），构建失败时回落渲染；
-> **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）；
-> **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，表单填完就地写项目，
-> 产物与 Go 逐字节相同，建完同进程接着服务真站；
-> 性能 **14 胜 0 负**（文章页 c=64 33,182 rps vs Go 853）；
-> CLI 已搬 **9 条**（`version`/`new`/`init`/`doctor`/`build`/`serve`/`run`/`theme`/`plugin`），
-> 其中 `theme`/`plugin` 各 5 条子命令（`new`/`pack`/`list`/`use`/`remove` 与 `new`/`pack`/`list`/`enable`/`disable`）；
-> e2e 全量 **20 passed / 1 failed**（唯一那条是 `github.spec.ts`，根因是 `PUT /github` 还 501）；
-> 下一步的优先级由“用户会不会撞到”决定：`GET /themes` + `GET /plugins` → `PUT /github` → `POST /export`
-> → `GET /openapi.json`，然后才是 `theme add`/`verify` 与剩下的 12 条 CLI。
+> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（S59 量的，S60 未变——构建侧本轮没有改动）。
+> **`--impl=rust`（Go 主机 + Rust 子进程）**：S59 之后这条路上藏着三个 bug，S60 全部修掉并各自留了判据——
+> 索引读句柄污染本进程的写（D303）、交接少传 `--admin`（D305）、页面压缩之后再注入脚本（D304）。
+> 交接对拍 `go test ./internal/serve/ -run TestTheRust` 本轮重跑**全绿**（171s）。
+> **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）。
+> **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，产物与 Go 逐字节相同。
+> **`kite serve` 是一个反向代理式的服务器**：后台重建器把站写成 `public/`，页面从已发布的字节发出（`ETag` + `304`）；
+> 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
+> **e2e 20 / 1**：这一轮 Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
+> 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github` 501（§7-119、§5 的四个 bug 一节）。
+> 下一步的优先级仍由“用户会不会撞到”决定：`PUT /github` → `POST /export` →`GET /openapi.json`，
+> 然后才是主题/插件的写面（装/删/开关）、`POST /site/pin`，最后是剩下的 12 条 CLI。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）；剩 `PUT /github`、`POST /export`、`POST /site/pin` 与那 14 条里其余的写面 |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）；S60 修了 `--impl=rust` 三个真 bug（索引/交接/压缩），一个 handler 未搬；剩 `PUT /github`、`POST /export`、`POST /site/pin` 与那 14 条里其余的写面 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
@@ -781,6 +769,23 @@ go test -count=1 -run Parity -v ./internal/cli/
      于是 `screenshot` 空、`schema` 换成 `values`、标题回落到清单原文。换成 `default` 就是
      **12/12**。同一把尺子量两次得出两个数，不是数字骗人，是**尺子换了对象**。
      所以“8/12”这句话本身不完整，完整的是“8/12，异的那 4 条是一个已知不可画的比喻”。（§7-146）
+219. **[S60] 一个共用句柄的注册表会把“只读”变成整个进程的旗标**：Turso 每进程每文件一个 `Database`，
+     `lookup_in_registry` 把已经打开的那个对象交给下一次 open，**不管它要什么旗标**。所以“读永远
+     `read_only(true)`”在 `--impl=rust` 下会让本进程自己的写开拿到只读对象，答 `database is readonly`，
+     那一趟 reconcile 整段丢。**旗标不是一次查询的属性，是这个进程对这个文件的身份。**
+     写之前先问：这个文件是不是我写的？是就别用只读开（`ReadModel::new(path, writes)`，D303、§7-152）。
+220. **[S60] “把子进程起起来”和“子进程能答”是两件事**：`--impl=rust` 的交接要传下去的
+     不只是 `--write`，还有 `--admin`——父进程路由的 API，子进程得挂上同一套。少了它，父进程
+     转发、子进程拿站点自己的 404 页回答，看起来像“页面丢了”，其实是**旗标没传**（D305、§7-153）。
+221. **[S60] 压缩过的字节不能被当成“还没压缩的”再编辑**：先协商压缩、再往流尾追加脚本、再摘掉
+     `Content-Encoding`，结果是“一段 gzip + 一段明文”，而且**读的人从未被告知**。Go 的规则在
+     `writePage`（`server.go:883`）：开着重载就注入且**不压缩**，关着重载才协商。**“把压缩的名字
+     摘掉”不是解压**——它只让一个已经坏掉的字节序列不可诊断。修法是把“会不会被编辑”写进类型
+     （`render::Sent::{Negotiated, AsIs}`）并在出口断言（D304、§7-154）。
+222. **[S60] 搬完一条路由，指向它的测试就过期了**：`TestTheRustApiIsServedByAChildProcess` 从
+     写下（11-24 17:49）到 `/api/v1/site` 答 200（11-24 21:37）只隔四小时，而断言留了四天。
+     **一条绿的测试不能替你说明它验的是哪一版代码**：交接测试的证人必须是**仍然 501 的那条
+     路由**，每搬一条换一条（D306、§7-155）。
 
 ---
 
@@ -4927,6 +4932,131 @@ Rust 不模仿它。理由不是“我们更好”，而是**模仿一个 nil �
 
 ---
 
+### 5.55 S60：四个显示器之外的 bug —— 索引、交接、压缩，和三处过期的证据
+
+S59 结束时账面上是 52/14、e2e 20/21、全测绿。这一轮本来只打算补文档与测试，结果
+**每一个“顺手验一下”都翻出一条真 bug**，而且四条都在 `--impl=rust` 这条路上——也就是
+**只有把 Go 当外壳、Rust 当引擎时才会出现的形状**。这让本轮的价值不在新功能，在
+“那台机器本来就该这么答”。
+
+#### 第一步：Turso 的“只读”是整个进程的，不是这一次查询的（D303）
+
+`--impl=rust` 起一个 Go 主机 + 一个 Rust 子进程。索引归**答 API 的那一侧**（D273），于是
+Rust 既读又写。而 Rust 的读路径一直是“每次读 `Builder::new_local(path).read_only(true)`
+开→查→drop”（D274 的修法）。
+
+写的路径是 `reconcile`：watcher 每 settle 一次就走一趟。两条路径在同一个进程里同时活着，
+于是 Turso 的注册表把**先开的那个对象**交给后来的 open：读句柄先开、写开拿到的是它，
+回答 `database is readonly`。症状不是崩溃，是**那一趟索引更新整段丢**——列表页少一行，
+过一会儿又对，因为下一趟读先开。
+
+这条要记的是**错在哪一层**：`read_only(true)` 这句话在“读一个别人写的库”时完全正确，
+在“读自己写的库”时是错的。判据不是查询，是**这个进程对这个文件的身份**。
+so `ReadModel::new(path, writes)`，`read_only(!self.writes)`，`writes = Serve::owns_the_index()`。
+
+单测 `a_reader_does_not_poison_the_writer_of_its_own_index` 拿“读句柄活着时写开还能成”
+当断言——**这条只有在把读句柄跨过写开持有的时候才红**，短命的读永远测不出来。
+
+#### 第二步：`--admin` 没跟着交接走（D305）
+
+S54 把 studio 与 API 的挂载变成旗标：`serve --admin=false` 不挂（铁律 #201）。`--impl=rust`
+的 `StartImpl` 起子进程时传的是 `--write`，没传 `--admin`——**于是父进程把 `/api/v1/*`
+路由给一个不挂 API 的子进程**，子进程拿站点自己的 404 页回答每一条转发。
+
+这个 bug 有一个很像“设计”的外表：交接走通了（子进程在答）、路由也到了（不是 502/503），
+唯一不对的是内容。`serve --port 0` 在 S54 之后就是那个形状——**要哪一半必须说**。
+
+#### 第三步：压缩过的字节被当成页面来编辑（D304）
+
+这一条是三个里最难看的一个。`--impl=rust` 下浏览器问一个页面（带 `Accept-Encoding: gzip`），
+`render::page` 协商压缩、`Pages::injected` 往后面追一段 live-reload 的 `<script>`，然后
+`headers.remove(CONTENT_ENCODING)`。读者因此拿到：一段压缩流 + 一段明文脚本，且**没有**
+任何头说它是压缩的。
+
+Go 的规则在 `writePage`（`internal/serve/server.go:883–910`）：**开着重载时页面注入后按
+identity（不压缩）发**；关着重载才协商压缩。两条不是性能取舍，是“这一段字节会不会被编辑”。
+
+修法是把这件事写成类型，而不是写在注释里：`render::Sent::{Negotiated, AsIs}`，由
+`Pages::sent()` 决定（有 reload hub 就是 `AsIs`），一路传到 `drawn()` 与 `static_files::served()`。
+`AsIs` 只对 **HTML 名字**生效（`encode::is_document`）——`style.css`、`rss.xml`、图片照常压缩，
+因为脚本只进页面。`injected` 里那句 `headers.remove(CONTENT_ENCODING)` 换成了
+`debug_assert!(…is_none(), "a page carrying the reload script is not compressed")`。
+
+**“把压缩的名字摘掉”不是解压。** 它只把一个已经坏掉的字节序列变得不可诊断；而脚本落在
+压缩流之后，浏览器看到的是一页没有重载脚本、也没有正文的页面。
+
+顺带一条：`internal/serve/impl.go` 起子进程时加了 `--live-reload=false`。理由是同一个——
+子进程答的页面不是它自己编辑的，一个没有广播者的 `<script>` 只是一个字节。
+
+#### 第四步：三处过期的证据
+
+四条里最贵的不是 bug 本身，是它们**为什么没被更早发现**：
+
+| 证据 | 过期在哪 | 现在 |
+|---|---|---|
+| `TestTheRustApiIsServedByAChildProcess` 的 `GET /api/v1/site` → 501 | `/site` 在测试写下四小时后（`4a4cc56`）就答 200 | 证人换成 `POST /api/v1/site/pin`（D306） |
+| `web/admin_parity_test.go` 的 `startRustServe` 没有 `--admin` | S54 之前 admin 是默认挂载的，之后不是 | 加 `--admin`，并写清 Go 侧对应 `Options{Admin:true}` |
+| `internal/cli/impl_e2e_test.go` 调 `implementation()` 少两个参数 | S60 给它加了 `admin` | 补 `false, false` |
+
+README 与文档一直说“交接走通了”，而那条测试在说同一句话的**旧版本**。
+**一条绿的测试不能替你说明它验的是哪一版代码。**
+
+#### 怎么会一次全找到：把 `--impl=rust` 真的起起来
+
+这不是“又跑一遍测试”。上一轮之后动过 `impl.go`（S52 的 spawn 参数）与 `serve.rs`（S54 的旗标），
+而这些点**只在 `--impl=rust` + 真实浏览器**这条路上同时被踩到：`go test ./...` 里没有一条同时
+起 Go 主机与 Rust 子进程并读页面；e2e 的 21 条 spec 里只有 `apps`/`editor` 那几条走真浏览器，
+其余的交接路径靠 `internal/serve` 的对拍（`StartImplOn`，本质上与 `serve` 同一个函数）。
+
+探针 `D:\aaa\tmp\s60-probe.ps1`（Go 主机 `--admin --write --impl=rust` + Rust 子进程）读出：
+
+```
+GET /  Accept-Encoding: gzip, deflate, br, zstd   200  encoding=  vary=Accept-Encoding  19114 B  first=3c21444f  script=True
+GET /  (no accept)                                200  encoding=  vary=Accept-Encoding  19114 B  first=3c21444f  script=True
+GET /api/v1/site  gzip                            200  239 B   first=7b227469  script=False
+```
+
+`3c21444f` 是 `<!DO`，脚本在页里、长度等于明文长度、没有 `Content-Encoding`——三条同时成立
+才叫“页是页”。修之前同一行是 `1f8b08`（gzip 魔数），长度是压缩后的，脚本在末尾。
+
+#### 量出来的数字
+
+| | S59 | S60 |
+|---|---|---|
+| `cargo test --workspace` | 496 | **500** |
+| `kite-cli --bins` | 319 | **323** |
+| clippy / fmt | 干净 | 干净 |
+| release 二进制 | 48,799,232 | **48,790,016** |
+| `go test ./...` | 全绿（除 img 环境红） | 全绿（同一条 img 环境红） |
+| `go test ./internal/serve/ -run TestTheRust` | 绿 | 绿（171s） |
+| e2e（Go 二进制） | 20 / 1 | 20 / 1 |
+| e2e（`--impl=rust`） | 未跑 | 20 / 1 |
+
+#### 验证
+
+- `cargo test --workspace` **500 条全绿**（323 + 3 + 2 + 28 + 144）；clippy `-D warnings` 干净；fmt exit=0
+- `go build ./...` / `go vet ./internal/serve/` 干净
+- `go test ./internal/serve/ -run TestTheRust` → `ok … 171.266s`（三条对拍全绿，含本轮改的 spawn 参数）
+- `go test ./... -count=1`：除 `internal/render/img` 的环境红（§7-8）外全绿
+- e2e 两遍（Go 与 `--impl=rust`）：**各 20 passed / 1 failed**，红的是同一条 `github.spec.ts`
+- `s60-probe.ps1`：见上表三行
+
+#### 提交形状
+
+这一轮拆成三次提交，一次一个 bug 家族：`a36b399`（只读注册表，S60a）、
+`adbcdf5`（`--admin` 交接，S60b）、`f9aad4e`（压缩与注入，S60c）。
+
+拆开之后，一件事只在拆开之后才看得见：`git add` 只看内容差异，不看“这个文件曾经是完整的”。
+`a36b399` 里的 `serve.rs` 因此掉了行尾换行，`cargo fmt --check` 在那个 HEAD 上是红的——
+工作区里它一直是好的，因为工作区那份是别处拷回来的。`f9aad4e` 一并补回。
+
+所以还多了一个哨兵：`D:\aaa\tmp\sentinel.ps1` 每见到一个新 HEAD，就在一个独立的 worktree 里
+按那个提交重跑 `gofmt`/`cargo fmt --check`/`clippy`/`cargo test`/`cargo build --release`/
+`go test ./internal/serve/ -run TestTheRust`/`go test ./...`（`internal/render/img` 那条环境红外），
+并把每条判据记进 `D:\aaa\tmp\sentinel\sentinel.log`。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -5230,6 +5360,10 @@ Rust 不模仿它。理由不是“我们更好”，而是**模仿一个 nil �
 | D300 | 11-27 | **studio 的 i18n 与渲染器的 i18n 是两个模块（`packs.rs` vs `render::i18n`）** | 同一个 `i18n/*.yaml`，两种读法：渲染器要**合并**（缺词回落到英语，页面上不能出现空字符串），列表页只要**这一种语言的包**、没有就照清单原文写。一个带参数的函数会把两种语义压成一个，于是“回落到英语”会悄悄漏进描述里 |
 | D301 | 11-27 | **Rust 不模仿 Go 在坏主题截图上的 nil panic** | `internal/api/themes.go:83` 在 `one.Theme == nil` 时仍解引用；标准库把 panic 关在一个连接里，客户端看到的是断连（curl 的 `000`）。模仿它要**刻意写一个会 panic 的分支**——那是唯一一种“为了对拍制造 bug”的写法。Rust 答 404 并说清为什么（§7-148） |
 | D302 | 11-27 | **`layouts_for` 的空 kind 是“全部”，不是“没有 kind”** | Go 的 `layoutsFor` 写 `if kind != "" && !l.ForType(kind)`；Rust 原来直接 `.filter(for_type(kind))`，于是只给 `page` 的 `links` 在详情里静默消失（155 字节）。`for_type("")` 自己的语义没错——错的是调用点把 `""` 当成了一个 kind（§7-149） |
+| D303 | 11-28 | **读索引的旗标跟着“谁写这个文件”走，不跟着这一次查询走** | Turso 每进程每文件一个 `Database`，`lookup_in_registry` 把已有对象交给下一次 open，不管它要什么旗标。于是“读永远 read_only”在 `--impl=rust` 下让本进程自己的写开拿到只读对象（`database is readonly`），那一趟 reconcile 整段丢。`ReadModel::new(path, writes)`，`read_only(!self.writes)`；判据是单测“读持有中写入者仍能开”（铁律 #219、§7-152） |
+| D304 | 11-28 | **“会不会被编辑”是渲染器的入参，不是后处理** | 页面在压缩之后被注入脚本、再删掉 `Content-Encoding`，结果是压缩流后面接一段脚本——读者从未被告知这是压缩。修法是把 `Sent::{Negotiated, AsIs}` 从调用方（`Pages::sent()`，有 hub 则 `AsIs`）一路传到 `drawn`/`served`；`injected` 只断言“没被压缩”，不再摘编码。**“把压缩的名字摘掉”不是解压**（铁律 #221、§7-154） |
+| D305 | 11-28 | **开关也要向下传：`admin` 与 `write` 一起进子进程** | `--impl=rust` 的父进程把 API 路由给子进程，子进程就得挂同一套 API。S54 把 studio/api 的挂载变成 `--admin` 旗标，而 `StartImpl` 没跟——父进程路由、子进程答站点 404。`StartImpl`/`StartImplOn` 收 `writable, admin`，`serve` 把 `admin` 传下去（铁律 #220、§7-153） |
+| D306 | 11-28 | **交接测试的证人是“仍然 501 的那条路由”，不是“当初那条”** | `GET /api/v1/site` 在测试写下四小时后就答了 200，断言却留了 4 天。这条测试绿着时它证明的是路由表，不是交接。证人换成 `POST /api/v1/site/pin`（本轮仍 501），并写进铁律：**每搬一条路由，交接测试的证人要换一条**（铁律 #222、§7-155） |
 
 
 
@@ -5855,3 +5989,26 @@ Rust 不模仿它。理由不是“我们更好”，而是**模仿一个 nil �
      要**合并**（语言 → 英语，缺词回落，页面上不能出现空字符串）；studio 的 `packs.rs`
      只要**这一种语言的包**，没有就照清单原文写描述。写“主题的另一种语言”时如果只想到
      渲染器，`GET /themes?language=zh-CN` 就会开始返回英语——而它看起来完全正常。
+
+152. **一个共用句柄的注册表会把“只读”变成进程的旗标（S60，D303）**：Turso 的 `DATABASE_MANAGER`
+     一个文件一个 `Database`，`lookup_in_registry` 把已有的那个**无论新开的人要什么旗标**都交给他。
+     于是 Rust 侧“每次读都 `read_only(true)` 开一个”在 `--impl=rust` 下变成：读句柄留在注册表里，
+     接着 `reconcile` 的写开拿到的是那个只读对象，答 `database is readonly`，那一趟索引更新就整段丢了。
+     **错的是把旗标当成每次 open 的属性，而它其实是整个进程对这个文件的身份的一部分。**
+     修法不是让读容忍错误，是让读按“谁写这个文件”来开（`ReadModel::new(path, writes)`，
+     `read_only(!self.writes)`）。判据是一条单测：读句柄活着时写开还能成（D303、§5.55、铁律 #219）。
+153. **“把子进程起起来”和“子进程能答”是两件事（S60）**：`--impl=rust` 的交接在 S54 之后少了 `--admin`，
+     于是父进程把 API 路由到子进程、子进程答的是站点自己的 404 页——**路由在、内容不在**。
+     这不是子进程坏了，也不是代理坏了；是同一扇门两侧各占一半：`serve --port 0` 不带 `--admin`
+     就是“不挂 studio/api”（S54 把它变成旗标）。**任何把 `serve` 起在测试或脚本里的地方都要说清
+     它要答哪一半**——`web/admin_parity_test.go` 与 `internal/serve/impl_parity_test.go` 各缺一次，
+     两个测试的读法也因此必须各自补一行才成立（铁律 #220）。
+154. **压缩过的字节不能被当成“还没压缩的”再编辑（S60，D304）**：`--impl=rust` 下页面是 gzip/br/zstd 之后
+     才 `inject` 的，而注入随后把 `Content-Encoding` 删掉——读者拿到的是一段“没说自己是压缩的”压缩流，
+     脚本落在流之后而不是页面里。Go 的规则在 `writePage`（`server.go:883`）：开着重载就注入并**不压缩**，
+     关着重载才协商压缩。**“把压缩的名字摘掉”不是解压**：它只让一个已经坏掉的字节序列变得不可诊断。
+     修法是把这件事写进类型（`render::Sent::{Negotiated, AsIs}`）并在 `injected` 里断言它没被违反（D304、铁律 #221）。
+155. **搬完的路由会让指向它的测试过期（S60）**：`TestTheRustApiIsServedByAChildProcess` 从 `d14cb60`（11-24 17:49）
+     起一直拿 `GET /api/v1/site` 当“还没搬”的证据，而 `/site` 在 `4a4cc56`（11-24 21:37，四小时后）就答 200 了。
+     那条测试此后绿着，但它证明的是“交接走通了”，不是“子进程在答”——直到这一轮实测红。
+     判据是 **`--impl=rust` 的交接测试必须指向一条仍然 501 的路由**，并且每搬一条就换一条（D306、铁律 #222）。

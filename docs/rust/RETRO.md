@@ -4309,3 +4309,117 @@ rs  404  {"error":{"code":"not_found","message":"this theme has no screenshot"}}
 ### 一句话
 
 **一个差异要先能指名到一个对象，才配被算成一个数字。**
+
+---
+
+## S60（11-28）：三个 bug 与三处过期的证据
+
+这一轮开工时没有排定的 handler。计划是“把 S59 之后那些只在一台机器上才成立的判断补成证据”——
+结果**每补一处都翻出一条真 bug**，而且四条都在同一条路上：`--impl=rust`（Go 主机 + Rust 子进程）。
+一个 handler 都没搬，`api-cover` 还是 52/14，而这一轮修掉的东西比再搬两个 handler 重要。
+
+### 第一步：只读不是一次查询的属性（D303）
+
+`--impl=rust` 下索引归答 API 的那一侧（D273），所以 Rust 既读又写。读路径是“每次读开一个
+`read_only(true)`”（D274）；写路径是 watcher settle 后的 `reconcile`。两条在同一进程里活着，
+于是 Turso 的注册表把**先开的读句柄**交给后来的写开，答 `database is readonly`，那一趟索引
+更新整段丢。
+
+发现它的方式不是读代码：我把 `--impl=rust` 起起来、改一个文件、看 studio 的列表页——它少一行，
+再刷一次又对。**“偶尔对”这个形状说明的是两条路径的先后次序，不是数据坏了。**
+
+修法：`ReadModel::new(path, writes)`，`read_only(!self.writes)`，`writes = Serve::owns_the_index()`。
+判据是一条单测（`a_reader_does_not_poison_the_writer_of_its_own_index`），**它只有在把读句柄
+跨过写开持有的时候才红**——原来那类“读完就 drop”的测试永远测不出来。
+
+### 第二步：`--admin` 没跟着交接走（D305）
+
+S54 把 studio/api 的挂载变成 `--admin` 旗标。`--impl=rust` 的 `StartImpl` 传了 `--write`
+却没传 `--admin`：父进程把 `/api/v1/*` 路由给一个**不挂 API** 的子进程，子进程拿站点自己的
+404 页回答每一条转发。
+
+这条 bug 的外表很像“设计”：交接走通了、路由也到了（不是 502/503），只有内容是错的。
+**“把子进程起起来”和“子进程能答”是两件事。**
+
+### 第三步：压缩过的字节被当成页面来编辑（D304）
+
+`--impl=rust` 下浏览器带 `Accept-Encoding: gzip` 问页面时，`render::page` 先协商压缩，
+`Pages::injected` 再往流尾追一段 `<script>`，然后 `headers.remove(CONTENT_ENCODING)`。
+读者拿到的是“一段压缩流 + 一段明文”，且没有任何头说它是压缩的。
+
+Go 的规则在 `writePage`（`server.go:883–910`）：**开着重载就注入且不压缩**，关着重载才协商。
+修法是把“会不会被编辑”写进类型（`render::Sent::{Negotiated, AsIs}`，由 `Pages::sent()` 决定），
+`AsIs` 只对 **HTML 名字**生效，`injected` 里的 `remove(CONTENT_ENCODING)` 换成 `debug_assert`。
+顺带把子进程的 spawn 加了 `--live-reload=false`。
+
+### 第四步：三处过期的证据（D306）
+
+三条 bug 都没在更早的时候被发现，原因不是它们难，是**它们的证据在验旧版本的代码**：
+
+| 证据 | 什么时候过期 |
+|---|---|
+| `TestTheRustApiIsServedByAChildProcess` 拿 `GET /api/v1/site` 当“还没搬”的证人 | `/site` 在测试写下四小时后（`4a4cc56`）就答 200 |
+| `web/admin_parity_test.go` 的 `startRustServe` 不带 `--admin` | S54 把 admin 变成旗标之后 |
+| `internal/cli/impl_e2e_test.go` 调 `implementation()` 少两个参数 | S60 给它加了 `admin` |
+
+证人换成仍 501 的 `POST /api/v1/site/pin`，并写进铁律 #222：**每搬一条路由，交接测试的证人要换一条。**
+
+### 数字
+
+| | S59 | S60 |
+|---|---|---|
+| API 作答 / 501 | 52 / 14 | 52 / 14（未搬） |
+| `cargo test --workspace` | 496 | **500** |
+| `kite-cli --bins` | 319 | **323** |
+| release 二进制 | 48,799,232 | **48,790,016** |
+| `go test ./...` | 全绿（除 img 环境红） | 全绿（同一条 img 环境红） |
+| e2e（Go） | 20/21 | 20/21 |
+| e2e（`--impl=rust`） | 未跑 | 20/21（同一条红） |
+| Rust 行数 | 49,176 | 49,428 |
+
+### 验证
+
+- `cargo test --workspace` **500 条全绿**（323 + 3 + 2 + 28 + 144）
+- `cargo clippy --workspace --all-targets -- -D warnings` 干净（修了 `items-after-test-module`）；`cargo fmt --all --check` exit=0
+- `go test ./internal/serve/ -run TestTheRust` → `ok … 171.203s`（重建 release 之后重跑）
+- `go test ./web/ -run TestTheRust` → ok（`startRustServe` 带 `--admin` 之后，301/200 vs 404 的差异消失）
+- `go test ./... -count=1`：除 `internal/render/img` 的环境红（§7-8）外全绿
+- e2e 两遍（Go 与 `--impl=rust`）：各 20 passed / 1 failed
+
+### 哪里判断错了
+
+1. **「e2e 那条红是 `PUT /github` 501」——错了两轮。** S59 与 S58 的文档都这么写，我自己也照着它
+   排优先级。本轮把 `KITE_BIN` 指向 Go 二进制再跑一遍：**同一条 spec 同样红**。它自己用 `page.route`
+   把 `**/api/v1/github` 打桩了，两个实现都不会被问到；红在 `github.spec.ts:58` 的点击，30 秒超时，
+   调用记录是 `element was detached from the DOM, retrying`。**一个在两种实现下都以同样方式变红的
+   测试，不能当实现差异的信号。** 这条纠正已经写进 COMPARISON §7。
+2. **「交接测试是绿的，所以交接是通的」——绿的是四天前的那条断言。** 我没在 S54 之后重新读
+   `TestTheRustApiIsServedByAChildProcess` 的证人是谁；直到这一轮它红，才发现证人四小时后就过期了。
+   **一条测试绿着，只说它上次跑时那句话成立。**
+3. **「`cargo test` 全绿就说明 Rust 侧没被 S52/S54 改坏」**：读的旗标与接管的旗标都不在
+   `cargo test` 的视野里——它们跨进程，只在 `--impl=rust` 上成立。**跨进程的约定没有单测能替它说话。**
+
+### 对计划的修正
+
+- 优先级表前四条不变（`PUT /github` → `POST /export` → 主题/插件写面 → `GET /openapi.json`），
+  但**“e2e 唯一红”不再是它们中的任何一条的理由**：那条 spec 在两种实现下都红。
+- 新增一条每轮固定动作：**每搬完一条路由，去改 `impl_e2e_test.go` 的证人。**（铁律 #222）
+- `run_in_background` 式的长跑（`go test ./...` 约 5 分钟、`-run TestTheRust` 约 3 分钟、e2e 约 2 分钟）
+  这一轮全是前台跑，没有一次因为超时被截断；下一轮继续这样，不要拿“跑不动”当理由。
+
+### 未验证的假设
+
+1. **「三个 bug 都在 `--impl=rust` 上」**：D303/D304/D305 都是在“Go 主机 + Rust 子进程”这条路上
+   触发或暴露的。纯 Rust 单独跑时 D303 也成立（同进程读写），但我没有为它造一个纯 Rust 的端到端
+   场景——判据仍是单测。
+2. **「`--live-reload=false` 是子进程应有的形状」**：我按“子进程不编辑它的页面”推出这条，
+   并让对拍两侧都不开重载。没验证过“若子进程也开重载，页面会怎样”——它不是本轮的目标，
+   但如果将来 Rust 单独当主机，这条假设就要重新看。
+3. **「500 条测试里新增的 4 条覆盖了这三个 bug」**：D305 的判据是仓库里已有的对拍（`TestTheRust`），
+   不是新单测；`--admin` 缺失时它红，这一点本轮实测过（`web/` 那条 301/200 vs 404）。
+   D304 的判据是 `s60-probe.ps1` 的三行，不是单测——`render/mod.rs` 里那条单测只钉住
+   “会编辑的页面不进压缩”，钉不住“注入之后编码头不在”。
+
+### 一句话
+
+**一个 bug 修完要问的不是“还红不红”，是“哪条证据本该早就红”。**

@@ -1,6 +1,6 @@
 # 纯 Rust 与 Go：对齐状态
 
-日期 2026-11-27。分支 `rust`，HEAD `19d4686` + 本轮（S59）。
+日期 2026-11-28。分支 `rust`，HEAD `333b258` + 本轮（S60）。
 Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 
 所有数字都是本轮跑出来的，不是估的。每条都注明了怎么跑、跑在哪棵树上。
@@ -175,6 +175,27 @@ GET  /previews/t/index.html 404
 
 `/themes` 与 `/plugins` 的 GET 在 S58 还是 studio 的两个空页面，本轮答上了（§5.54）。
 
+### 这一轮在 `--impl=rust` 上抓到的四个 bug
+
+上一轮之后楼里动过 `impl.go`（S52 的 spawn 参数）与 `serve.rs`（S54 把 studio 变成旗标）。
+这一轮把 `serve --impl=rust` 真的起起来读页面，四个 bug 全部落在这条路上——**只有「Go 当外壳、
+Rust 当引擎」才会出现的形状**，`go test ./...` 与 e2e 都没有一条同时踩到它们。
+
+| # | 症状 | 错在哪 | 判据（可执行） |
+|---|---|---|---|
+| A | `--impl=rust` 下索引更新整段丢（列表页少一行，下一趟又对） | Turso 每进程每文件一个 `Database`，先开的读句柄（`read_only(true)`）被后来的写开拿到，答 `database is readonly` | 单测「读句柄活着时写开还能成」（D303） |
+| B | 父进程把 `/api/v1/*` 路由给子进程，子进程每条都用站点自己的 404 页回答 | `StartImpl` 起子进程时传了 `--write` 没传 `--admin`；S54 之后不带 `--admin` 就是不挂 API | `go test ./internal/serve/ -run TestTheRust` 与 `web/` 的对拍（D305） |
+| C | `--impl=rust` 下页面是「一段 gzip 流 + 末尾一段明文脚本」，且没有 `Content-Encoding` | 渲染器先协商压缩，注入再往压缩流后面追加并摘掉编码头 | `s60-probe.ps1`：`first=3c21444f`（`<!DO`）、脚本在页内、无 `Content-Encoding`（D304） |
+| D | 交接测试绿了 4 天，而它证明的事早就不成立 | 证人 `GET /api/v1/site` 在测试写下四小时后（`4a4cc56`）就答 200，此后断言等于空转 | 证人换成仍 501 的 `POST /api/v1/site/pin`（D306、§7-155） |
+
+前三条不是新功能，是**这台机器本来就该这么答**：一条读的旗标、一个没传下去的开关、一句「把压缩的名字
+摘掉」。第四条是它们的共同原因——**三处过期的证据**（交接测试的证人、两个测试里的 `serve` 调用各少
+一次 `--admin`）让 S54 之后的这些改动都没有被读到过。
+
+修法都写进了类型或旗标，不写在注释里：`ReadModel::new(path, writes)` → `read_only(!self.writes)`；
+`StartImpl(…, writable, admin bool, …)` → `--admin`；`render::Sent::{Negotiated, AsIs}` → `AsIs` 时
+页面按 identity 发、`injected` 断言「带重载脚本的页面不是压缩的」。
+
 ---
 
 ## 6. 主题与插件：12 条 JSON 对比，8 条逐字节
@@ -222,8 +243,14 @@ Rust 不会去模仿一个 nil 解引用；这条差异记录在 §7-148，不�
 
 ## 7. studio 的页面：能看到几个真页面
 
-e2e 21 条（`--workers=1`，`KITE_BIN` 指向 Rust 二进制）：**20 绿 1 红**。
-红的是 `github.spec.ts`（`PUT /github` 501）。
+e2e 21 条（`--workers=1`）：**20 绿 1 红**。这一轮跑了两遍——`KITE_BIN` 指向 Go 二进制、
+以及 `KITE_SERVE_IMPL=rust` 让 Go 主机驱动 Rust 子进程——**两遍是同一条红**。
+
+红的是 `github.spec.ts`，但**红的原因不是 `PUT /github` 501**：那条 spec 自己用 `page.route`
+把 `**/api/v1/github` 打桩了，两个实现都不会被问到。它红在 `github.spec.ts:58` 的 Connect 点击——
+30 秒超时，调用记录是 `element was detached from the DOM, retrying`，即一个**前端定位竞态**。
+`PUT /github` 501 是真的（§5 的 14 条里第一条），但**它不是这条 spec 红的原因**。
+一个在两种实现下都以同样方式变红的测试，不能当实现差异的信号。
 
 绿的 20 条覆盖：编辑器读写（`editor`）、保存后索引跟随（`watching`）、发布面板（`publish`）、
 设置（`settings`）、会话（`session`）、列表（`list`）、安装应用（`apps`）、release 提示（`release`）。
@@ -239,26 +266,27 @@ e2e 21 条（`--workers=1`，`KITE_BIN` 指向 Rust 二进制）：**20 绿 1 �
 
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
-| Go 非测试（`internal/` + `cmd/`） | 152 | 41,094 | — |
-| Go 测试 | 124 | 36,376 | 813 个 `func Test*` |
-| Rust `kite-cli` | 75 | 36,111 | 309 |
+| Go 非测试（`internal/` + `cmd/`） | 152 | 41,118 | — |
+| Go 测试 | 124 | 36,382 | 813 个 `func Test*` |
+| Rust `kite-cli` | 75 | 36,363 | 311 |
 | Rust `kite-site` | 17 | 11,221 | 144 |
 | Rust `kite-index` | 6 | 1,683 | 28 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **100** | **49,176** | **483 个 `#[test]`** |
+| **Rust 合计** | **100** | **49,428** | **485 个 `#[test]`** |
 
-`#[test]` 之外还有 **13 个 `#[tokio::test]`**，所以一次 `cargo test --workspace` 跑的是 **496 条**。
-（上一提交（HEAD）的同一个量是 97 文件 / 47,359 行 / 463+13；本轮 +3 文件、+20 条单测。）
+`#[test]` 之外还有 **15 个 `#[tokio::test]`**，所以一次 `cargo test --workspace` 跑的是 **500 条**。
+（上一提交（HEAD `333b258`）的同一个量是 100 文件 / 49,176 行 / 483+13 = 496；本轮 +2 条 `#[test]`、
++2 条 `#[tokio::test]`，全是 S60 那三个 bug 的判据——**没有一条是新功能**。）
 
 如果把整个仓库都算上（多两个 `embed.go`：`web/`、`themes/`），Go 是 **154 文件 / 41,190 行**、
 **125 测试文件 / 36,577 行 / 815 个 `func Test*`**。表里用 `internal/`+`cmd/` 的口径，
 是为了与上一轮同口径比较。
 
-Rust 的单测数（483）只有 Go（813）的 59%，但 Rust 有 Go 没有的对拍脚本
+Rust 的单测数（485）只有 Go（813）的 60%，但 Rust 有 Go 没有的对拍脚本
 （`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`…），补的是
 "两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-`kite-cli --bins` **319 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,799,232 字节。
+`kite-cli --bins` **323 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,790,016 字节。
 
 ---
 
@@ -266,7 +294,7 @@ Rust 的单测数（483）只有 Go（813）的 59%，但 Rust 有 Go 没有的�
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | `PUT /github` | studio 连不上 GitHub（e2e 唯一红） |
+| 1 | `PUT /github` | studio 连不上 GitHub（真用户会撞；e2e 那条红与此无关，见 §7） |
 | 2 | `POST /export` | 导出按钮 |
 | 3 | `POST /themes` / `DELETE /themes/{name}` | 从索引装/删主题（主题页的“安装”与“删除”） |
 | 4 | `POST /plugins` / `DELETE` / `PUT …/enabled` | 装/删/开关插件（插件页的全部写动作） |
@@ -293,6 +321,8 @@ Rust 的单测数（483）只有 Go（813）的 59%，但 Rust 有 Go 没有的�
 - 本轮量的 12 条 JSON 里 4 条差异全部来自**一个 Go 模板主题**：这不是 8/12 的进度，
   是“换一把尺子就是 12/12”。**对拍的差异必须先归到一个对象上，再谈数量**（铁律 #218）。
 - Go 在 `/themes/broken/screenshot` 上的 nil panic 是上游 bug，Rust 不模仿（§7-148）。
+- S60 一个 handler 都没搬，但 `--impl=rust` 这条路上的**索引写、API 挂载、页面压缩**三个真 bug 修掉了。
+  它们此前都「看起来是对的」，因为它们各自的证据在验旧版本的代码（D303–D306）。
 
 ---
 
@@ -316,6 +346,13 @@ powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\cmd-cmp.ps1
 # 注入（build 侧 / serve 侧）
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\inj-cmp.ps1
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\inj-serve.ps1
+
+# `--impl=rust` 的一台机器：页面是不是页面、脚本在不在页里、索引写有没有丢（S60）
+powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\s60-probe.ps1
+
+# 交接的三条对拍（Go 主机 + Rust 子进程）
+cd D:\aaa\git\github\kite; $env:KITE_RUST_BIN = "rust\target\release\kite.exe"
+go test ./internal/serve/ -run TestTheRust
 
 # e2e（KITE_BIN 指向 Rust 二进制）
 cd D:\aaa\git\github\kite\web
