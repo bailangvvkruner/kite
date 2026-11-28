@@ -4547,3 +4547,153 @@ Go 的 `readAccount` 一直返回 `git: .kite/secrets/github.json: …`。这一
 ### 一句话
 
 **“先问完再写”不是风格，是那条 handler 能被拒绝得起的唯一理由。**
+
+## S62（11-28）：导出的东西就是构建出来的东西，以及一个藏在文件开头的符号
+
+这一轮开工时排定的只有一条 handler：`POST /api/v1/export`。它是 13 条 501 里 studio 上还剩的
+**最显眼的一个**（导出按钮），也是第一条**必须与另一个子系统逐字节同意**的 handler——
+作者下载的站，必须就是 `kite build` 会写的那个站。
+
+它本身只花了半轮。另外半轮花在它顺路挖出来的两个真分叉上。
+
+### 第一步：不给站点第二个看法
+
+最容易写错的版本是“导出 = 扫 content → 渲染 → 打包”。那会让导出拥有**第二套渲染逻辑**，
+于是 `kite build` 修了一个 bug 而导出没修，或者反过来。作者下载下来的站和他的预览不一样，
+而他没有任何办法看出差在哪。
+
+所以 `pack()` 只做两件事：
+
+1. 让 `build::perform` 出一份到自己的临时目录（`kite-export-{pid}-{nanos}`，`Drop` 里删）；
+2. 把文件从磁盘读回来写进归档。
+
+它**不查索引、不扫目录、不算 URL**。归档里的每一个字节都经过了那条 `kite build` 每天都走的代码。
+
+代价是一次整构建（几百页的站几百毫秒）。换来的是一个可以写进断言的性质：
+**导出不会搬出一个 `kite build` 拒绝的站**。
+
+### 第二步：容器手写，判据是条目
+
+Go 那边是 `archive/zip` 写的，客户端会比。所以逐字段跟着它：本地头 `0x0403_4b50`、version 20、
+flags `0x0008`、stored/deflate 按扩展名（`STORED` 名单）、扩展时间戳 `0x5455`、数据描述符
+`0x0807_4b50`、中心目录 made-by `0x0314`、外部属性 `0o100_644 << 16`、EOCD `0x0605_4b50`、
+deflate level 5。
+
+但**验收只看条目**。同一段输入的两条 deflate 流不必相同，归档名里还带着一个到分钟的钟
+（Go 的测试冻结它、Rust 侧是真的）。把“归档字节相同”写进断言，会让一个正确的实现因为
+压缩器的选择而红——**而这种红是最贵的一种：它逼你去改一个没坏的东西**。
+Go 自己的 `TestTheSiteIsExportedAsABuildWritesIt` 也是解开归档再比的。
+
+### 第三步：一个什么都不改的 POST
+
+导出是个 POST，但它不改站点。`api.rs::handle` 里 `writes` 的判据原本是
+`method != GET && method != HEAD`，这一轮加了一条 `&& path != "/export"`。
+于是导完不重建，也不需要 `--write`。
+
+**“POST 就等于写”是一个太顺手的假设**，它会让一个只读服务器拒绝一件只读的事。
+`TestTheRustExportNeedsNoWriteFlag` 就是为这条假设写的。
+
+### 第四步：第一个真分叉——两份文件用一个 id
+
+导出先构建、再打包。构建在 Rust 上 exit 0，Go 上 exit 1：
+
+```
+kite: content/posts/twin/index.md: content: duplicate id: also claimed by content/posts/post-00/index.md; give one of them a new id
+```
+
+索引那边一直有这条检查（`id_taken`），构建的扫目录没有。于是**一个 S21 就存在的分歧**，
+在 S62 变成了“导出按钮会给人一个索引会拒绝的站”。
+
+修法不是给构建再写一遍检查，而是**把规则变成一份**：`kite_site::claim`。
+
+```rust
+pub const NO_ID: &str = "no id in front matter; run 'kite doctor --fix-ids'";
+pub fn duplicate(holder: &str) -> String;   // "content: duplicate id: also claimed by {holder}; …"
+pub fn check(id, path, &mut BTreeMap<String, String>) -> Option<String>;
+```
+
+构建的扫目录拿一个 `BTreeMap` 走一遍（`claims`），索引的 reconcile 用它换掉自己那两条字面量。
+**拒绝的句子就是契约**，所以它不是两条相近的字符串：`NO_ID` 是裸句，duplicate 带 Go 的
+`content: ` 前缀。Doctor 的 `duplicate_ids` 保留自己的措辞——它是报告，不是拒绝。
+
+一句话：**新功能复用旧功能时，旧功能里没被断言过的分歧会顺着新功能跑出去**（铁律 #223）。
+
+### 第五步：第二个真分叉——文件开头那个符号
+
+探针脚本写项目文件时用了 PowerShell 的 `Set-Content -Encoding utf8`，它**一律带 BOM**。
+于是 Rust 侧报：
+
+```
+kite: config: parse kite.yaml: deserializing from YAML containing more than one document is not supported
+```
+
+而 Go 侧正常建站。
+
+隔离矩阵（`kite-site/tests/bom_probe.rs`，后来换成正式的 `tests/bom.rs`）：
+
+| 情形 | 结果 |
+|---|---|
+| BOM + **1** 个顶层键 | 两侧都好 |
+| BOM + **2** 个顶层键 | Go 好，Rust 报“more than one document” |
+| BOM 在 front matter 前 | 两侧都好（`frontmatter::parse` 早就 `strip_prefix(BOM)`） |
+| BOM 在 `kite.lock` / `i18n/*.yaml` 上 | 两侧都好（单键或列表） |
+| BOM 在 `theme.yaml` / `plugin.yaml` 上 | **两侧都报错**，但报的是不同的句子 |
+
+原因：`serde_yaml` 把 `\u{feff}` 读成**文档边界**，Go 的 yaml.v3 把它当签名丢掉。
+于是“同一个项目两边都能建”这件事，只在单键文件上成立过——**这就是它能活到 S62 的原因**。
+
+修法是一份规则、七个读者：`kite_site::yaml::strip_bom`，用在 `config::load`、`theme::parse`、
+`plugin::parse`/`manifest`、`lock::parse`、`release::pin`、`packs::parse`、`render::i18n::add`。
+**不要在调用点重新写 `strip_prefix('\u{feff}')`**——第七个读者会忘（D314、铁律 #224）。
+
+四种 BOM 项目（i18n / lock / plugin / theme）现在的答案是：两侧同一条命令同一个输出。
+
+### 一轮里三个“我以为”
+
+1. **「导出要自己渲染」——不用，也不该。** 第一版我在 `export.rs` 里写了一个自己的
+   `build` 调用，带 `Some(&out)` 输出目录。写完才意识到：**那就是第二套渲染逻辑的入口**。
+   改成走 `build::perform` 到临时目录之后，`export.rs` 里再没有一行渲染代码。
+2. **「BOM 只会影响 config」——不止。** 我一开始只改了 `config.rs`。跑完四种 BOM 项目才发现
+   主题清单与插件清单也受影响（只是它们本来就报错，所以“看起来两边都错”）。
+   **一个读取规则漏在一处，不是因为那一处特殊，是因为其余处恰好没被 BOM 撞上。**
+3. **「归档字节相同才算对拍」——不算。** 第一版探针比整个 zip 的 sha256，两侧一个 54,239 B
+   一个 52,479 B，看着像大问题。解开一比：14/14 条目字节相同。**deflate 流的字节不是契约，
+   条目的字节是**（铁律 #225/§7-159）。
+
+### 数字
+
+| | S61 | S62 |
+|---|---|---|
+| API 作答 / 501 | 53 / 13 | **54 / 12** |
+| `cargo test --workspace` | 513 | **528** |
+| `kite-cli --bins` | 336 | **344** |
+| Rust 行数 | 51,092 | **52,181** |
+| release 二进制 | 48,844,288 | **48,849,920** |
+| `go test ./internal/serve/` | 全绿 | 全绿（178.001s，含 3 条新对拍） |
+| e2e（`--impl=rust`） | 20/21 | 20/21（同一条 `github.spec.ts`，本轮没重跑，理由见下） |
+
+### 验证
+
+- `cargo test --workspace` **528 条全绿**；clippy `-D warnings` 干净；`cargo fmt --all --check` exit=0
+- `go test ./internal/serve/ -run 'TestTheRustExport'` → 3 条 PASS
+- `go test ./internal/serve/ -run 'TestTheRust|TestParity|TestWhoAnswers'` → `ok 178.001s`
+- `api-cover.ps1` → **54 作答 / 12 未搬 / 0 差异**
+- `export-probe.ps1` → 14 个条目名字相同、**14/14 字节相同**、3 个头逐字节同
+- `build-cmp.ps1` → `site1` 14/14、`inj` 9/9（回归没破）
+- 哨兵一轮：**1 failing**（`internal/render/img` 的环境红，§7-8），其余 11 项 PASS
+
+### 哪里判断错了 / 没验证
+
+1. **e2e 本轮没重跑。** 上一轮刚跑过（`--impl=rust`，20/21，红的是 `github.spec.ts` 的前端竞态），
+   而 `web/dist` 本轮没有改动。判断是“重跑会得到同一条红”，**但这是判断，不是测量**。
+   下一个人如果在意 e2e 这一栏，应当重跑一次再引用这一行的 20/21。
+2. **`archive::pack` 的字节仍与 Go 不同**（主题打包：Go 411 B / Rust 393 B，made-by `0x0014` vs
+   `0x0314`，还有 store-when-smaller 的启发式）。`export` 这一轮按 Go 的写法定制了自己的容器，
+   而 `pack` 那条路**没有动**；主题打包的对拍一直是解包级，不是字节级。写在这里，因为
+   “导出字节对齐了”很容易被读成“zip 都对齐了”。
+3. **`STORED` 名单是抄的**（png/jpg/webp/woff2/zip/gz/mp4/pdf…）。它来自 Go 的 `storedAs`，
+   本轮没有验证“哪些扩展名真的不值得 deflate”——那是一个压缩率问题，不是一致性问题。
+
+### 一句话
+
+**导出最值得写下来的不是 zip，是它逼出来的那句：一个项目在两个引擎上只能有一个答案。**

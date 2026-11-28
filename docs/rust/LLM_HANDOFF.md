@@ -20,50 +20,40 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.56（S61）与 §7。
-> 一句话现状（S61 结束，2026-11-28）：**`PUT /github`（连 GitHub）搬完了，拒绝是免费的**。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.57（S62）与 §7。
+> 一句话现状（S62 结束，2026-11-28）：**导出也搬完了——归档就是构建**。
 > **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
 > 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
-> **API**：66 条路由里 **53 条真的作答、13 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
-> 13 条里最前面的是 `POST /export`（导出）与主题/插件的写面（装/删/开关）。
+> **API**：66 条路由里 **54 条真的作答、12 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
+> 12 条里剩下的都是**写面**：主题/插件的装/删/开关、`POST /site/pin`、词条名、单个附件、`/openapi.json`。
+> **导出**（S62）：`POST /export` 先 `build::perform` 到自己的临时目录、再把文件读回来打包，
+> 所以**归档就是构建**，不可能在某一页上分歧。真 socket 上比过一次：14 个条目名字相同、14/14 字节相同，
+> 三个头逐字节同。判据是**条目**不是归档字节（deflate 流与归档名里的钟不入判据，§5.57）。
 > **连 GitHub**（S61）：顺序即规格——所有能拒的问题都在第一个字节写入之前问完，
 > 所以每次拒绝后项目**逐字节不变**（`.git`/`.github`/`.kite/secrets/github.json` 都不存在，
 > 5 种拒绝各有断言）。Token 只经 `GIT_CONFIG_*` 进 git，不进命令行、不进 `.git/config`（D307）。
 > **主题/插件的 JSON**：6 条路由 × 2 种语言 = 12 条，**8 条逐字节**；那 4 条差异全来自**一个 Go 模板主题**
 > （`paper`），换成 `default` 就是 12/12（§7-146、铁律 #218）。
-> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（S59 量的，S60/S61 未变——构建侧没动）。
+> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（S62 复跑，未变）。
+> 构建侧 S62 动过一处：两份文件用同一个 id 现在和 Go 一样 exit 1（`kite_site::claim`，D315）。
 > **`--impl=rust`（Go 主机 + Rust 子进程）**：S60 修掉了路上的三个真 bug——
 > 索引读句柄污染本进程的写（D303）、交接少传 `--admin`（D305）、页面压缩之后再注入脚本（D304）。
-> 交接对拍 `go test ./internal/serve/ -run TestTheRust` 全绿。
+> 交接对拍 `go test ./internal/serve/ -run TestTheRust` S62 重跑全绿。
 > **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）。
 > **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，产物与 Go 逐字节相同。
 > **`kite serve` 是一个反向代理式的服务器**：后台重建器把站写成 `public/`，页面从已发布的字节发出（`ETag` + `304`）；
 > 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
 > **e2e 20 / 1**：Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
 > 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github`（§7-119、§5 的四个 bug 一节）。
-> 下一步的优先级仍由“用户会不会撞到”决定：`POST /export` → `GET /openapi.json`，
-> 然后才是主题/插件的写面（装/删/开关）、`POST /site/pin`，最后是剩下的 12 条 CLI。
-> **主题/插件的 JSON**：6 条路由 × 2 种语言 = 12 条，**8 条逐字节**；那 4 条差异全来自**一个 Go 模板主题**
-> （`paper`），换成 `default` 就是 12/12（§7-146、铁律 #218）。
-> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（S59 量的，S60 未变——构建侧本轮没有改动）。
-> **`--impl=rust`（Go 主机 + Rust 子进程）**：S59 之后这条路上藏着三个 bug，S60 全部修掉并各自留了判据——
-> 索引读句柄污染本进程的写（D303）、交接少传 `--admin`（D305）、页面压缩之后再注入脚本（D304）。
-> 交接对拍 `go test ./internal/serve/ -run TestTheRust` 本轮重跑**全绿**（171s）。
-> **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）。
-> **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，产物与 Go 逐字节相同。
-> **`kite serve` 是一个反向代理式的服务器**：后台重建器把站写成 `public/`，页面从已发布的字节发出（`ETag` + `304`）；
-> 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
-> **e2e 20 / 1**：这一轮 Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
-> 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github` 501（§7-119、§5 的四个 bug 一节）。
-> 下一步的优先级仍由“用户会不会撞到”决定：`PUT /github` → `POST /export` →`GET /openapi.json`，
-> 然后才是主题/插件的写面（装/删/开关）、`POST /site/pin`，最后是剩下的 12 条 CLI。
+> 下一步的优先级仍由“用户会不会撞到”决定：主题/插件的写面（装/删/开关）→ `GET /openapi.json`，
+> 然后才是 `POST /site/pin` 与那两个 PUT/DELETE，最后是剩下的 12 条 CLI。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）；剩 `POST /export`、`POST /site/pin` 与那 13 条里其余的写面 |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）；剩 `POST /site/pin` 与那 12 条里其余的写面 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
@@ -803,6 +793,15 @@ go test -count=1 -run Parity -v ./internal/cli/
      写下（11-24 17:49）到 `/api/v1/site` 答 200（11-24 21:37）只隔四小时，而断言留了四天。
      **一条绿的测试不能替你说明它验的是哪一版代码**：交接测试的证人必须是**仍然 501 的那条
      路由**，每搬一条换一条（D306、§7-155）。
+223. **[S62] 新功能复用旧功能时，旧功能里没被断言过的分歧会顺着新功能跑出去**：导出先构建再打包，
+     而构建在 Rust 上**不查 id 归属**（Go 查）。于是“两个文件用同一个 id”这个从 S21 就存在的分歧，
+     在 S62 变成了“导出按钮会给人一个索引会拒绝的站”。搬一条新路之前先用它把旧路的断言跑一遍；
+     **一个迟早要被别的子系统调用的函数，现在就得有它自己的判据**（D313、§5.57）。
+224. **[S62] 文件开头的 BOM 是签名，不是字符，而 `serde_yaml` 把它读成文档边界**：一个带 BOM、
+     有 ≥2 个顶层键的 YAML 在 Go 上正常、在 Rust 上报 `deserializing from YAML containing more than
+     one document is not supported`——于是“同一个项目两边都能建”这件事只在**单键文件**上成立过。
+     从磁盘读 YAML/JSON 的每个入口都要过一次 `strip_bom`；不要在每个调用点重写 `strip_prefix('\u{feff}')`
+     （D314、§7-158）。
 
 ---
 
@@ -5181,6 +5180,102 @@ Go 的 `readAccount` 一直是报错的（`git: .kite/secrets/github.json: …`�
 
 ---
 
+### 5.57 S62：导出就是构建，和文件开头那个符号不是文档
+
+`POST /api/v1/export` 把站点打成一个 zip。它值得单独一节，不是因为 zip，
+而是因为它是**第一个必须与另一个子系统逐字节同意的 handler**：作者下载的站，
+必须就是 `kite build` 会写的那个站。
+
+#### 第一步：不给站点留第二个看法
+
+`pack()` 只做两件事：让 `build::perform` 出一份到自己的临时目录（`kite-export-{pid}-{nanos}`，
+`Drop` 里删），然后把文件从磁盘读回来写进归档。它**不查索引、不自己扫目录、不自己算 URL**。
+于是导出与构建在“哪一页、叫什么、多少字节”上不可能分歧——它们根本没有第二套代码。
+
+这条决定的代价是：导出要走一整趟构建（对一个几百页的站是几百毫秒）。
+换来的是：**导出不会搬出一个索引会拒绝的站**。而这正是第一个 bug 的样子。
+
+失败文案里的路径换成 `export`：作者没有 `kite-export-1234-5678` 这个目录，
+把临时目录名报给他只是让他去搜一个不存在的东西。
+
+#### 第二步：容器手写，但判据是条目
+
+Go 侧是 `archive/zip` 写的，所以本侧逐字段跟着它：本地头 `0x0403_4b50`、version 20、
+flags `0x0008`（长度写在数据描述符里）、按扩展名选 stored 或 deflate（`STORED` 名单：
+png/jpg/webp/woff2/zip/gz/mp4/pdf…）、MS-DOS 时间、扩展时间戳 `0x5455`（len 5、flag 1、u32 unix）、
+数据描述符 `0x0807_4b50`、中心目录 made-by `0x0314`、外部属性 `0o100_644 << 16`、EOCD `0x0605_4b50`，
+deflate 用 `Compression::new(5)`（Go 注册的是 `flate.NewWriter(w, 5)`）。
+
+**但验收只看条目，不看归档字节。** 同一段输入的两条 deflate 流不必相同，归档名里还带着一个钟
+（Go 侧冻结在测试里、Rust 侧是真的）。Go 自己的 `TestTheSiteIsExportedAsABuildWritesIt`
+也是解开归档再比的。把“归档字节相同”写进断言，会让一个正确的实现因为压缩器的选择而红。
+
+`Content-Disposition` 是 `mime.FormatMediaType` 对一个值的全部规则：token 原样、
+非 token 加引号并转义 `"`/`\`、含 printable ASCII 之外的字节走 RFC 2231（`utf-8''` + 大写十六进制）。
+`100%.zip` **仍是 token**——`%` 不是 tSpecial，只有进了 2231 分支它才需要转义。
+
+#### 第三步：一个什么都不改的 POST
+
+导出不改站点，所以 `api.rs::handle` 里 `writes` 的判据把它排除：
+`parts.method != GET && parts.method != HEAD && path != "/export"`。
+于是导完不重建，也不需要 `--write` 旗标（`TestTheRustExportNeedsNoWriteFlag` 就是这条）。
+“POST 就等于写”是一个太顺手的假设，而它会让一个只读服务器拒绝一件只读的事。
+
+#### 挖出来的两个真分叉
+
+两个都是**探针挖出来的**，不是读代码读出来的；两个都是“两个引擎对同一个项目给出不同答案”。
+
+| | 症状 | 错在哪 | 修法 |
+|---|---|---|---|
+| E | 两个文件用同一个 id：`kite build` 在 Rust 上 exit 0，Go exit 1 | 构建扫目录时没做 id 归属检查，索引做了 | `kite_site::claim`（D313） |
+| F | 带 BOM 的 `kite.yaml`：Go 建得出来，Rust 报 `deserializing from YAML containing more than one document is not supported` | `serde_yaml` 把 `\u{feff}` 读成**文档边界**，Go 的 yaml.v3 当签名丢掉 | `kite_site::yaml::strip_bom`（D314） |
+
+E 的严重性在于它**顺着导出跑出去了**：导出先构建再打包，所以一个索引会拒绝的站被导成了 zip。
+这提醒一件事：**当一个新功能复用旧功能时，旧功能里没被断言过的分歧会顺着新功能跑出去**
+（铁律 #223）。
+
+F 只在“BOM + ≥2 个顶层键”时发。一个只有 `site:` 的 `kite.yaml` 两侧都好，
+所以它能活到 S62。同一件事在 `themes/`、`plugins/` 的清单上也能复现——
+现在四种 BOM 项目（i18n、lock、plugin、theme）两侧同一条命令同一个答案。
+见 §7-158。
+
+#### 量出来的数字
+
+| | S61 | S62 |
+|---|---|---|
+| api-cover 作答 / 未搬 | 53 / 13 | **54 / 12** |
+| `cargo test --workspace` | 513 | **528**（513 `#[test]` + 15 tokio） |
+| `kite-cli --bins` | 336 | **344** |
+| Rust 行数 | 51,092 | **52,181**（+3 文件） |
+| clippy / fmt | 干净 | 干净 |
+| release 二进制 | 48,844,288 | **48,849,920** |
+| `go test ./internal/serve/` | ok 272.652s | **ok 178.001s**（`-run 'TestTheRust\|TestParity\|TestWhoAnswers'`） |
+
+（`go test ./internal/serve/` 不带 `-run` 的完整时间是 93.8s–178s 之间浮动的，见 §7-8 的环境红。）
+
+#### 验证
+
+- `cargo test --workspace` **528 条全绿**；`cargo clippy --workspace --all-targets -- -D warnings` 干净；`cargo fmt --all --check` exit=0
+- `go test ./internal/serve/ -run 'TestTheRustExport'` → 3 条 PASS（0.64s / 0.40s / 0.28s）
+- `go test ./internal/serve/ -run 'TestTheRust|TestParity|TestWhoAnswers'` → `ok 178.001s`
+- `api-cover.ps1`：**54 作答 / 12 未搬 / 0 差异**
+- `export-probe.ps1`：真 socket 上两个真二进制，**14 个条目名字相同、14/14 字节相同**，
+  三个头逐字节同（`Content-Disposition` 同一分钟）
+- `build-cmp.ps1`：两个站 **14/14、9/9 逐字节同**（回归没破）
+- 交接证人跟着换：`POST /export` 已答，`impl_parity_test.go` 的 501 列表现在是
+  `POST /api/v1/site/pin`、`POST /api/v1/themes`、`POST /api/v1/plugins`（铁律 #222 的第四次执行）
+- 哨兵：本轮结束后一轮 **1 failing**（`internal/render/img` 的环境红，§7-8），其余 11 项 PASS
+
+#### 提交形状
+
+一次提交（`S62`）：`export.rs`（776 行，5 条单测）、`claim.rs`（81 行，3 条）、
+`tests/bom.rs`（3 条）、`export_parity_test.go`（3 条），加上 `strip_bom` 落在七个读者上的改动与它们的单测。
+**拆不开**：`claim.rs` 是导出被构建拒绝的那条路上必经的一环（D313），
+而 BOM 是同一个探针在半路撞上的（D314）——拆成三个提交会让“导出对不对”这个问题在中途没有答案。
+
+---
+
+## 6. 决策日志
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -5494,6 +5589,9 @@ Go 的 `readAccount` 一直是报错的（`git: .kite/secrets/github.json: …`�
 | D310 | 11-28 | **对拍的缝可以不齐，但必须写出来** | 连 GitHub 的成功路径要假 API，而 Go 的 serve 指不过去，所以 Go/Rust 对拍只覆盖“第一次网络请求之前”的 7 条拒绝（逐字节）；成功路径由 Rust 自己的 E2E（假 API + 真 bare 仓库 + 真 `git`）证明。**一处“对拍比单测窄”的地方，写进文档，不让它看起来像覆盖了全部**（§5.56） |
 | D311 | 11-28 | **读不懂的账号文件是错误，不是“没有账号”** | 两个**读**（`GET /github`）可以用“没 token”回答一个手改坏的文件；而 connect 马上就要重写它——把读不懂的东西覆掉，是让人丢掉他本来想留的东西。Go 的 `readAccount` 一直返回 `git: .kite/secrets/github.json: …`，Rust 上一轮抄窄了，本轮对齐（`publish/github.rs::read_account`） |
 | D312 | 11-28 | **测试缝是环境变量，且只读一次** | `KITE_GITHUB_API` / `KITE_GITHUB_HOST` 对应 Go 的 `Options.GitHubAPI`/`GitHubHost`；`Options.env` 是 `Box<dyn Fn>` 参数，不是 `std::env`——一个要改进程环境才能证明自己写对了的测试，是在替同一个二进制里的所有其他测试改环境。这两个变量**跑 Kite 的人永远不设**（`publish/connect.rs::Options`、`publish/github.rs::api/host`） |
+| D313 | 11-28 | **导出就是构建：它不给站点留第二个看法** | `POST /export` 先 `build::perform` 到自己的临时目录，再把文件读回来打包——不查索引、不自己扫目录、不自己算 URL。于是导出与 `kite build` 在“哪一页、叫什么、多少字节”上不可能分歧。代价是一次整构建；换来的是**导出不会搬出一个索引会拒绝的站**（而这正是本轮 bug E 的样子）。失败文案里的临时目录名换成 `export`（`export.rs::pack`、§5.57） |
+| D314 | 11-28 | **BOM 只剥一次，所有读者共用那一次** | 一个带 `EF BB BF` 的 YAML 在 Go 上正常、在 `serde_yaml` 上被读成**文档边界**（于是 ≥2 个顶层键 = 两份文档 = 拒绝）。规则只有一份：`kite_site::yaml::strip_bom`，config/config、`theme.rs`、`plugin.rs`（两处）、`lock.rs`、`release.rs`、`packs.rs`、`render::i18n` 都调它。**不要在调用点重新写 `strip_prefix('\u{feff}')`**——第七个读者会忘（§7-158） |
+| D315 | 11-28 | **id 的归属规则也只有一份（`kite_site::claim`）** | 构建扫目录时没有“别人已经认领了这个 id”这个概念，索引用自己的 `id_taken` 有——于是同一个项目在两条路上两种答案。`claim::check(id, path, &mut BTreeMap)` 让两者共用一句话：`NO_ID` 裸句、duplicate 带 Go 的 `content: ` 前缀。**拒绝的句子就是契约**，所以它不写成两条相近的字符串。Doctor 的 `duplicate_ids` 保留自己的措辞（它是报告，不是拒绝） |
 
 
 ---
@@ -5518,8 +5616,9 @@ Go 的 `readAccount` 一直是报错的（`git: .kite/secrets/github.json: …`�
    建完之后同进程继续服务，全部逐字节。
    写路径的对拍比读多一层：比**落盘的字节**，所以每个 case 起两份同字节的项目（§5.14/§5.17）。
     **S59 答上了 studio 的两张列表页**（`GET /themes`、`GET /plugins` 与它们的三条详情）。
-    剩下的单位仍是屏幕：`PUT /github`（connect，真网络面）、`POST /export`、`POST /site/pin`、
-    `/api/v1/openapi.json`（§7-82）、`kite serve` 的 flag 面（§7-115/116）、
+    **S62 答上了 `POST /export`**（§5.57）。
+    剩下的单位仍是屏幕：`POST /site/pin`、`/api/v1/openapi.json`（§7-82）、
+    `/themes` 与 `/plugins` 的写面（装/删/开关，6 条）、`kite serve` 的 flag 面（§7-115/116）、
     CLI 剩余 ~12 条命令、develop 模式的 live-reload（§7-86）。
 3. ~~`--impl` 是 Go 侧开关还是 Rust 侧开关~~ → **Go 侧**（D15），Rust 侧只多一个隐藏的 `--exit-with-stdin`。
 4. **增量重建的归属**：见 RETRO S1-5。这条是 rust-port.md §3.1 的主要立命理由，但 Go 侧补起来只需要几百行。**在 R2 之后必须用实测数据再拍一次**，否则整个迁移的理由是空的。
@@ -6149,3 +6248,12 @@ Go 的 `readAccount` 一直是报错的（`git: .kite/secrets/github.json: …`�
      `PUT /github` 的对拍只覆盖“第一次网络请求之前”的 7 条拒绝（逐字节）；成功路径由 Rust 自己的
      E2E（假 API + 真 bare 仓库 + 真 `git`）证明。**一处“对拍比单测窄”的地方写进文档，
      不让它看起来像覆盖了全部**——否则下一个人会以为成功路径也被对拍过了。
+158. **一个项目能建，两边就都要能建（S62，D313/D314）**：`kite build` 在 Rust 上接受两个文件
+     用同一个 id（Go exit 1），而导出会把这个站打成 zip 交给人；带 BOM 的 `kite.yaml` 在 Go 上
+     建得出来、在 Rust 上报“more than one document”。两个都是**同一个项目的两份答案**。
+     判据不是“新功能对不对”，是 **`build-cmp`（逐字节）+ `export-probe`（条目）+ 四种 BOM 项目**
+     三条一起跑；把旧路上的断言拿来给新路做前置（铁律 #223/#224）。
+159. **归档名里的钟不是字节，条目才是（S62，D313）**：`POST /export` 的 zip 里，
+     `Content-Disposition` 带一个到分钟的钟（Go 侧测试冻结、Rust 侧是真的），deflate 流也允许不同。
+     **验收只看条目名与条目字节**；把“归档字节相同”写进断言，会让一个正确的实现因为压缩器的选择而红
+     （Go 自己的导出测试也是解开再比）。
