@@ -22,6 +22,29 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+/// How an answer is finished: compressed the way the asking takes it, or as it
+/// was drawn.
+///
+/// `AsIs` is not a preference but a fact about who finishes the answer. A page a
+/// reload script is appended to has to arrive as the document it is, because a
+/// compression is not a document: bytes appended to one land after the
+/// compressed stream rather than inside the page, and taking the name of the
+/// encoding off them does not turn them back into words -- it hands the reader a
+/// compression it was never told about. `writePage` in Go decides the same way:
+/// with live reload on, a page is injected and sent as it is; with it off it is
+/// compressed once and handed out many times.
+///
+/// Only a document takes the second arm. A stylesheet, a picture and a feed are
+/// finished here either way -- the script goes into a page, and none of those is
+/// one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// Compressed the way the asking takes it.
+    Negotiated,
+    /// A document as it was drawn, because a script is appended to it after.
+    AsIs,
+}
+
 /// Answers one page of the site, or the site's own 404 page.
 ///
 /// The page comes from the build first: when a server has a site written to
@@ -34,17 +57,21 @@ use axum::response::{IntoResponse, Response};
 /// `drafts` says whether the drawn pages include what an author has not
 /// published. A build never writes a draft, so the trusted path needs no
 /// answer to it: there is nothing there for it to leak.
+///
+/// `sent` says how the answer is finished, which is what decides whether a
+/// document of it is compressed: see [Sent].
 pub fn page(
     root: &Path,
     path: &str,
     method: &Method,
     headers: &HeaderMap,
     drafts: bool,
+    sent: Sent,
 ) -> Response {
-    if let Some(response) = published_page(root, path, method, headers) {
+    if let Some(response) = published_page(root, path, method, headers, sent) {
         return response;
     }
-    render_page(root, path, method, headers, drafts)
+    render_page(root, path, method, headers, drafts, sent)
 }
 
 /// The page a build wrote, when one is there for this address.
@@ -53,6 +80,7 @@ pub fn published_page(
     path: &str,
     method: &Method,
     headers: &HeaderMap,
+    sent: Sent,
 ) -> Option<Response> {
     let published = crate::published::of(root)?;
     let opened = crate::published::page_file(&published, path)?;
@@ -61,6 +89,7 @@ pub fn published_page(
         method,
         headers,
         static_files::Freshness::ByName,
+        sent,
     ))
 }
 
@@ -71,6 +100,7 @@ fn render_page(
     method: &Method,
     headers: &HeaderMap,
     drafts: bool,
+    sent: Sent,
 ) -> Response {
     let site = match site::Site::shared_with(root, drafts) {
         Ok(site) => site,
@@ -99,6 +129,7 @@ fn render_page(
                     method,
                     headers,
                     static_files::Freshness::NoStore,
+                    sent,
                 );
             }
         } else if path == "/" {
@@ -111,9 +142,15 @@ fn render_page(
         }
         // Nothing names this path, so the site's own 404 page does -- drawn
         // here, and only here.
-        return drawn(site.answer(path), StatusCode::NOT_FOUND, method, headers);
+        return drawn(
+            site.answer(path),
+            StatusCode::NOT_FOUND,
+            method,
+            headers,
+            sent,
+        );
     }
-    drawn(site.answer(path), StatusCode::OK, method, headers)
+    drawn(site.answer(path), StatusCode::OK, method, headers, sent)
 }
 
 /// One page of the site, sent in the way the asking takes it.
@@ -122,15 +159,21 @@ fn drawn(
     status: StatusCode,
     method: &Method,
     headers: &HeaderMap,
+    sent: Sent,
 ) -> Response {
     // A page is rendered once and then sent in the way the asking takes it,
-    // which is what makes a site's own pages as cheap to read as its files.
-    let encoding = crate::render::encode::negotiate(
-        headers
-            .get(header::ACCEPT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or(""),
-    );
+    // which is what makes a site's own pages as cheap to read as its files --
+    // unless a script is about to be appended to it, which a compression would
+    // put out of reach: see [Sent].
+    let encoding = match sent {
+        Sent::AsIs => crate::render::encode::Encoding::Identity,
+        Sent::Negotiated => crate::render::encode::negotiate(
+            headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or(""),
+        ),
+    };
     let mut html = answer.html.into_bytes();
     let mut compressed = false;
     if encoding != crate::render::encode::Encoding::Identity
@@ -191,4 +234,61 @@ fn html_escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sent, StatusCode, drawn, site};
+    use axum::http::{HeaderMap, Method, header};
+
+    fn asking(accept: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, accept.parse().expect("a value"));
+        headers
+    }
+
+    /// A page that a script will be appended to is sent as it is, whatever the
+    /// asking takes: the script goes into the document, and a compression is not
+    /// a document.
+    #[test]
+    fn a_page_that_will_be_edited_is_not_compressed() {
+        let html =
+            "<html><body>a page long enough to be worth compressing, and then some</body></html>"
+                .repeat(16);
+        let answer = || site::Answer {
+            found: true,
+            html: html.clone(),
+        };
+
+        let as_is = drawn(
+            answer(),
+            StatusCode::OK,
+            &Method::GET,
+            &asking("gzip, deflate, br, zstd"),
+            Sent::AsIs,
+        );
+        assert_eq!(as_is.headers().get(header::CONTENT_ENCODING), None);
+        assert_eq!(
+            as_is.headers().get(header::CONTENT_LENGTH),
+            Some(&html.len().to_string().parse().expect("a length")),
+            "the length said is the length of the page"
+        );
+
+        // And the same page, finished here, is compressed as asked -- which is
+        // what makes the flag a decision rather than a missing feature.
+        let squeezed = drawn(
+            answer(),
+            StatusCode::OK,
+            &Method::GET,
+            &asking("gzip, deflate, br, zstd"),
+            Sent::Negotiated,
+        );
+        assert_eq!(
+            squeezed
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            Some("zstd")
+        );
+    }
 }

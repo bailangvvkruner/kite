@@ -422,6 +422,9 @@ pub fn page(
             // A preview is a site an author is still deciding on, and is never
             // one a browser may keep.
             crate::render::static_files::Freshness::NoStore,
+            // Nothing is appended to a file of a preview, so it is finished
+            // here and sent the way the asking takes it.
+            crate::render::Sent::Negotiated,
         ),
         Served::Page { found, html } => {
             let status = match found {

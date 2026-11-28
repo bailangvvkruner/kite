@@ -188,6 +188,11 @@ pub async fn handle(
             &parts.method,
             &parts.headers,
             state.drafts,
+            // Nothing is appended to this answer: it is the fallback for a
+            // request that never reached the part of the server with a reload
+            // hub, so a document of it is finished and sent as the asking
+            // takes it.
+            crate::render::Sent::Negotiated,
         );
     };
     let path = path.to_owned();

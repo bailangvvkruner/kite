@@ -500,7 +500,9 @@ pub(crate) enum Freshness {
 /// 1. `Vary: Accept-Encoding`, always -- the answer depends on the asking even
 ///    when this one took nothing;
 /// 2. `Content-Encoding` and a compressed body, when the file is text-like,
-///    big enough to be worth it, and the asking takes a compression;
+///    big enough to be worth it, and the asking takes a compression -- and not
+///    when a document is about to be edited by the server: see
+///    [crate::render::Sent];
 /// 3. `http.ServeContent` over those bytes, which decides the range, the
 ///    status, `Content-Type`, `Last-Modified` and `Content-Length`.
 ///
@@ -512,12 +514,22 @@ pub(crate) fn served(
     method: &Method,
     headers: &HeaderMap,
     freshness: Freshness,
+    sent: crate::render::Sent,
 ) -> Response {
     // A `Content-Type` already set is kept and never sniffed; the table answers
     // by the name, which for a site's file is always its extension.
-    let encoding = match crate::render::encode::text_like(&file.body_name) {
-        true => crate::render::encode::negotiate(text(headers, "accept-encoding")),
-        false => crate::render::encode::Encoding::Identity,
+    //
+    // A document the server is about to edit is not compressed: the bytes it
+    // sends are the ones the edit goes into, and there is no decompression
+    // anywhere here to put a page back together. Everything else -- a
+    // stylesheet, a picture, a feed -- is finished here whatever a page is sent
+    // as, so the only name that takes the second arm is an HTML one.
+    let as_is = matches!(sent, crate::render::Sent::AsIs)
+        && crate::render::encode::is_document(&file.body_name);
+    let encoding = match (as_is, crate::render::encode::text_like(&file.body_name)) {
+        (true, _) => crate::render::encode::Encoding::Identity,
+        (false, true) => crate::render::encode::negotiate(text(headers, "accept-encoding")),
+        (false, false) => crate::render::encode::Encoding::Identity,
     };
     // The bytes are shared with the cache rather than copied out of it: the
     // same bytes answer the next request, and counting one reference costs

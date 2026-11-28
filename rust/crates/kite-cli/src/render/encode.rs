@@ -71,6 +71,17 @@ fn holds(value: &str, word: &str) -> bool {
 /// of the encoding and the `Vary` it drags along are most of a page this small.
 pub(crate) const WORTH_COMPRESSING: usize = 1024;
 
+/// Says whether a name is an HTML document, which is the one kind of answer a
+/// server may edit after it is drawn: a reload script goes into a page, and a
+/// page is what these names are.
+pub(crate) fn is_document(name: &str) -> bool {
+    let Some(at) = name.rfind('.') else {
+        return false;
+    };
+    let ext = &name[at..];
+    ext.eq_ignore_ascii_case(".html") || ext.eq_ignore_ascii_case(".htm")
+}
+
 /// Says whether a file is one compression is worth carrying.
 ///
 /// What is already compressed -- a picture, a font, a zip -- only gets larger.
@@ -168,6 +179,18 @@ mod tests {
     fn a_compression_is_found_whatever_its_case() {
         assert_eq!(negotiate("GZIP"), Encoding::Gzip);
         assert_eq!(negotiate("Brotli"), Encoding::Brotli);
+    }
+
+    /// A document is a page, and a page is the one thing a compression is
+    /// withheld from when something is about to edit it.
+    #[test]
+    fn a_document_is_the_html_a_script_goes_into() {
+        assert!(is_document("a/b/index.html"));
+        assert!(is_document("INDEX.HTML"));
+        assert!(is_document("a.htm"));
+        assert!(!is_document("style.css"));
+        assert!(!is_document("feed.xml"));
+        assert!(!is_document("plain"));
     }
 
     /// A picture is not compressed again, and neither is a file whose name says

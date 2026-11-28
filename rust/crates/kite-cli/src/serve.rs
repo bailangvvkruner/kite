@@ -360,6 +360,24 @@ struct Pages {
 }
 
 impl Pages {
+    /// How a page is finished, which is a decision the reload hub makes and
+    /// the renderer carries out.
+    ///
+    /// With no hub nothing is appended to anything, so every answer is
+    /// finished the way its asking takes it. With a hub a document is edited
+    /// after it is drawn -- see [crate::render::Sent] -- and a compression
+    /// would put the script out of reach of the page it belongs in.
+    ///
+    /// A stylesheet asked through this same path is compressed either way:
+    /// the renderer withholds compression from the documents alone, and the
+    /// script goes into a page and into nothing else.
+    fn sent(&self) -> crate::render::Sent {
+        match self.hub {
+            Some(_) => crate::render::Sent::AsIs,
+            None => crate::render::Sent::Negotiated,
+        }
+    }
+
     async fn answer(
         self,
         state: std::sync::Arc<crate::contents::State>,
@@ -392,6 +410,7 @@ impl Pages {
                 &parts.method,
                 &parts.headers,
                 self.drafts,
+                self.sent(),
             )
         };
         self.injected(drawn).await
@@ -409,6 +428,7 @@ impl Pages {
             &parts.method,
             &parts.headers,
             self.drafts,
+            self.sent(),
         );
         self.injected(drawn).await
     }
@@ -450,7 +470,17 @@ impl Pages {
         // The length said above is the length before the script, so it is
         // replaced rather than trusted: a browser that kept the old one would
         // cut the script off the end of the document.
-        headers.remove(axum::http::header::CONTENT_ENCODING);
+        //
+        // What is *not* done here is taking the name of a compression off bytes
+        // that are still compressed. That leaves the reader a stream it was
+        // never told about, and the script lands after the stream rather than in
+        // the page. The page arrives uncompressed because [crate::render::Sent]
+        // said so before it was drawn; what is checked here is that nothing
+        // above compressed it anyway.
+        debug_assert!(
+            headers.get(axum::http::header::CONTENT_ENCODING).is_none(),
+            "a page carrying the reload script is not compressed",
+        );
         headers.remove(axum::http::header::TRANSFER_ENCODING);
         headers.insert(
             axum::http::header::CONTENT_LENGTH,
