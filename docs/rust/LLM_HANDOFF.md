@@ -20,12 +20,29 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.55（S60）与 §7。
-> 一句话现状（S60 结束，2026-11-28）：**studio 的两张列表页答上了，`--impl=rust` 那条路上三个真 bug 也修掉了**。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.56（S61）与 §7。
+> 一句话现状（S61 结束，2026-11-28）：**`PUT /github`（连 GitHub）搬完了，拒绝是免费的**。
 > **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
 > 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
-> **API**：66 条路由里 **52 条真的作答、14 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
-> 14 条里最前面的是 `PUT /github`（Connect GitHub）与 `POST /export`（导出）。
+> **API**：66 条路由里 **53 条真的作答、13 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
+> 13 条里最前面的是 `POST /export`（导出）与主题/插件的写面（装/删/开关）。
+> **连 GitHub**（S61）：顺序即规格——所有能拒的问题都在第一个字节写入之前问完，
+> 所以每次拒绝后项目**逐字节不变**（`.git`/`.github`/`.kite/secrets/github.json` 都不存在，
+> 5 种拒绝各有断言）。Token 只经 `GIT_CONFIG_*` 进 git，不进命令行、不进 `.git/config`（D307）。
+> **主题/插件的 JSON**：6 条路由 × 2 种语言 = 12 条，**8 条逐字节**；那 4 条差异全来自**一个 Go 模板主题**
+> （`paper`），换成 `default` 就是 12/12（§7-146、铁律 #218）。
+> **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（S59 量的，S60/S61 未变——构建侧没动）。
+> **`--impl=rust`（Go 主机 + Rust 子进程）**：S60 修掉了路上的三个真 bug——
+> 索引读句柄污染本进程的写（D303）、交接少传 `--admin`（D305）、页面压缩之后再注入脚本（D304）。
+> 交接对拍 `go test ./internal/serve/ -run TestTheRust` 全绿。
+> **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）。
+> **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，产物与 Go 逐字节相同。
+> **`kite serve` 是一个反向代理式的服务器**：后台重建器把站写成 `public/`，页面从已发布的字节发出（`ETag` + `304`）；
+> 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
+> **e2e 20 / 1**：Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
+> 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github`（§7-119、§5 的四个 bug 一节）。
+> 下一步的优先级仍由“用户会不会撞到”决定：`POST /export` → `GET /openapi.json`，
+> 然后才是主题/插件的写面（装/删/开关）、`POST /site/pin`，最后是剩下的 12 条 CLI。
 > **主题/插件的 JSON**：6 条路由 × 2 种语言 = 12 条，**8 条逐字节**；那 4 条差异全来自**一个 Go 模板主题**
 > （`paper`），换成 `default` 就是 12/12（§7-146、铁律 #218）。
 > **`kite build`**：两套语料 `site1` **14/14**、`inj` **9/9** 逐字节同（S59 量的，S60 未变——构建侧本轮没有改动）。
@@ -46,7 +63,7 @@
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）；S60 修了 `--impl=rust` 三个真 bug（索引/交接/压缩），一个 handler 未搬；剩 `PUT /github`、`POST /export`、`POST /site/pin` 与那 14 条里其余的写面 |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）；剩 `POST /export`、`POST /site/pin` 与那 13 条里其余的写面 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
@@ -5057,6 +5074,113 @@ GET /api/v1/site  gzip                            200  239 B   first=7b227469  s
 
 ---
 
+### 5.56 S61：连 GitHub —— 顺序就是规格，所以拒绝是免费的
+
+`PUT /api/v1/github` 是这 66 条路由里**唯一要问外网的写**，也是到现在为止**一次造出最多状态**的
+一条：一个 token 文件、一条 remote、两个 workflow、一个首提、一次 push、Pages。它之所以值得
+单独一节，不是因为功能多，而是因为**它把“先后”变成了可以断言的东西**。
+
+#### 第一步：先问完，再写第一个字节
+
+规格按顺序读：
+
+```
+parse_repo            名字能不能当仓库名          —— 不走网络
+token 规则            环境里的赢，且不可被覆盖
+GitHub                GET /user → GET /repos/{owner}/{name}
+Lock                  同一个项目只有一个人在连
+本站状态              自己是不是别人的子仓库 / detached HEAD / 远端非空 / origin 已指向别处
+------ 以上都是“问”；以下才开始“写” ------
+账号文件 → init → remote → workflow → commit
+Pages（先开）→ push → Pages 重试
+```
+
+这个顺序不是随手排的：**每一个能拒绝的问题都在第一个字节落盘之前问完**，于是
+“拒绝”这件事是**免费**的——项目仍然逐字节等于拒绝之前。测试直接这么断言：
+`a_connect_that_cannot_go_ahead_changes_nothing` 走五种拒绝（token 不对、没 token、看不见仓库、
+名字不是仓库、远端非空），每种之后 `git status --porcelain` 为空，且 `.git`、`.github`、
+`.kite/secrets/github.json` **都不存在**。
+
+反过来的写法（先 `git init` 再问）会让失败留下半个站，而作者看不出哪一半是它造的。
+
+#### 第二步：`Done` 报的是步骤，不是结论
+
+`GitHubState.done` 是 `["init","remote","workflow","commit","push","pages"]` 里**真正做过的那几步，
+按做的顺序**。一个只做到 `commit` 的面板如果显示“已连接”，作者就得自己猜第五步到哪了。
+
+粉笔线画在 Pages 上：**Pages 开不起来是 warning，不是 refusal**（`github_pages`）。理由是
+站已经推上去了，页面能不能用是 GitHub 那边的事，而作者能修的（账户计划、仓库设置）会写在
+warning 的 `fix` 里。Pages 先开再 push，是因为 push 会触发 workflow，而 workflow 得找得到 Pages。
+
+#### 第三步：它什么都不建
+
+仓库必须先在 GitHub 上存在、对那个 token 可见。名字能当仓库名的规则照 Go（`owner/name`，
+owner ≤39 个 `[A-Za-z0-9-]`，name ≤100 个 `[A-Za-z0-9._-]`），`parse_repo` 还认三种写法：
+`owner/name`、`https://github.com/owner/name(.git)`、`git@github.com:owner/name(.git)`。
+远端非空而本站一个提交都没有 → `github_not_empty`，因为“合并成什么样”是人的决定，不是程序的。
+模块注释一句话：**create nothing, ask everything, then write**。
+
+#### 第四步：token 只有一条路
+
+Token 从不进命令行参数，也不进 `.git/config`。它走 `GIT_CONFIG_KEY_n=http.{host}/.extraheader`
++ `GIT_CONFIG_VALUE_n=AUTHORIZATION: basic base64(x-access-token:…)` 进子进程——
+`GIT_CONFIG_COUNT` 从**进程环境里已有的那个数**往上数，不是从 0 开始（测试里断言过）。
+测试还断言 `.git/config` 里搜不到那个 token 字面量。
+
+环境里给的 token **赢**，而且**不能被 body 里的覆盖**：body 又给一个不同的 token 是
+`github_token` 拒绝（`KITE_GITHUB_TOKEN is set, and its token wins over one given here`）。
+理由是部署的 token 是容器所有者的意志，一次 connect 悄悄用别的就是拿别人的身份推东西。
+
+#### 两个测试缝，和“对拍比单测窄”这件事
+
+成功路径要真的跑过，所以有两个**只为测试存在**的环境变量：`KITE_GITHUB_API`（假 API 的地址）
+与 `KITE_GITHUB_HOST`（假远端的主机），对应 Go 的 `Options.GitHubAPI`/`GitHubHost`。
+它们全局只读一次，跑 Kite 的人永远不设。有了它们，成功路径是**真的**：手写的假 API（一个连接
+一个请求、`Connection: close`）+ 真的 bare 仓库 + 真的 `git` 进程，9 条 Rust E2E 测试。
+
+而 Go 的 serve **不能**指向假 API。所以对拍只能覆盖“第一次网络请求之前”的拒绝（7 条，逐字节），
+成功的连接由 Rust 自己的测试证明。这是本轮唯一一处“对拍比 Rust 单测窄”的地方——
+**写在这里，而不是让它看起来像覆盖了全部**。
+
+#### 顺手修的一处：读不懂的账号文件不是“没有账号”
+
+`read_account` 上一轮被抄窄了：解析失败就当没有账号。两个**读**（`GET /github`）能靠它答
+“没 token”，而 connect 马上就要重写这个文件——把读不懂的东西覆掉，是让人丢掉他本来想留的东西。
+Go 的 `readAccount` 一直是报错的（`git: .kite/secrets/github.json: …`），现在 Rust 也是。
+
+#### 量出来的数字
+
+| | S60 | S61 |
+|---|---|---|
+| api-cover 作答 / 未搬 | 52 / 14 | **53 / 13** |
+| `cargo test --workspace` | 500 | **513**（498 `#[test]` + 15 tokio） |
+| `kite-cli --bins` | 323 | **336**（+9 connect E2E、+4 `github.rs` 改写） |
+| Rust 行数 | 49,428 | **51,197**（+2 文件） |
+| clippy / fmt | 干净 | 干净 |
+| release 二进制 | 48,790,016 | **48,844,288** |
+| `go test ./internal/serve/` | ok | **ok 272.652s**（含 3 条新的 connect 对拍） |
+
+#### 验证
+
+- `cargo test --workspace` **513 条全绿**；`publish::connect` 单跑 9 条
+- `cargo clippy --workspace --all-targets -- -D warnings` 干净；`cargo fmt --all --check` exit=0
+- `go build ./...` / `go vet ./...` 干净；LF 副本 `gofmt -l` 空
+- `go test ./internal/serve/ -count=1` → `ok 272.652s`
+- `go test ./...`：除 `internal/render/img` 的环境红（§7-8）外全绿
+- `api-cover.ps1`：**53 作答 / 13 未搬 / 0 差异**
+- 交接证人跟着换：`PUT /github` 已答，`impl_parity_test.go` 的 501 列表现在是
+  `POST /api/v1/site/pin`、`POST /api/v1/export`、`POST /api/v1/themes`（铁律 #222 的第三次执行）
+
+#### 提交形状
+
+一次提交（`S61`）：`ghapi.rs`（GitHub 的 API，四个问题、20s 边界、1MB 上限）、`connect.rs`
+（顺序与它的 9 条 E2E）、`github.rs`（账号读写与 `parse_repo`/`repo_of`）、`wire.rs`（`done`/
+`pages_url`/`warnings` 与 `refused_by`）、两个 Go 对拍文件。
+**拆不开**：`connect.rs` 没有 `ghapi.rs` 就只在拒绝路径上成立，而一个只测拒绝的 connect
+正是 S60 那种“证据在验旧代码”的形状。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -5364,7 +5488,12 @@ GET /api/v1/site  gzip                            200  239 B   first=7b227469  s
 | D304 | 11-28 | **“会不会被编辑”是渲染器的入参，不是后处理** | 页面在压缩之后被注入脚本、再删掉 `Content-Encoding`，结果是压缩流后面接一段脚本——读者从未被告知这是压缩。修法是把 `Sent::{Negotiated, AsIs}` 从调用方（`Pages::sent()`，有 hub 则 `AsIs`）一路传到 `drawn`/`served`；`injected` 只断言“没被压缩”，不再摘编码。**“把压缩的名字摘掉”不是解压**（铁律 #221、§7-154） |
 | D305 | 11-28 | **开关也要向下传：`admin` 与 `write` 一起进子进程** | `--impl=rust` 的父进程把 API 路由给子进程，子进程就得挂同一套 API。S54 把 studio/api 的挂载变成 `--admin` 旗标，而 `StartImpl` 没跟——父进程路由、子进程答站点 404。`StartImpl`/`StartImplOn` 收 `writable, admin`，`serve` 把 `admin` 传下去（铁律 #220、§7-153） |
 | D306 | 11-28 | **交接测试的证人是“仍然 501 的那条路由”，不是“当初那条”** | `GET /api/v1/site` 在测试写下四小时后就答了 200，断言却留了 4 天。这条测试绿着时它证明的是路由表，不是交接。证人换成 `POST /api/v1/site/pin`（本轮仍 501），并写进铁律：**每搬一条路由，交接测试的证人要换一条**（铁律 #222、§7-155） |
-
+| D307 | 11-28 | **连 GitHub 的规格就是顺序：问完再写，所以拒绝是免费的** | `PUT /github` 一次造出一堆状态（token 文件、remote、两个 workflow、首提、push、Pages）。把每一个能拒绝的问题都排在第一个落盘动作之前，于是“拒绝”之后项目逐字节不变——测试用 5 种拒绝断言 `.git`/`.github`/`.kite/secrets/github.json` **仍然不存在**。反过来的写法（先 `git init` 再问）会让失败留下半个站（`publish/connect.rs`、§5.56） |
+| D308 | 11-28 | **`Done` 报的是做过的步骤，不是结论** | `["init","remote","workflow","commit","push","pages"]` 里只列真正做过的那几步、按做的顺序。一个只到 `commit` 的面板说“已连接”，作者就得自己猜第五步。**Pages 开不起来是 warning 不是 refusal**（`github_pages`）：站已经推上去了，而作者能修的东西写在 `fix` 里（`wire::GitHubState.done`、§5.56） |
+| D309 | 11-28 | **环境里的 token 赢，且不能被 body 覆盖** | body 给了另一个 token 是 `github_token` 拒绝，而不是“用它试试”。部署的 token 是容器所有者的意志，一次 connect 悄悄用别的就是拿别人的身份推东西。Token 也不进命令行、不进 `.git/config`：走 `GIT_CONFIG_KEY_n=http.{host}/.extraheader`（`GIT_CONFIG_COUNT` 从进程环境里已有的数往上数）（`publish/connect.rs::credentials`、§5.56） |
+| D310 | 11-28 | **对拍的缝可以不齐，但必须写出来** | 连 GitHub 的成功路径要假 API，而 Go 的 serve 指不过去，所以 Go/Rust 对拍只覆盖“第一次网络请求之前”的 7 条拒绝（逐字节）；成功路径由 Rust 自己的 E2E（假 API + 真 bare 仓库 + 真 `git`）证明。**一处“对拍比单测窄”的地方，写进文档，不让它看起来像覆盖了全部**（§5.56） |
+| D311 | 11-28 | **读不懂的账号文件是错误，不是“没有账号”** | 两个**读**（`GET /github`）可以用“没 token”回答一个手改坏的文件；而 connect 马上就要重写它——把读不懂的东西覆掉，是让人丢掉他本来想留的东西。Go 的 `readAccount` 一直返回 `git: .kite/secrets/github.json: …`，Rust 上一轮抄窄了，本轮对齐（`publish/github.rs::read_account`） |
+| D312 | 11-28 | **测试缝是环境变量，且只读一次** | `KITE_GITHUB_API` / `KITE_GITHUB_HOST` 对应 Go 的 `Options.GitHubAPI`/`GitHubHost`；`Options.env` 是 `Box<dyn Fn>` 参数，不是 `std::env`——一个要改进程环境才能证明自己写对了的测试，是在替同一个二进制里的所有其他测试改环境。这两个变量**跑 Kite 的人永远不设**（`publish/connect.rs::Options`、`publish/github.rs::api/host`） |
 
 
 ---
@@ -6012,3 +6141,11 @@ GET /api/v1/site  gzip                            200  239 B   first=7b227469  s
      起一直拿 `GET /api/v1/site` 当“还没搬”的证据，而 `/site` 在 `4a4cc56`（11-24 21:37，四小时后）就答 200 了。
      那条测试此后绿着，但它证明的是“交接走通了”，不是“子进程在答”——直到这一轮实测红。
      判据是 **`--impl=rust` 的交接测试必须指向一条仍然 501 的路由**，并且每搬一条就换一条（D306、铁律 #222）。
+156. **一次写的外面顺序就是它的规格（S61，D307）**：`PUT /github` 一次造出 token 文件、remote、
+     workflow、首提、push、Pages。Go 与 Rust 的写法都是“先把每一个能拒绝的问题问完，再落第一个字节”，
+     于是**拒绝之后项目逐字节不变**——测试用 5 种拒绝断言 `.git`/`.github`/`.kite/secrets/github.json`
+     仍然不存在。反过来的写法（先 `git init` 再问）会把失败留成半个站，而作者看不出哪一半是它造的。
+157. **对快门不齐时，把门写出来（S61，D310）**：Go 的 serve 不能指向假 GitHub API，所以
+     `PUT /github` 的对拍只覆盖“第一次网络请求之前”的 7 条拒绝（逐字节）；成功路径由 Rust 自己的
+     E2E（假 API + 真 bare 仓库 + 真 `git`）证明。**一处“对拍比单测窄”的地方写进文档，
+     不让它看起来像覆盖了全部**——否则下一个人会以为成功路径也被对拍过了。

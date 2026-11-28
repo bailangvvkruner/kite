@@ -4423,3 +4423,127 @@ Go 的规则在 `writePage`（`server.go:883–910`）：**开着重载就注入
 ### 一句话
 
 **一个 bug 修完要问的不是“还红不红”，是“哪条证据本该早就红”。**
+
+## S61（11-28）：一次写的外面顺序，就是它的规格
+这一轮开工时排定的只有一条 handler：`PUT /api/v1/github`。它是 13 条 501 里**真用户会撞到的第一条**
+（studio 的 Connect GitHub 按钮），也是这 66 条路由里**唯一要问外网的写**。
+
+搬完它的形状值得记下来的不是功能，是**顺**序。
+
+### 第一步：这条 handler 的规格是“先问完，再写”
+
+`PUT /github` 一次造出：token 文件、一条 remote、两个 workflow、一个首提、一次 push、Pages。
+写了一半失败，留给作者的是一堆分不出是谁造的东西。
+
+所以规格写成了顺序：
+
+```
+parse_repo            名字能不能当仓库名      —— 不走网络、不碰磁盘
+token 规则            环境里的赢，不能被覆盖
+GitHub                GET /user → GET /repos/{owner}/{name}
+Lock                  同一个项目只有一个人在连
+本站状态              子仓库？detached HEAD？远端非空？origin 已指向别处？
+------ 以上是“问”，以下是“写” ------
+账号文件 → init → remote → workflow → commit → Pages → push → Pages 重试
+```
+
+于是**拒绝是免费的**。测试是这么断言的（`a_connect_that_cannot_go_ahead_changes_nothing`）：
+五种拒绝各跑一遍，每种之后 `git status --porcelain` 为空，并且 `.git`、`.github`、
+`.kite/secrets/github.json` **仍然不存在**。
+
+这条不是“顺手写得整齐”。反过来的写法（先 `git init` 再问）在测试里是绿的——只要断言只看返回值——
+而它会把失败留成半个站。
+
+### 第二步：两个测试缝，和一次真的推送
+
+成功路径必须真的跑过，否则这一轮只证明了“拒绝的形状”。所以加了两个**只为测试存在**的环境变量：
+`KITE_GITHUB_API`（假 API 地址）与 `KITE_GITHUB_HOST`（假远端主机），对应 Go 的
+`Options.GitHubAPI`/`GitHubHost`。有了它们，测试是：手写的假 API（一个连接一个请求）+
+真的 bare 仓库 + 真的 `git` 进程，断言 `done == ["init","remote","workflow","commit","push","pages"]`、
+`.github/workflows/{deploy,scheduled}.yml` 真的存在、`.ssh/id_ed25519` 与 `notes.txt` **没被提交**、
+提交作者是 `The Octocat <583231+octocat@users.noreply.github.com>`、上游是 `origin/main`、
+`.git/config` 里搜不到 token。
+
+也要写下这一轮的**限度**：Go 的 serve 指不到假 API，所以 Go/Rust 对拍只覆盖“第一次网络请求之前”
+的 7 条拒绝（逐字节）。**成功路径没有对拍**，它由 Rust 自己的 E2E 证明。一处“对拍比单测窄”的
+地方，写进文档比让它看起来像覆盖了全部好。
+
+### 第三步：token 只有一条路
+
+Token 不进命令行参数、不进 `.git/config`。它走 `GIT_CONFIG_KEY_n=http.{host}/.extraheader` +
+`GIT_CONFIG_VALUE_n=AUTHORIZATION: basic base64(x-access-token:…)` 进 git 子进程；
+`GIT_CONFIG_COUNT` 从**进程环境里已有的数**往上数（Go 也是这么做的，测试里专门断言过）。
+`.git/config` 里出现那个 token 的字节，测试就红。
+
+环境里的 token **赢**，且不能被 body 覆盖：body 又给一个不同的 token 是 `github_token` 拒绝。
+部署的 token 是容器所有者的意志，一次 connect 悄悄用别的就是拿别人的身份推东西。
+
+### 第四步：`read_account` 上一轮被抄窄了
+
+Rust 的 `read_account` 解析失败时返回“没有账号”。两个**读**（`GET /github`）能用它答“没 token”；
+而 connect 马上就要重写这个文件——**把读不懂的东西覆掉，是让人丢掉他本来想留的东西**。
+Go 的 `readAccount` 一直返回 `git: .kite/secrets/github.json: …`。这一轮对齐了，并且写了测试
+（`a_connect_that_cannot_go_ahead_changes_nothing` 之外，`github.rs` 的单测直接钉住 `Err`）。
+
+这是本轮唯一一处“上一轮抄错了”的发现，而它是在**写一个要改这个文件的 handler** 时被看见的：
+只读它的那两个 handler 永远不会注意到。
+
+### 数字
+
+| | S60 | S61 |
+|---|---|---|
+| API 作答 / 501 | 52 / 14 | **53 / 13** |
+| `cargo test --workspace` | 500 | **513** |
+| `kite-cli --bins` | 323 | **336** |
+| Rust 行数 | 49,428 | **51,197** |
+| release 二进制 | 48,790,016 | **48,844,288** |
+| `go test ./internal/serve/` | 全绿 | 全绿（272.652s，含 3 条新对拍） |
+| e2e（`--impl=rust`） | 20/21 | 20/21（同一条 `github.spec.ts`） |
+
+### 验证
+
+- `cargo test --workspace` **513 条全绿**；`publish::connect` 单跑 9 条
+- clippy `-D warnings` 干净；`cargo fmt --all --check` exit=0
+- `go build ./...` / `go vet ./...` 干净；LF 副本 `gofmt -l` 空
+- `go test ./internal/serve/ -count=1` → `ok 272.652s`
+- `api-cover.ps1` → **53 作答 / 13 未搬 / 0 差异**
+- e2e（`KITE_SERVE_IMPL='rust'`）：20 passed / 1 failed，红的是 `github.spec.ts`
+  （`page.route` 打桩过 API，两种实现同样红，见 S60 的纠正）
+
+### 哪里判断错了
+
+1. **「`done` 的顺序可以随便排」——不行。** 第一版是
+   `["init","remote","workflow","commit","pages","push"]`，因为我把“Pages 先开让 push 的
+   workflow 找得到它”当成实现细节。Go 的常量表把它写成 `init/remote/workflow/commit/pages/push`，
+   而那六个字是**面板要显示的顺序**。改回 Go 的顺序——**观众看的是清单，不是调用栈**。
+2. **「拒绝之后要清理」——不需要清理，因为不该写。** 我最初想在失败路径上 `git init` 之后
+   `os.RemoveAll(".git")`。那条路要么删掉作者本来就在的 `.git`，要么得先记下“这个 `.git` 是我造的”。
+   **把顺序改对就没有清理这件事。**
+3. **「对拍能覆盖 `PUT /github`」——不能。** Go 的 serve 没有指向假 API 的开关。我试过让
+   Go 侧 `Options.GitHubAPI` 走测试缝，但 serve 的命令行没有这条路；于是对拍退到“第一次网络请求
+   之前的拒绝”。**没覆盖的部分要写出来，不然它看起来像覆盖了。**
+
+### 对计划的修正
+
+- 13 条 501 的顺序不变：`POST /export` → `GET /openapi.json` → 主题/插件写面 → `POST /site/pin`。
+  但 `PUT /github` 带进依赖树的 `ureq` 让后面的网络面（`ping`、`apps` 的索引下载）也有了路。
+- 交接证人照铁律 #222 换了一条：`PUT /github` 已答，501 列表现在是
+  `POST /api/v1/site/pin`、`POST /api/v1/export`、`POST /api/v1/themes`。
+- 这一轮**没有拆提交**：`connect.rs` 离开 `ghapi.rs` 就只在拒绝路径上成立，而一个只测拒绝的
+  connect 正是 S60 那种“证据在验旧代码”的形状。**拆不开的就不拆，别为了形状把证明拆掉。**
+
+### 未验证的假设
+
+1. **「Pages 先开、push、失败再开一次」对 GitHub 是对的**：这是从 Go 的 `connect.go` 抄的顺序，
+   本轮没有真的对一个 GitHub 仓库连过（假 API 只证明请求的形状与顺序）。真机上 Pages 的
+   “仓库还空时 422、推送后 201”这条路径没被走过。
+2. **「20s 超时 + 1MB 上限够用」**：`ghapi.rs` 的常量是从 Go 的 `client` 抄的，没有对真实
+   GitHub 测过延迟。一个特别大的 `/repos/{repo}/commits` 响应理论上可能超 1MB——但那个端点带了
+   `per_page=1`。
+3. **「`KITE_GITHUB_API`/`KITE_GITHUB_HOST` 不会被真人用到」**：它们没有文档、没有 `--flag`、
+   README 不提。测试缝能生产化的风险在于“有人发现了它”；这一轮的判断是：一个只想指向企业
+   GitHub（`GITHUB_API_URL`）的人用的是另一个变量名，撞不上。
+
+### 一句话
+
+**“先问完再写”不是风格，是那条 handler 能被拒绝得起的唯一理由。**

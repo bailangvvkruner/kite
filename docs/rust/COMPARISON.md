@@ -1,6 +1,6 @@
 # 纯 Rust 与 Go：对齐状态
 
-日期 2026-11-28。分支 `rust`，HEAD `333b258` + 本轮（S60）。
+日期 2026-11-28。分支 `rust`，HEAD `03f6836` + 本轮（S61）。
 Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 
 所有数字都是本轮跑出来的，不是估的。每条都注明了怎么跑、跑在哪棵树上。
@@ -10,9 +10,9 @@ Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 ## 一句话
 
 **能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 少了 12 条命令**，
-**API 少了 14 个 handler**（66 条路由里 52 条真的作答）。studio 的两个可见列表页
-（`GET /themes`、`GET /plugins`）在本轮答上了，缺的那部分只剩“写面与导出”：
-连 GitHub、导出站点、按 spec 装主题/插件、打开 API 文档。
+**API 少了 13 个 handler**（66 条路由里 53 条真的作答）。studio 的两个可见列表页
+（`GET /themes`、`GET /plugins`）在 S59 答上了；“连 GitHub”在本轮答上了（§5 的连 GitHub 一节，
+缺的那部分只剩“导出与写面”：导出站点、按 spec 装/删/开关主题与插件、打开 API 文档。
 
 ---
 
@@ -107,23 +107,23 @@ Go 把 generator 注册在 hook bus 的 `DefaultPriority`（100），插件注�
 
 ---
 
-## 5. API：66 条路由，52 条真的作答
+## 5. API：66 条路由，53 条真的作答
 
 `D:\aaa\tmp\api-cover.ps1`：同一个站起两个 server，逐条打 66 条路由。
 判据是"501 还是不是"——未搬的 handler 返回 `501 {"code":"internal","message":"not ported yet: …"}`，
 所以"搬没搬"就等于"是不是 501"。
 
-**52 条作答，14 条 501，作答的状态码与 Go 一条不差（0 差异）。**
-（S58 是 47/19：本轮答上的是 `GET /themes`、`GET /themes/{name}`、
-`GET /themes/{name}/screenshot`、`GET /plugins`、`GET /plugins/{id}` 这 5 条。）
+**53 条作答，13 条 501，作答的状态码与 Go 一条不差（0 差异）。**
+（S58 是 47/19；S59 答上 5 条（`GET /themes`、`GET /themes/{name}`、
+`GET /themes/{name}/screenshot`、`GET /plugins`、`GET /plugins/{id}`）；
+本轮答上 `PUT /github`，§5.56。）
 
-14 条 501：
+13 条 501：
 
 | 路由 | Go 答什么 |
 |---|---|
 | `GET /openapi.json` | 200（§7-82） |
 | `POST /site/pin` | 409 |
-| `PUT /github` | 400 |
 | `POST /export` | 409 |
 | `PUT /contents/{id}/media/{name}` | 404 |
 | `DELETE /contents/{id}/media/{name}` | 404 |
@@ -137,8 +137,7 @@ Go 把 generator 注册在 hook bus 的 `DefaultPriority`（100），插件注�
 **还不算数的**：登录后的写面（PUT/POST 的 body、版本冲突、幂等）本轮只比了状态码，
 那部分靠仓库里的 `internal/serve/*_parity_test.go`。
 
-52 条作答的逐条状态码（Go = Rust）：
-
+53 条作答的逐条状态码（Go = Rust）：
 ```
 GET  /setup 200                POST /setup 409
 GET  /auth/session 200         POST /auth/login 401
@@ -149,8 +148,8 @@ PUT  /account/credentials 409  DELETE /account/credentials 409
 DELETE /account/sessions 409   GET  /site 200
 GET  /content-types 200        GET  /publish 200
 POST /publish 400              POST /publish/preflight 400
-POST /publish/push 409         GET  /github 200
-DELETE /github 200             GET  /settings 200
+POST /publish/push 409          GET  /github 200
+PUT  /github 400               DELETE /github 200
 PUT  /settings 200             GET  /contents 200
 POST /contents 400             GET  /contents/x 404
 PUT  /contents/x 404           DELETE /contents/x 404
@@ -173,7 +172,8 @@ GET  /previews/t/index.html 404
 `PUT /account/credentials` 两侧都是 **409**（这个账户来自环境变量，改不了）——
 这些都是“一个 handler 看了请求并拒绝了”，而不是“还没做”。
 
-`/themes` 与 `/plugins` 的 GET 在 S58 还是 studio 的两个空页面，本轮答上了（§5.54）。
+`/themes` 与 `/plugins` 的 GET 在 S58 还是 studio 的两个空页面，S59 答上（§5.54）。
+`PUT /github` 在 S59 还是 501，本轮答上（§5.56）——**它是这 66 条里唯一要问外网的**。
 
 ### 这一轮在 `--impl=rust` 上抓到的四个 bug
 
@@ -195,6 +195,61 @@ Rust 当引擎」才会出现的形状**，`go test ./...` 与 e2e 都没有一�
 修法都写进了类型或旗标，不写在注释里：`ReadModel::new(path, writes)` → `read_only(!self.writes)`；
 `StartImpl(…, writable, admin bool, …)` → `--admin`；`render::Sent::{Negotiated, AsIs}` → `AsIs` 时
 页面按 identity 发、`injected` 断言「带重载脚本的页面不是压缩的」。
+
+---
+
+### 连 GitHub：问完再写，所以拒绝是免费的（S61）
+
+S61。`PUT /api/v1/github` 是 API 上**第一条要问外网的写**，也是第一条**会一下子造出一堆
+状态**的写：一个 token 文件、一条 remote、两个 workflow、一个首提、一次 push、Pages。
+所以它的规格就是**顺序**：
+
+```
+parse_repo（能当仓库名吗）        不走网络，拒绝时不碰磁盘
+  → token 规则（环境里的赢，且不可被覆盖）
+  → GitHub：GET /user → GET /repos/{repo}（可见吗）
+  → Lock（同一个项目只有一个人在连）
+  → 自己是不是别人的子仓库 / detached HEAD / 仓库非空 / origin 已指向别处
+  → **到了这里才开始写**：账号文件 → init → remote → workflow → commit
+  → Pages（先开，让 push 起的那一走找得到它）→ push → Pages 重试
+```
+
+`Done` 报的是**做过的步骤的名字与顺序**（`init`/`remote`/`workflow`/`commit`/`push`/`pages`），
+因为一个只走了四步就说「已连接」的面板是在让作者猜第五步到哪了。
+**Pages 开不起来是 warning，不是 refusal**（`github_pages`）：站还是推上去了。
+
+拒绝后项目**逐字节不变**，测试是这么断言的：每次拒绝之后 `git status --porcelain` 为空、
+`.git`、`.github`、`.kite/secrets/github.json` **仍然不存在**（`a_connect_that_cannot_go_ahead_changes_nothing`，5 种拒绝）。
+
+**它不建任何东西。** 仓库得先在 GitHub 上存在、对那个 token 可见；空的可以直接推，非空而本站
+一个提交都没有就是 `github_not_empty`。模块注释写的是 “create nothing, ask everything, then write”。
+
+| 拒绝码 | 何时 | 文案（与 Go 逐字节同） |
+|---|---|---|
+| `github_repo` | 名字不是 `owner/name` | `not a repository on GitHub: {asked}` |
+| `github_token` | 没有 token / 环境里有一个而 body 又给了一个 | `connecting needs a token` / `KITE_GITHUB_TOKEN is set, and its token wins over one given here` |
+| `github_unreachable` | token 被 GitHub 拒（非 401 的网络/状态） | GitHub 说的那句 `message`，否则 `{status} {reason}` |
+| `github_not_empty` | 远端有提交、本站没有 | `{repo} already has commits, and this site has none of them` |
+| `remote_elsewhere` | 站点在别人的仓库里 / origin 指向别处 | `the site is inside the repository at {top}` / `origin points to {existing}` |
+| `detached_head` | HEAD 不在分支上 | `HEAD is not on a branch` |
+| `github_pages` | **警告**：Pages 开不起来 | GitHub 那句 + 修法 |
+
+#### 两个测试缝，和一条 token 的路
+
+`KITE_GITHUB_API` / `KITE_GITHUB_HOST` 是**只为测试**存在的两个环境变量（对像 Go 的
+`Options.GitHubAPI`/`GitHubHost`），全局只读一次，跑 Kite 的人永远不设。有了它们，
+成功路径才**真的被跑过**：假 API + 真 bare 仓库 + 真 `git` 进程（9 条 Rust E2E 测试）。
+
+Go 的 serve 不能指向假 API，所以**对拍只能覆盖“第一次网络请求之前”的拒绝**（7 条，逐字节）；
+成功的连接由 Rust 自己的测试证明。这是本轮唯一一处“对拍比 Rust 单测窄”的地方，写在这里而不是藏着。
+
+Token 从不进命令行参数，也不进 `.git/config`：它作为 `http.{host}/.extraheader` 的
+`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` 传给子进程（`AUTHORIZATION: basic base64(x-access-token:…)`），
+测试断言 `.git/config` 里搜不到那个 token。
+
+**顺手修的一处**：`read_account` 现在对**读不懂的文件报错**，而不是当成“没有账号”。Go 那边两个读
+（`GET /github`）能靠它答“没 token”；而 connect 马上就要把这个文件重写，
+把读不懂的东西覆掉是让人丢掉他本来想留的东西。（Go 的 `readAccount` 本来就是这样，是上一轮的 Rust 抄窄了。）
 
 ---
 
@@ -243,14 +298,17 @@ Rust 不会去模仿一个 nil 解引用；这条差异记录在 §7-148，不�
 
 ## 7. studio 的页面：能看到几个真页面
 
-e2e 21 条（`--workers=1`）：**20 绿 1 红**。这一轮跑了两遍——`KITE_BIN` 指向 Go 二进制、
-以及 `KITE_SERVE_IMPL=rust` 让 Go 主机驱动 Rust 子进程——**两遍是同一条红**。
+e2e 21 条（`--workers=1`）：**20 绿 1 红**。S60 跑了两遍——`KITE_BIN` 指向 Go 二进制、
+以及 `KITE_SERVE_IMPL=rust` 让 Go 主机驱动 Rust 子进程——**两遍是同一条红**；
+S61 又拿 `--impl=rust` 跑了一遍（`2.2m`），**还是那一条**。
 
-红的是 `github.spec.ts`，但**红的原因不是 `PUT /github` 501**：那条 spec 自己用 `page.route`
+红的是 `github.spec.ts`，但**红的原因不是 `PUT /github`**：那条 spec 自己用 `page.route`
 把 `**/api/v1/github` 打桩了，两个实现都不会被问到。它红在 `github.spec.ts:58` 的 Connect 点击——
-30 秒超时，调用记录是 `element was detached from the DOM, retrying`，即一个**前端定位竞态**。
-`PUT /github` 501 是真的（§5 的 14 条里第一条），但**它不是这条 spec 红的原因**。
-一个在两种实现下都以同样方式变红的测试，不能当实现差异的信号。
+超时，调用记录是 `element was detached from the DOM, retrying`，即一个**前端定位竞态**。
+`PUT /github` 501 在 S60 是真的（当时那 14 条里的第一条，S61 已经答上了），
+但**它从来不是这条 spec 红的原因**。一个在两种实现下都以同样方式变红的测试，不能当实现差异的信号。
+**注意这一条的代价**：`PUT /github` 真的搬完了，而那条 spec 仍然红——如果拿 e2e 当验收，
+这一步的进展会被记成 0。
 
 绿的 20 条覆盖：编辑器读写（`editor`）、保存后索引跟随（`watching`）、发布面板（`publish`）、
 设置（`settings`）、会话（`session`）、列表（`list`）、安装应用（`apps`）、release 提示（`release`）。
@@ -267,26 +325,31 @@ e2e 21 条（`--workers=1`）：**20 绿 1 红**。这一轮跑了两遍——`K
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,118 | — |
-| Go 测试 | 124 | 36,382 | 813 个 `func Test*` |
-| Rust `kite-cli` | 75 | 36,363 | 311 |
+| Go 测试 | 125 | 36,516 | 816 个 `func Test*` |
+| Rust `kite-cli` | 77 | 38,132 | 324 |
 | Rust `kite-site` | 17 | 11,221 | 144 |
 | Rust `kite-index` | 6 | 1,683 | 28 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **100** | **49,428** | **485 个 `#[test]`** |
+| **Rust 合计** | **102** | **51,197** | **498 个 `#[test]`** |
 
-`#[test]` 之外还有 **15 个 `#[tokio::test]`**，所以一次 `cargo test --workspace` 跑的是 **500 条**。
-（上一提交（HEAD `333b258`）的同一个量是 100 文件 / 49,176 行 / 483+13 = 496；本轮 +2 条 `#[test]`、
-+2 条 `#[tokio::test]`，全是 S60 那三个 bug 的判据——**没有一条是新功能**。）
+`#[test]` 之外还有 **15 个 `#[tokio::test]`**，所以一次 `cargo test --workspace` 跑的是 **513 条**。
+（上一提交（HEAD `03f6836`）的同一个量是 100 文件 / 49,428 行 / 485+15 = 500；本轮 +2 文件、
++1,769 行、+13 条 `#[test]` + 0 条 `#[tokio::test]` ——全是 `PUT /github`：`ghapi.rs`、`connect.rs`（含 9 条 E2E），
+以及 `github.rs` 改写的 4 条。）
 
-如果把整个仓库都算上（多两个 `embed.go`：`web/`、`themes/`），Go 是 **154 文件 / 41,190 行**、
-**125 测试文件 / 36,577 行 / 815 个 `func Test*`**。表里用 `internal/`+`cmd/` 的口径，
-是为了与上一轮同口径比较。
+Go 侧的测试文件本轮 +1（`internal/serve/github_connect_parity_test.go`，3 个 `func Test*`）：
+**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
 
-Rust 的单测数（485）只有 Go（813）的 60%，但 Rust 有 Go 没有的对拍脚本
+如果把整个仓库都算上（多两个 `embed.go`：`web/` 76 行、`themes/` 20 行），Go 是 **154 文件 / 41,214 行**、
+**126 测试文件 / 36,722 行 / 818 个 `func Test*`**。表里用 `internal/`+`cmd/` 的口径，
+是为了与上一轮同口径比较。（上一轮这两个数是 154/41,190 与 125/36,577/815——本轮多了
+一个对拍文件，`embed.go` 没动，但 `web/src/routeTree.gen.ts` 之类的前端产物不入这个口径。）
+
+Rust 的单测数（498）只有 Go（816）的 61%，但 Rust 有 Go 没有的对拍脚本
 （`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`…），补的是
 "两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-`kite-cli --bins` **323 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,790,016 字节。
+`kite-cli --bins` **336 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,844,288 字节。
 
 ---
 
@@ -294,19 +357,18 @@ Rust 的单测数（485）只有 Go（813）的 60%，但 Rust 有 Go 没有的�
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | `PUT /github` | studio 连不上 GitHub（真用户会撞；e2e 那条红与此无关，见 §7） |
-| 2 | `POST /export` | 导出按钮 |
-| 3 | `POST /themes` / `DELETE /themes/{name}` | 从索引装/删主题（主题页的“安装”与“删除”） |
-| 4 | `POST /plugins` / `DELETE` / `PUT …/enabled` | 装/删/开关插件（插件页的全部写动作） |
-| 5 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
-| 6 | `POST /site/pin`、`terms/{term}` 三条、`media/{name}` 两条 | 钉子、改词条名、改/删单个附件 |
-| 7 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
-| 8 | `--cache`/`--pprof` | 只有性能调优时 |
-| 9 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
+| 1 | `POST /export` | 导出按钮 |
+| 2 | `POST /themes` / `DELETE /themes/{name}` | 从索引装/删主题（主题页的“安装”与“删除”） |
+| 3 | `POST /plugins` / `DELETE` / `PUT …/enabled` | 装/删/开关插件（插件页的全部写动作） |
+| 4 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
+| 5 | `POST /site/pin`、`terms/{term}` 三条、`media/{name}` 两条 | 钉子、改词条名、改/删单个附件 |
+| 6 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
+| 7 | `--cache`/`--pprof` | 只有性能调优时 |
+| 8 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
 
-前 5 条里，`PUT /github` 要接真网络（`ureq` 已在依赖树里，§5.54），`POST /export` 是
-"一个 handler + 一个 zip 容器"（容器已手写在 `archive.rs`，D283）；其余都是同一类写面，
-要接索引与 `kite.lock`。
+前 4 条里，`POST /export` 是 "一个 handler + 一个 zip 容器"（容器已手写在 `archive.rs`，D283）；
+其余都是同一类写面，要接索引与 `kite.lock`。`PUT /github` 已经答上了（§5 里的连 GitHub 一节），
+它把 `ureq` 带进了依赖树，后面的网络面（`ping`、`apps`）也跟着有了路。
 
 ---
 
@@ -314,8 +376,8 @@ Rust 的单测数（485）只有 Go（813）的 60%，但 Rust 有 Go 没有的�
 
 - **"用 Rust 写博客"是完整的**：建站、写、存、索引、预览、构建、serve 都通，构建输出逐字节同。
 - **studio 的两个列表页本轮补齐**：主题页与插件页现在都能读出内容——包括“这个主题/插件为什么不能用”。
-- **"替代 Halo 的 CMS"还差一层**：主题/插件**列表**有了，**装/删/开关**还没有；
-  连 GitHub、导出站点也没有。插件仍然只有 `inject`，没有 WASM hooks。
+- **"替代 Halo 的 CMS"还差一层**：主题/插件**列表**有了，**装/删/开关**还没有；连 GitHub 本轮有了，
+  导出站点还没有。插件仍然只有 `inject`，没有 WASM hooks。
 - **"纯 Rust、可删 Go"还差 CLI 面的 12 条命令**，其中 `index`/`list`/`publish` 只缺外壳；
   这 12 条包括 `help`——它在 Go 是真命令、在 clap 里只是 `--help`，不算必须对齐的那类。
 - 本轮量的 12 条 JSON 里 4 条差异全部来自**一个 Go 模板主题**：这不是 8/12 的进度，
@@ -323,6 +385,9 @@ Rust 的单测数（485）只有 Go（813）的 60%，但 Rust 有 Go 没有的�
 - Go 在 `/themes/broken/screenshot` 上的 nil panic 是上游 bug，Rust 不模仿（§7-148）。
 - S60 一个 handler 都没搬，但 `--impl=rust` 这条路上的**索引写、API 挂载、页面压缩**三个真 bug 修掉了。
   它们此前都「看起来是对的」，因为它们各自的证据在验旧版本的代码（D303–D306）。
+- S61 搬了一条 handler，而它的价值在**顺序**：所有能拒绝的问题都在第一个字节写入之前问完，
+  所以每一次拒绝都是免费的（项目逐字节不变，5 种拒绝各有断言）。这是这个仓库里
+  第一处“副作用的顺序本身就是规格”的地方（D307）。
 
 ---
 
@@ -332,7 +397,7 @@ Rust 的单测数（485）只有 Go（813）的 60%，但 Rust 有 Go 没有的�
 # 构建输出逐字节
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\build-cmp.ps1
 
-# API 覆盖（52/66，501 = 未搬）
+# API 覆盖（53/66，501 = 未搬）
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\api-cover.ps1
 
 # 主题与插件的 JSON（12 条，按格式化 JSON 比）+ 头部
@@ -353,6 +418,9 @@ powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\s60-probe.ps1
 # 交接的三条对拍（Go 主机 + Rust 子进程）
 cd D:\aaa\git\github\kite; $env:KITE_RUST_BIN = "rust\target\release\kite.exe"
 go test ./internal/serve/ -run TestTheRust
+
+# 连 GitHub 的对拍（只在假 API 上跑：那是 Rust 自己的 E2E）
+go test ./internal/serve/ -run 'TestTheRustApiRefusesAConnect|TestTheRustApiWillNotConnect|TestTheRustApiSaysAConnect'
 
 # e2e（KITE_BIN 指向 Rust 二进制）
 cd D:\aaa\git\github\kite\web
