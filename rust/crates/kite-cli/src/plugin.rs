@@ -155,7 +155,7 @@ pub fn check(text: &str) -> Result<Manifest, String> {
 
 /// Reads the descriptor and checks nothing about it.
 pub fn parse(text: &str) -> Result<Manifest, String> {
-    serde_yaml::from_str(text).map_err(|err| err.to_string())
+    serde_yaml::from_str(kite_site::yaml::strip_bom(text)).map_err(|err| err.to_string())
 }
 
 /// Reads a plugin the way a site finds one: by the name of its directory.
@@ -313,7 +313,8 @@ fn valid_host(host: &str) -> bool {
 pub fn manifest(dir: &Path) -> Result<Manifest, String> {
     let file = dir.join(MANIFEST);
     let text = std::fs::read_to_string(&file).map_err(|err| format!("{MANIFEST}: {err}"))?;
-    serde_yaml::from_str(&text).map_err(|err| format!("{MANIFEST}: {err}"))
+    serde_yaml::from_str(kite_site::yaml::strip_bom(&text))
+        .map_err(|err| format!("{MANIFEST}: {err}"))
 }
 
 /// Lists the plugins in a project by id, whether or not they load, in the order
@@ -546,6 +547,23 @@ mod tests {
             manifest(&root.join(DIR).join("missing")).is_err(),
             "a plugin that is not there is an error, not an empty plugin"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_manifest_with_a_byte_order_mark_is_read() {
+        // A mark ends the document for `serde_yaml` and is a signature for Go's
+        // reader, so the same manifest has to read on both sides.
+        let root = std::env::temp_dir().join(format!("kite-plugin-bom-{}", std::process::id()));
+        let dir = root.join(DIR).join("search");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            "\u{feff}name: search\nversion: 1.2.0\napiVersion: kite/plugin/v1\n",
+        )
+        .unwrap();
+        let one = manifest(&dir).expect("reads");
+        assert_eq!(one.version, "1.2.0");
         std::fs::remove_dir_all(&root).ok();
     }
 }

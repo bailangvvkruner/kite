@@ -7,6 +7,7 @@
 //! the values it resolves.
 
 pub mod bundle;
+pub mod claim;
 pub mod codec;
 pub mod config;
 pub mod dump;

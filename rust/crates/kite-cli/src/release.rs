@@ -157,8 +157,10 @@ fn pin(root: &Path) -> Option<Pinned> {
     let data = std::fs::read(root.join(LOCK)).ok()?;
     // A lock file this binary cannot read pins nothing, which is what the Go
     // side reports for one `lock.Read` refuses: the answer about a site is not
-    // the place to fail over a file the site could do without.
-    let file: Pin = serde_yaml::from_slice(&data).ok()?;
+    // the place to fail over a file the site could do without. A byte order
+    // mark is not part of the document; see [`kite_site::yaml::strip_bom`].
+    let text = String::from_utf8_lossy(&data);
+    let file: Pin = serde_yaml::from_str(kite_site::yaml::strip_bom(&text)).ok()?;
     // A format newer than this binary reads is refused rather than guessed at,
     // as Go refuses it: a pin is a promise about which Kite runs, and reading
     // half of a newer one is worse than reporting none.

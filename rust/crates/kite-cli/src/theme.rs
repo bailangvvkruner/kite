@@ -300,7 +300,7 @@ pub fn open(root: &Path, name: &str) -> Result<Manifest, String> {
 }
 
 pub fn parse(text: &str) -> Result<Manifest, String> {
-    serde_yaml::from_str(text).map_err(|err| err.to_string())
+    serde_yaml::from_str(kite_site::yaml::strip_bom(text)).map_err(|err| err.to_string())
 }
 
 /// The apiVersion this build implements.
@@ -473,6 +473,24 @@ mod tests {
             open(&root, "missing").is_err(),
             "a theme that is named but absent is an error, not the default"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_manifest_with_a_byte_order_mark_is_read() {
+        // A descriptor written by an editor on Windows reaches this as a mark
+        // before the first key, and Go's reader drops it rather than ending the
+        // document there.
+        let root = std::env::temp_dir().join("kite-theme-bom-test");
+        let dir = root.join(DIR).join("paper");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            "\u{feff}name: paper\nversion: 1.0.0\napiVersion: kite/v1\n",
+        )
+        .unwrap();
+        let theme = open(&root, "paper").expect("reads");
+        assert_eq!(theme.name, "paper");
         std::fs::remove_dir_all(&root).ok();
     }
 }

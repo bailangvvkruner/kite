@@ -84,8 +84,8 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 		// write that reaches past this project. Every read is answered now, so
 		// what is left here is what writing asks of a server.
 		{http.MethodPost, "/api/v1/site/pin"},
-		{http.MethodPost, "/api/v1/export"},
 		{http.MethodPost, "/api/v1/themes"},
+		{http.MethodPost, "/api/v1/plugins"},
 	} {
 		t.Run(ask.method+" "+ask.path, func(t *testing.T) {
 			got := call(t, handler, ask.method, ask.path, nil)

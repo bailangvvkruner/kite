@@ -535,13 +535,15 @@ impl Site {
             .collect();
         let mut next_due: Option<i64> = None;
         let mut pages: Vec<Page> = Vec::with_capacity(entries.len());
+        // The ids of the files read so far, so that two files claiming one id
+        // is refused here too. The build is the other reader of these files, and
+        // publishing a site the index would refuse is publishing half of it.
+        let mut claims: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         for entry in entries {
             let item = entry.item;
-            if item.id.is_empty() {
-                problems.push(format!(
-                    "{}: no id in front matter; run 'kite doctor --fix-ids'",
-                    item.path
-                ));
+            if let Some(refused) = kite_site::claim::check(&item.id, &item.path, &mut claims) {
+                problems.push(format!("{}: {refused}", item.path));
             }
             // What falls due later is not on the site yet, but it is when the
             // site has to be built again, so it is remembered on the way past.

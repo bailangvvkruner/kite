@@ -59,7 +59,8 @@ impl Words {
     }
 
     fn add(&mut self, yaml: &str) {
-        let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
+        let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(kite_site::yaml::strip_bom(yaml))
+        else {
             // A language pack that does not parse is a page in English rather
             // than a site that will not build.
             return;

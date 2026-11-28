@@ -40,6 +40,9 @@ mod new;
 mod init;
 // `kite doctor`: what the project's own files say is wrong with it.
 mod doctor;
+// The site as a deployment would get it, in a zip: the one answer that hands the
+// whole build over rather than a page of it.
+mod export;
 // A body of parts: the one shape an upload arrives in.
 mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.

@@ -168,16 +168,14 @@ impl Writer {
             if item.id.is_empty() {
                 problems.push(Problem {
                     path: item.path.clone(),
-                    reason: "no id in front matter; run 'kite doctor --fix-ids'".to_owned(),
+                    reason: kite_site::claim::NO_ID.to_owned(),
                 });
                 continue;
             }
             if let Some(holder) = self.id_taken(&item.id, &item.path).await? {
                 problems.push(Problem {
                     path: item.path.clone(),
-                    reason: format!(
-                        "duplicate id: also claimed by {holder}; give one of them a new id"
-                    ),
+                    reason: kite_site::claim::duplicate(&holder),
                 });
                 continue;
             }

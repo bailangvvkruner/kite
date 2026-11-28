@@ -355,7 +355,11 @@ pub fn read(root: &Path) -> anyhow::Result<File> {
 
 /// Reads a lock file's bytes.
 pub fn parse(data: &[u8]) -> Result<File, String> {
-    let mut file: File = serde_yaml::from_slice(data).map_err(|err| format!("{NAME}: {err}"))?;
+    // A lock file is YAML, and one written by an editor on Windows may start
+    // with a byte order mark; see [`kite_site::yaml::strip_bom`].
+    let text = String::from_utf8_lossy(data);
+    let mut file: File = serde_yaml::from_str(kite_site::yaml::strip_bom(&text))
+        .map_err(|err| format!("{NAME}: {err}"))?;
     match file.lockfile_version {
         version if version > VERSION => {
             return Err(format!(
@@ -419,5 +423,17 @@ mod tests {
             VERSION,
             "a file that names no format is this one"
         );
+    }
+
+    #[test]
+    fn a_lock_with_a_byte_order_mark_is_read() {
+        // A mark ends the document for `serde_yaml` and is a signature for Go's
+        // reader; a lock written by an editor on Windows has to be either.
+        let file = parse(
+            b"\xEF\xBB\xBFlockfileVersion: 1\nthemes:\n  paper:\n    version: 1.0.0\n    source: https://example.com/paper\n",
+        )
+        .unwrap();
+        assert_eq!(file.lockfile_version, VERSION);
+        assert_eq!(file.themes.len(), 1);
     }
 }

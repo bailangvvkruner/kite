@@ -139,8 +139,8 @@ pub fn builtin(files: &[(&str, &str)]) -> Packs {
 
 /// Reads one pack into dotted keys.
 fn parse(text: &str, owner: &str, where_: &str) -> Result<Words, String> {
-    let tree: serde_yaml::Value =
-        serde_yaml::from_str(text).map_err(|err| format!("{owner}: {where_}: {err}"))?;
+    let tree: serde_yaml::Value = serde_yaml::from_str(kite_site::yaml::strip_bom(text))
+        .map_err(|err| format!("{owner}: {where_}: {err}"))?;
     let mut words = Words::new();
     flatten("", &tree, &mut words);
     Ok(words)

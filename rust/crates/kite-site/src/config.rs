@@ -506,6 +506,13 @@ fn fail<T>(message: impl Into<String>) -> Result<T, ConfigError> {
 
 /// Reads `kite.yaml` from a project root and applies defaults, environment
 /// overrides, normalisation and validation, in that order.
+///
+/// A file written by an editor on Windows often starts with a byte order mark,
+/// and `serde_yaml` reads one as the end of a document rather than as the start
+/// of a file: a document with two top level keys then arrives as two documents
+/// and is refused. Go's own reader has no such trouble, so a project that builds
+/// there would not build here. The mark is dropped before the parse -- it is a
+/// signature on the file, not part of the document.
 pub fn load(root: &Path) -> Result<Config, ConfigError> {
     let path = root.join(NAME);
     let text = match fs::read_to_string(&path) {
@@ -515,7 +522,8 @@ pub fn load(root: &Path) -> Result<Config, ConfigError> {
         }
         Err(err) => return fail(format!("config: {err}")),
     };
-    let mut config: Config = match serde_yaml::from_str(&text) {
+    let text = crate::yaml::strip_bom(&text);
+    let mut config: Config = match serde_yaml::from_str(text) {
         Ok(config) => config,
         Err(err) => return fail(format!("config: parse {NAME}: {err}")),
     };

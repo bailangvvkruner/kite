@@ -25,6 +25,17 @@
 //! Equality is by decoded value, so saving a form nobody touched writes nothing
 //! at all, and git sees no change.
 
+/// Text without a leading byte order mark.
+///
+/// A file written by an editor on Windows often starts with one, and it is a
+/// signature on the file rather than a character in it: Go's YAML reader drops
+/// it, while `serde_yaml` reads it as the end of a document. A document with two
+/// top level keys then arrives as two documents and is refused, so a project
+/// that builds under one implementation would not build under the other.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// A value written into the configuration file.
 ///
 /// This is the shapes a configuration holds, not every value YAML can spell:
@@ -1215,6 +1226,24 @@ fn double_quoted(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_order_mark_is_a_signature_and_not_a_document() {
+        // What the mark would otherwise do is end the document there, which
+        // makes a two key file a two document one -- a parse `serde_yaml`
+        // refuses and Go's reader does not.
+        let marked = "\u{feff}site:\n  title: T\nbuild:\n  pageSize: 3\n";
+        assert!(serde_yaml::from_str::<serde_yaml::Value>(marked).is_err());
+        let tree: serde_yaml::Value =
+            serde_yaml::from_str(strip_bom(marked)).expect("the document it is");
+        assert_eq!(tree["build"]["pageSize"], serde_yaml::Value::from(3));
+    }
+
+    #[test]
+    fn text_without_a_mark_is_left_alone() {
+        assert_eq!(strip_bom("site:\n"), "site:\n");
+        assert_eq!(strip_bom(""), "");
+    }
 
     fn edited(text: &str, path: &[&str], key: &str, value: Option<&Value>) -> String {
         let mut doc = Doc::parse(text.as_bytes()).expect("the document parses");

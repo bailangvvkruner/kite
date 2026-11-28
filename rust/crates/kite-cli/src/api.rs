@@ -202,7 +202,12 @@ pub async fn handle(
     let query = parts.uri.query().unwrap_or_default().to_owned();
     // Whether this request is one that changes the project, which is what
     // decides whether the site has to be built again afterwards.
-    let writes = parts.method != Method::GET && parts.method != Method::HEAD;
+    //
+    // An export is a `POST` that changes nothing: it builds into a directory of
+    // its own and hands the archive over, so the site on disk is already the
+    // one the next request would read. Rebuilding for it would read the whole
+    // project to produce the bytes the export just produced.
+    let writes = parts.method != Method::GET && parts.method != Method::HEAD && path != "/export";
     let response = answer(
         state.clone(),
         parts.method,
@@ -483,6 +488,13 @@ async fn answer(
     // that makes a refusal leave the project as it was found.
     if method == Method::PUT && path == "/github" {
         return crate::publish::connect(&state, body).await;
+    }
+    // The whole site, built as a deployment would get it and handed over as an
+    // archive. A `POST` although it changes nothing, because it costs a whole
+    // build: a page elsewhere must not be able to make a studio do one by
+    // linking here.
+    if method == Method::POST && path == "/export" {
+        return crate::export::post(&state).await;
     }
     // The first write of an item: everything the store owns -- the id, the
     // address, the timestamps -- is decided here rather than by the client.
