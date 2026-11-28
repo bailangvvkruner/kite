@@ -63,7 +63,7 @@ func StartImplOn(ctx context.Context, bin, dir, addr string, writable, admin boo
 
 	// `--live-reload=false` because the pages this child answers are not its own
 	// to edit: the host is what a browser loads, and the child is here to answer
-	// the API. A reload script in the child`s pages would be a script nothing
+	// the API. A reload script in the child's pages would be a script nothing
 	// broadcasts to, and it would put those pages through the path that appends
 	// to a document rather than through the one that sends the built page as it
 	// was written.
