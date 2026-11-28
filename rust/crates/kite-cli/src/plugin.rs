@@ -153,6 +153,36 @@ pub fn check(text: &str) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
+/// A plugin's files as the site will hold them, checked the way installing one
+/// checks what it installs.
+///
+/// The order is the Go side's: the descriptor has to be readable, it has to be
+/// a descriptor this build runs, its word pack has to be readable, and the id
+/// it gives itself is the directory it will be installed in. Its injections are
+/// compiled only when it is loaded from a site, which is why that is not done
+/// here.
+#[allow(dead_code)] // installing a plugin from an archive is the next port
+pub fn installable(files: &BTreeMap<String, Vec<u8>>) -> Result<Manifest, String> {
+    let data = files
+        .get(MANIFEST)
+        .ok_or_else(|| format!("plugin: read {MANIFEST}: open {MANIFEST}: file does not exist"))?;
+    let text =
+        std::str::from_utf8(data).map_err(|err| format!("plugin: parse {MANIFEST}: {err}"))?;
+    let manifest = parse(text).map_err(|err| format!("plugin: parse {MANIFEST}: {err}"))?;
+    validate(&manifest)?;
+    // The words a plugin speaks are read before it is written: Go reads them
+    // as it loads the plugin, and a pack that does not parse is a plugin the
+    // studio cannot describe.
+    packs::check(files, &format!("plugin {}", manifest.id))?;
+    if !crate::kind::valid_plugin_id(&manifest.id) {
+        return Err(format!(
+            "plugin: id {:?} is not lowercase words joined by -",
+            manifest.id
+        ));
+    }
+    Ok(manifest)
+}
+
 /// Reads the descriptor and checks nothing about it.
 pub fn parse(text: &str) -> Result<Manifest, String> {
     serde_yaml::from_str(kite_site::yaml::strip_bom(text)).map_err(|err| err.to_string())

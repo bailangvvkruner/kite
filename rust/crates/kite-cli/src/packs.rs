@@ -90,6 +90,11 @@ pub fn load(dir: &Path, owner: &str) -> Result<Packs, String> {
         let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
+        // A folder where a pack would be is a name Go's `path.Ext` gives no
+        // extension, which is skipped as not a pack at all.
+        if !file.is_file() {
+            continue;
+        }
         let Some((language, ext)) = name.rsplit_once('.') else {
             continue;
         };
@@ -104,11 +109,58 @@ pub fn load(dir: &Path, owner: &str) -> Result<Packs, String> {
         }
         let text =
             std::fs::read_to_string(&file).map_err(|err| format!("{owner}: {where_}: {err}"))?;
-        packs
-            .0
-            .insert(language.to_lowercase(), parse(&text, owner, &where_)?);
+        let (language, words) = read_one(name, &text, owner, &where_)?;
+        packs.0.insert(language, words);
     }
     Ok(packs)
+}
+
+/// Reads the packs a package's files hold, the way [`load`] reads them from a
+/// directory: `i18n/*.yaml`, in name order.
+///
+/// A package that has not been written yet is read this way before it is: the
+/// studio cannot describe a plugin whose words it cannot read, and finding that
+/// out after its files are on disk would leave a plugin that cannot be turned
+/// on inside a site that already has it.
+pub fn check(files: &BTreeMap<String, Vec<u8>>, owner: &str) -> Result<Packs, String> {
+    let mut packs = Packs::default();
+    // `BTreeMap`'s own order is by name, which is the order Go's `fs.ReadDir`
+    // answers in and the order the fallback of an unlisted region depends on.
+    for (name, data) in files {
+        let Some(file) = name.strip_prefix(&format!("{DIR}/")) else {
+            continue;
+        };
+        if file.contains('/') {
+            continue;
+        }
+        let Some((language, ext)) = file.rsplit_once('.') else {
+            continue;
+        };
+        if ext != "yaml" && ext != "yml" {
+            continue;
+        }
+        let where_ = format!("{DIR}/{file}");
+        if !named_after_a_language(language) {
+            return Err(format!(
+                "{owner}: {where_} is not named after a language, as zh-CN.yaml is"
+            ));
+        }
+        let text = std::str::from_utf8(data).map_err(|err| format!("{owner}: {where_}: {err}"))?;
+        let (language, words) = read_one(file, text, owner, &where_)?;
+        packs.0.insert(language, words);
+    }
+    Ok(packs)
+}
+
+/// One pack, from its file name and its bytes: the language it speaks, and the
+/// words it says in it.
+fn read_one(name: &str, text: &str, owner: &str, where_: &str) -> Result<(String, Words), String> {
+    let Some((language, _)) = name.rsplit_once('.') else {
+        return Err(format!(
+            "{owner}: {where_} is not named after a language, as zh-CN.yaml is"
+        ));
+    };
+    Ok((language.to_lowercase(), parse(text, owner, where_)?))
 }
 
 /// The words a theme in the binary speaks: its files, read from the bytes

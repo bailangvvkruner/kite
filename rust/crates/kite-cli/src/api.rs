@@ -398,6 +398,17 @@ async fn answer(
     if method == Method::POST && path == "/previews" {
         return crate::previews::open(&state, headers, body).await;
     }
+    // A theme is installed as the zip archive it travels as, and removed by
+    // name. The one built into Kite cannot be either, and the one in use cannot
+    // be removed: both are the store's rules seen from the API.
+    if method == Method::POST && path == "/themes" {
+        return crate::themes::install(&state, query, headers, body).await;
+    }
+    if method == Method::DELETE
+        && let Some(name) = capture("/themes/{name}", path)
+    {
+        return crate::themes::remove(&state, &name).await;
+    }
     if let Some(rest) = path.strip_prefix("/previews/") {
         let (token, within) = match rest.split_once('/') {
             Some((token, within)) => (token, Some(within)),

@@ -59,6 +59,8 @@ mod preview;
 // The whole site drawn with a theme or settings being tried, at an address of
 // its own.
 mod previews;
+// Writing a theme or a plugin into a project, and recording where it came from.
+mod package;
 // What a package says it needs of Kite, in the version ranges a theme or a
 // plugin writes.
 mod project;

@@ -15,7 +15,12 @@
 //! language, and a key the pack does not have stays as the descriptor wrote it.
 //! That is for the API and not for the renderer: a page is drawn with the word
 //! pack of [`crate::render::i18n`], which layers a language over English.
+//!
+//! A theme that arrives as an archive is also judged here, by [`installable`],
+//! before a single one of its files is written: what it says it is has to be a
+//! theme this build can draw, under a name that can be a directory.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kite_site::schema::Schema;
@@ -269,6 +274,30 @@ fn valid_path(name: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+/// [`screenshot_path`] over the files a theme arrived as, for one that is not on
+/// disk yet.
+///
+/// The same candidate names and the same `Clean` of what the descriptor says: a
+/// theme that will have a picture once it is written has one now, and the answer
+/// to an install that needs `replace=true` says so.
+pub fn screenshot_in(files: &BTreeMap<String, Vec<u8>>, manifest: &Manifest) -> Option<String> {
+    let candidates: Vec<String> = match manifest.screenshot.is_empty() {
+        true => [
+            "screenshot.png",
+            "screenshot.jpg",
+            "screenshot.jpeg",
+            "screenshot.webp",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect(),
+        false => vec![clean(&manifest.screenshot)],
+    };
+    candidates
+        .into_iter()
+        .find(|name| valid_path(name) && files.contains_key(name))
+}
+
 /// The file a named theme is read from, when it is one the site installed.
 ///
 /// The built-in theme is compiled in: it has no file to read, and nothing on
@@ -398,6 +427,77 @@ fn valid_pagination(sizes: &std::collections::BTreeMap<String, i64>) -> Result<(
         }
     }
     Ok(())
+}
+
+/// A theme's files as the site will hold them, checked the way installing one
+/// checks what it installs.
+///
+/// The order is the Go side's, because each refusal is what a person reads
+/// when their upload will not go in, and the first one that applies is the one
+/// they have to fix: the descriptor has to be a descriptor, it has to draw a
+/// static site, its name has to be a directory, and that directory has to be a
+/// name of its own. The layouts it offers are not checked: a theme this build
+/// draws keeps its templates at the top rather than under `layouts/` (see
+/// `render::theme`), so the Go side's "has no layouts/<name>.html" is a
+/// complaint about a shape this one does not use.
+/// A theme's files as the site will hold them, judged the way installing one
+/// judges what it installs.
+///
+/// The order is the Go side's: the descriptor has to be readable and this
+/// build's contract, its word pack has to be readable, it has to be a theme
+/// that can be drawn as a static site, and the name it gives itself is the
+/// directory it will be installed in.
+///
+/// One check the Go side makes is deliberately absent: it requires every layout
+/// the manifest offers to have a template under `layouts/`. This build draws a
+/// theme with its templates at the top of the theme directory, so that check
+/// would refuse themes this build can draw and accept ones it cannot
+/// (docs/rust/LLM_HANDOFF.md, D287).
+pub fn installable(files: &BTreeMap<String, Vec<u8>>) -> Result<Manifest, String> {
+    let manifest = read(files)?;
+    let name = manifest.name.as_str();
+    // Read before it is written: a word pack that does not parse is a theme the
+    // studio cannot describe, and one that has already been installed would be
+    // a theme nobody can be told about.
+    crate::packs::check(files, &format!("theme {name}"))?;
+    if !manifest.supports_static() {
+        return Err("the theme says it cannot be built into a static site".to_owned());
+    }
+    if name == BUILTIN {
+        return Err(format!(
+            "the name {name} belongs to the theme built into Kite; the theme needs a name of its own"
+        ));
+    }
+    if !crate::kind::valid_theme_name(name) {
+        return Err(format!(
+            "the theme is named {name:?}, and a name has to be usable as a directory: letters, digits, dots, - and _"
+        ));
+    }
+    Ok(manifest)
+}
+
+/// The theme a package's files describe, unchecked: what it *is*, before it is
+/// judged fit to install.
+///
+/// The files are read as Go reads them from an archive -- through the archive's
+/// own filesystem, which answers `open theme.yaml: file does not exist` for a
+/// package without a descriptor -- because that is the shape of the sentence a
+/// person is given.
+pub fn read(files: &BTreeMap<String, Vec<u8>>) -> Result<Manifest, String> {
+    let data = files
+        .get(MANIFEST)
+        .ok_or_else(|| format!("theme: read {MANIFEST}: open {MANIFEST}: file does not exist"))?;
+    let text =
+        std::str::from_utf8(data).map_err(|err| format!("theme: parse {MANIFEST}: {err}"))?;
+    let manifest = parse(text).map_err(|err| format!("theme: parse {MANIFEST}: {err}"))?;
+    validate(&manifest)?;
+    crate::requires::requires(
+        "theme",
+        &manifest.name,
+        &manifest.requires,
+        kite_core::VERSION,
+    )?;
+    Ok(manifest)
 }
 
 /// A theme's name is one directory, never a path.
