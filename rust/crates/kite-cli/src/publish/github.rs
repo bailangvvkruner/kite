@@ -7,10 +7,10 @@
 //! remote says -- which is the point: a panel that needs GitHub up before it can
 //! say anything shows a spinner where an answer exists.
 //!
-//! What a *connect* does is the other half and is not here: it creates a
-//! repository, turns Pages on and pushes, all of which are answers only GitHub
-//! can give. Until that is ported this module answers the two questions that
-//! can be answered without asking anyone.
+//! What a *connect* does is the other half, and lives in [`super::connect`]: it
+//! asks GitHub about a token and a repository, and only then writes anything
+//! down. What is here is what those two halves share -- the token, who it
+//! belongs to, and how a repository address is spelled.
 
 use std::path::Path;
 
@@ -28,11 +28,51 @@ use crate::contents::{self, State};
 const TOKEN_FILE: &str = ".kite/secrets/github.json";
 
 /// Supplies the token instead, for a container or CI, and wins over the file.
-const TOKEN_ENV: &str = "KITE_GITHUB_TOKEN";
+pub(super) const TOKEN_ENV: &str = "KITE_GITHUB_TOKEN";
+
+/// Where repositories on GitHub are pushed to over https.
+pub(super) const HOST: &str = "https://github.com";
 
 /// As `GitHubState.Token` says it: the environment wins, then the file.
-const TOKEN_SAVED: &str = "saved";
-const TOKEN_ENVIRONMENT: &str = "environment";
+pub(super) const TOKEN_SAVED: &str = "saved";
+pub(super) const TOKEN_ENVIRONMENT: &str = "environment";
+
+/// Reads one environment variable, as this process's own unless a caller says
+/// otherwise.
+///
+/// The reader is a parameter for the same reason the Go side's `Options.Getenv`
+/// is: a connect writes a token file and makes a commit as whoever it says it
+/// is, and a test that had to change the process's environment to prove that
+/// would be changing it for every other test in the same binary.
+pub(super) type Env<'a> = &'a dyn Fn(&str) -> String;
+
+/// The process's own environment, trimmed of nothing: a caller trims what it
+/// wants trimmed.
+pub(super) fn process(key: &str) -> String {
+    std::env::var(key).unwrap_or_default()
+}
+
+/// Where GitHub's API is, which a test points at a server of its own.
+///
+/// Named after the Go side's `Options.GitHubAPI`, which is likewise only ever
+/// set by a test: nothing a person runs needs to say where GitHub is.
+pub(super) fn api(env: Env) -> String {
+    let named = env("KITE_GITHUB_API");
+    if named.trim().is_empty() {
+        return super::ghapi::API.to_owned();
+    }
+    named.trim().to_owned()
+}
+
+/// Where a connected repository is pushed to, `https://github.com` unless a
+/// test points it at a directory.
+pub(super) fn host(env: Env) -> String {
+    let named = env("KITE_GITHUB_HOST");
+    if named.trim().is_empty() {
+        return HOST.to_owned();
+    }
+    named.trim().to_owned()
+}
 
 /// `GET /api/v1/github`.
 pub async fn linked(state: &State) -> Response {
@@ -40,7 +80,7 @@ pub async fn linked(state: &State) -> Response {
     if !published_here(state, &project.config.publish.publisher) {
         return nothing_to_connect();
     }
-    answering(&project.root)
+    answering(&project.root, &process)
 }
 
 /// `DELETE /api/v1/github`.
@@ -61,19 +101,26 @@ pub async fn forget(state: &State) -> Response {
         eprintln!("forget the github token: {err}");
         return contents::internal(err.into());
     }
-    answering(&project.root)
+    answering(&project.root, &process)
 }
 
 /// The link as it stands, which both routes answer with.
-fn answering(root: &Path) -> Response {
-    match api::succeed(&described(root)) {
+pub(super) fn answering(root: &Path, env: Env) -> Response {
+    match api::succeed(&described(root, env)) {
         Ok(response) => response,
         Err(err) => contents::internal(err.into()),
     }
 }
 
+/// The link as it stands, without an HTTP answer around it: what a test reads
+/// back after a connect has written it.
+#[cfg(test)]
+pub(super) fn linking(root: &Path, env: Box<dyn Fn(&str) -> String>) -> GitHubState {
+    described(root, &*env)
+}
+
 /// A project that publishes nothing through a repository has nothing to link.
-fn nothing_to_connect() -> Response {
+pub(super) fn nothing_to_connect() -> Response {
     api::fail(
         StatusCode::NOT_IMPLEMENTED,
         "read_only",
@@ -88,13 +135,13 @@ fn nothing_to_connect() -> Response {
 /// write to it has no publisher at all -- there is nothing here that could
 /// connect, push or forget -- so it answers as a project that publishes nothing
 /// through a repository, which is what the Go side's missing publisher says.
-fn published_here(state: &State, publisher: &str) -> bool {
+pub(super) fn published_here(state: &State, publisher: &str) -> bool {
     state.writable && matches!(publisher, "" | "git")
 }
 
 /// What is known about the link, worked out from this computer alone.
-fn described(root: &Path) -> GitHubState {
-    let (_, source) = token(root);
+pub(super) fn described(root: &Path, env: Env) -> GitHubState {
+    let (_, source) = token(root, env);
     let mut out = GitHubState {
         token: source.to_owned(),
         ..GitHubState::default()
@@ -114,9 +161,10 @@ fn described(root: &Path) -> GitHubState {
     // of their own -- so the answer simply says nothing about where it goes.
     let git = Git::new(root);
     let remote = state::remote(&git);
+    let host = host(env);
     if !remote.is_empty()
         && let Ok(url) = git.looking(&["remote", "get-url", &remote])
-        && let Some(repo) = github_repo(&url)
+        && let Some(repo) = repo_of(&url, &host)
     {
         out.repo = repo;
         out.remote = remote;
@@ -127,12 +175,11 @@ fn described(root: &Path) -> GitHubState {
 }
 
 /// The token this project pushes with, and where it comes from.
-fn token(root: &Path) -> (String, &'static str) {
-    if let Ok(value) = std::env::var(TOKEN_ENV) {
-        let given = value.trim();
-        if !given.is_empty() {
-            return (given.to_owned(), TOKEN_ENVIRONMENT);
-        }
+pub(super) fn token(root: &Path, env: Env) -> (String, &'static str) {
+    let given = env(TOKEN_ENV);
+    let given = given.trim();
+    if !given.is_empty() {
+        return (given.to_owned(), TOKEN_ENVIRONMENT);
     }
     match read_account(root) {
         Ok(account) if !account.token.is_empty() => (account.token, TOKEN_SAVED),
@@ -142,25 +189,96 @@ fn token(root: &Path) -> (String, &'static str) {
     }
 }
 
-/// What the token file holds. Only two of its fields are asked for here: the
-/// rest describe the account to GitHub and are written when a site is
-/// connected.
-#[derive(Debug, Default, Deserialize)]
-struct Account {
+/// What the token file holds: the token, and who it belongs to as GitHub said
+/// when the site was connected.
+///
+/// Written by a connect and read by every question about the link, so the two
+/// sides of this file are one shape. `version` is one and nothing else is
+/// accepted: a file a future version wrote could mean anything, and this
+/// program would be guessing at which half of it to believe.
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+pub(super) struct Account {
     #[serde(default)]
-    token: String,
-    #[serde(default)]
-    login: String,
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub login: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// When a connect last wrote this, in the shape a `time.Time` marshals to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// The saved account, or nothing when the file is not there.
-fn read_account(root: &Path) -> Result<Account, std::io::Error> {
+///
+/// A file that is there and cannot be read is an error, as it is on the Go side:
+/// an author who edited it by hand asked for a project with no token, which the
+/// questions about the link answer by reporting no token -- but a connect is
+/// about to overwrite that file, and overwriting something unreadable is how an
+/// author loses what they meant to keep.
+pub(super) fn read_account(root: &Path) -> Result<Account, std::io::Error> {
     let path = root.join(TOKEN_FILE);
-    match std::fs::read(&path) {
-        Ok(data) => Ok(serde_json::from_slice(&data).unwrap_or_default()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Account::default()),
-        Err(err) => Err(err),
+    let data = match std::fs::read(&path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Account::default()),
+        Err(err) => return Err(err),
+    };
+    serde_json::from_slice(&data).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("git: {TOKEN_FILE}: {err}"),
+        )
+    })
+}
+
+/// Saves the account through a temporary file, so an interrupted write cannot
+/// leave half a token behind.
+///
+/// The folder is readable by its owner alone, and so is the file: this is a
+/// credential, and a repository Kite creates ignores the folder it lives in so
+/// that a `git add -A` cannot carry it anywhere.
+pub(super) fn write_account(root: &Path, account: &Account) -> std::io::Result<()> {
+    let account = Account {
+        version: 1,
+        ..account.clone()
+    };
+    let mut body = serde_json::to_vec_pretty(&account)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    body.push(b'\n');
+
+    let path = root.join(TOKEN_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        set_mode(dir, 0o700);
     }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body)?;
+    set_mode(&tmp, 0o600);
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// A file's permissions, which only a unix has any of: Windows decides who may
+/// read a file from the folder it is in, and there is nothing here to set.
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 /// Takes the saved token away. One that is not there is already what was asked
@@ -170,6 +288,69 @@ fn remove(root: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),
     }
+}
+
+/// `owner/name` of the repository a remote's address is, when it is on the
+/// host this project pushes to.
+///
+/// An address on GitHub itself is read by [`github_repo`], whatever the host is
+/// configured as: a project cloned from GitHub keeps naming its repository even
+/// where a test has pointed the pushes elsewhere. Everything else is read
+/// against the configured host, which is how a test's own remote names one.
+pub(super) fn repo_of(remote: &str, host: &str) -> Option<String> {
+    if let Some(repo) = github_repo(remote) {
+        return Some(repo);
+    }
+    if host == HOST {
+        return None;
+    }
+    let rest = remote.strip_prefix(&format!("{}/", host.trim_end_matches('/')))?;
+    parse_repo(rest, host)
+}
+
+/// `owner/name` read out of what an author typed: the name itself, or any
+/// address git accepts for the repository on `host`.
+pub(super) fn parse_repo(asked: &str, host: &str) -> Option<String> {
+    let asked = asked.trim();
+    let repo = match github_repo(asked) {
+        Some(repo) => repo,
+        None => {
+            let prefix = format!("{}/", host.trim_end_matches('/'));
+            let rest = asked.strip_prefix(&prefix).unwrap_or(asked);
+            let rest = rest.trim_matches('/');
+            rest.strip_suffix(".git").unwrap_or(rest).to_owned()
+        }
+    };
+    let (owner, name) = repo.split_once('/')?;
+    if !valid_owner(owner) || !valid_name(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+/// A GitHub account name, as GitHub itself spells one.
+///
+/// The shapes are checked here rather than trusted to the API: a name that
+/// could not exist is refused before a network is asked about it, and before a
+/// remote URL is built out of it.
+fn valid_owner(owner: &str) -> bool {
+    let bytes = owner.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 39
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// `owner/name` of the repository a remote's address is, when it is on GitHub.
@@ -235,7 +416,7 @@ fn percent_decoded(path: &str) -> String {
 /// GitHub's form for a fine-grained token, filled in with what connecting
 /// needs: pushing, the workflow files and Pages, for a year. The repository
 /// itself is chosen on the form.
-fn new_token_url(repo: &str) -> String {
+pub(super) fn new_token_url(repo: &str) -> String {
     let repo = repo.trim();
     let mut query = vec![
         ("contents", "write".to_owned()),
@@ -374,20 +555,83 @@ mod tests {
             br#"{"version":1,"token":"from-file","login":"ada"}"#,
         )
         .unwrap();
-        assert_eq!(token(&dir), ("from-file".to_owned(), TOKEN_SAVED));
-        assert_eq!(described(&dir).login, "ada");
+        let vars: std::cell::RefCell<Vec<(&str, &str)>> = std::cell::RefCell::new(Vec::new());
+        let env = |key: &str| {
+            vars.borrow()
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(token(&dir, &env), ("from-file".to_owned(), TOKEN_SAVED));
+        assert_eq!(described(&dir, &env).login, "ada");
 
         // The environment is how a container is given a token, and it is not
         // something this project saved.
-        unsafe { std::env::set_var(TOKEN_ENV, "  from-env  ") };
-        assert_eq!(token(&dir), ("from-env".to_owned(), TOKEN_ENVIRONMENT));
+        vars.borrow_mut().push((TOKEN_ENV, "  from-env  "));
+        assert_eq!(
+            token(&dir, &env),
+            ("from-env".to_owned(), TOKEN_ENVIRONMENT)
+        );
         // The login stays: it belongs to the file, which is still there.
-        assert_eq!(described(&dir).login, "ada");
-        unsafe { std::env::remove_var(TOKEN_ENV) };
+        assert_eq!(described(&dir, &env).login, "ada");
+        vars.borrow_mut().clear();
 
         std::fs::remove_file(dir.join(TOKEN_FILE)).unwrap();
-        assert_eq!(token(&dir), (String::new(), ""));
-        assert_eq!(described(&dir).login, "");
+        assert_eq!(token(&dir, &env), (String::new(), ""));
+        assert_eq!(described(&dir, &env).login, "");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_repository_is_read_out_of_what_an_author_types() {
+        for (asked, want) in [
+            ("kite-plus/site", Some("kite-plus/site")),
+            (" kite-plus/site/ ", Some("kite-plus/site")),
+            ("https://github.com/kite-plus/site", Some("kite-plus/site")),
+            (
+                "https://github.com/kite-plus/site.git",
+                Some("kite-plus/site"),
+            ),
+            ("git@github.com:kite-plus/site.git", Some("kite-plus/site")),
+            (
+                "ssh://git@github.com/kite-plus/site",
+                Some("kite-plus/site"),
+            ),
+            ("kite-plus/my.site", Some("kite-plus/my.site")),
+            ("kite-plus", None),
+            ("kite-plus/site/extra", None),
+            ("../site", None),
+            ("kite-plus/..", None),
+            ("https://gitlab.com/kite-plus/site.git", None),
+            ("-kite-plus/site", None),
+        ] {
+            assert_eq!(
+                parse_repo(asked, HOST).as_deref(),
+                want,
+                "{asked} should be read as {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_on_the_configured_host_names_its_repository_too() {
+        // A test pushes to a directory standing in for github.com, and the
+        // repository it names there is the one a connect is asked for.
+        let host = "file:///tmp/remotes";
+        assert_eq!(
+            repo_of("file:///tmp/remotes/octocat/site.git", host).as_deref(),
+            Some("octocat/site")
+        );
+        // An address on GitHub itself is read whatever the host says: a
+        // project cloned from GitHub keeps naming its repository.
+        assert_eq!(
+            repo_of("https://github.com/octocat/site.git", host).as_deref(),
+            Some("octocat/site")
+        );
+        assert_eq!(
+            repo_of("file:///tmp/elsewhere/octocat/site.git", host),
+            None
+        );
     }
 }

@@ -360,7 +360,7 @@ fn kinds() -> BTreeSet<&'static str> {
 /// An existing deploy workflow is left alone, and the scheduled one with it: the
 /// file belongs to the repository, an author may have edited it, and the
 /// scheduled workflow only works with a deploy workflow it can call.
-fn workflows(root: &Path, branch: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn workflows(root: &Path, branch: &str) -> anyhow::Result<Vec<String>> {
     if root.join(DEPLOY_PATH).exists() {
         return Ok(Vec::new());
     }

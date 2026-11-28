@@ -61,6 +61,11 @@ impl Git {
         self.run(TIMEOUT, None, &["--version"]).is_ok()
     }
 
+    /// The directory every command is run in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// A command, with everything that makes a prompt impossible.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");

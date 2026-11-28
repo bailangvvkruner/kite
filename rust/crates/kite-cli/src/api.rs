@@ -479,6 +479,11 @@ async fn answer(
     if method == Method::DELETE && path == "/github" {
         return crate::publish::forget(&state).await;
     }
+    // And making one: the first write here that asks a network, in the order
+    // that makes a refusal leave the project as it was found.
+    if method == Method::PUT && path == "/github" {
+        return crate::publish::connect(&state, body).await;
+    }
     // The first write of an item: everything the store owns -- the id, the
     // address, the timestamps -- is decided here rather than by the client.
     if method == Method::POST && path == "/contents" {

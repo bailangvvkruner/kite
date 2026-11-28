@@ -11,6 +11,8 @@
 //! repository. See [`git`] for why nothing is reimplemented.
 
 mod apply;
+mod connect;
+mod ghapi;
 mod git;
 mod github;
 mod plan;
@@ -22,6 +24,14 @@ pub use git::Git;
 pub use github::{forget, linked};
 pub use state::delivery;
 pub use wire::{post, preflight, push};
+
+/// `PUT /api/v1/github`: link this project to a repository on GitHub.
+pub async fn connect(
+    state: &crate::contents::State,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    connect::put(state, body).await
+}
 
 use serde::Serialize;
 
