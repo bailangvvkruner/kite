@@ -20,12 +20,15 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.57（S62）与 §7。
-> 一句话现状（S62 结束，2026-11-28）：**导出也搬完了——归档就是构建**。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.58（S63）与 §7。
+> 一句话现状（S63 结束，2026-11-28）：**主题的装与删也搬完了——判完再写**。
 > **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
 > 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
-> **API**：66 条路由里 **54 条真的作答、12 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
-> 12 条里剩下的都是**写面**：主题/插件的装/删/开关、`POST /site/pin`、词条名、单个附件、`/openapi.json`。
+> **API**：66 条路由里 **56 条真的作答、10 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
+> 10 条里剩下的都是**写面**：插件的装/删/开关、`POST /site/pin`、词条名、单个附件、`/openapi.json`。
+> **主题的装与删**（S63）：`POST /themes` 把 zip 解开、读清单、验名字、问冲突，**才写第一个字节**，
+> 所以 6 种拒绝之后项目逐字节不变；存储那半抽成 `package::put`/`package::remove`，
+> 拒绝句子是 Go store 的（`content: invalid:` / `content: not found:`）。`DELETE` 不碰内置主题与在用主题（§5.58）。
 > **导出**（S62）：`POST /export` 先 `build::perform` 到自己的临时目录、再把文件读回来打包，
 > 所以**归档就是构建**，不可能在某一页上分歧。真 socket 上比过一次：14 个条目名字相同、14/14 字节相同，
 > 三个头逐字节同。判据是**条目**不是归档字节（deflate 流与归档名里的钟不入判据，§5.57）。
@@ -45,15 +48,15 @@
 > 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
 > **e2e 20 / 1**：Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
 > 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github`（§7-119、§5 的四个 bug 一节）。
-> 下一步的优先级仍由“用户会不会撞到”决定：主题/插件的写面（装/删/开关）→ `GET /openapi.json`，
-> 然后才是 `POST /site/pin` 与那两个 PUT/DELETE，最后是剩下的 12 条 CLI。
+> 下一步的优先级仍由“用户会不会撞到”决定：插件的写面（装/删/开关）→ `GET /openapi.json`，
+> 然后才是 `POST /site/pin` 与那几条 PUT/DELETE，最后是剩下的 12 条 CLI。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）；剩 `POST /site/pin` 与那 12 条里其余的写面 |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）+ 主题的装与删（S63）；剩插件的写面与那几条边角写 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
@@ -802,6 +805,11 @@ go test -count=1 -run Parity -v ./internal/cli/
      one document is not supported`——于是“同一个项目两边都能建”这件事只在**单键文件**上成立过。
      从磁盘读 YAML/JSON 的每个入口都要过一次 `strip_bom`；不要在每个调用点重写 `strip_prefix('\u{feff}')`
      （D314、§7-158）。
+225. **[S63] 两条写面做同一件事时，规则要抽出来而不是抄一遍**：`POST /themes` 与马上要做的
+     `POST /plugins` 都要“把一包文件写进项目、跟着改 `kite.lock`、删的时候一起删”，且它们的
+     拒绝句子经 API 到达客户端（`content: invalid: …` / `content: not found: …`）。写成两个 handler
+     就是两套规则、两套句子，漂移只会出现在其中一边。`package::put`/`package::remove` 是那一半，
+     `Refusal` 是它的三个状态（400/404/500）。**抽的是规则，不是文案**（D316、§5.58）。
 
 ---
 
@@ -5275,7 +5283,100 @@ F 只在“BOM + ≥2 个顶层键”时发。一个只有 `site:` 的 `kite.yam
 
 ---
 
-## 6. 决策日志
+### 5.58 S63：主题的装与删 —— 判完再写，所以拒绝不造半个主题
+
+`POST /api/v1/themes` 收一个 zip 装进来，`DELETE /api/v1/themes/{name}` 拿出去。
+studio 的主题页就这两条（`web/src/hooks/useThemes.ts::installTheme(file, replace)` 发的是
+一个 `FormData`）。这是**写面**的第一节，也是本仓库第一次把“一个包怎么落进项目”写成类型。
+
+#### 第一步：判完再写
+
+顺序是 Go 的，也是一个人能修的：参数名 → 64 MB → 解包 → 清单能不能读 → 能不能画 /
+名字能不能当目录 / 词包能不能读 → 是不是已装（要不要 `replace=true`）→ **才写第一个字节**。
+每一个拒绝之后项目逐字节不变，所以一条装坏了的 zip 不会留下一个 `themes/paper/` 里
+只写了一半的目录——那种目录在列表页上会长得像个主题，而它什么都不是。
+
+`theme::read` 与 `theme::installable` 分开是这个顺序的产物：前者只答“这是什么”（清单 + 契约 + Kite 版本），
+后者答“能不能装”（静态、内置名、目录名合法、词包可读）。`installable` 调 `read`，
+所以 handler 只问后者一次。
+
+#### 第二步：存储的那一半是一个函数
+
+主题与插件的写面是同一件事，所以规则写在 `package::put`/`package::remove`：
+
+| 规则 | 句子 |
+|---|---|
+| 名字是一个目录，不是路径 | `content: invalid: theme name "../etc"` |
+| 一个文件都没有 | `content: invalid: theme paper has no files` |
+| 文件名不能越界 | `content: invalid: theme file "../theme.yaml"` |
+| 同名的已装而没让替换 | `content: invalid: theme paper is already installed` |
+| 同名的位置是个文件 | `content: invalid: themes/paper is a file, not a theme` |
+| 同名的位置是个链接 | `content: invalid: themes/paper links to a theme kept elsewhere; change it there` |
+| 删一个不存在的 | `content: not found: theme paper` |
+
+带 `content:` 前缀是**故意的**：它们经 API 到达客户端，而另一边答的是同一个请求。
+`Refusal` 有三个形态，因为 API 把它们答成三种状态：400（你说的不对）、404（它不在）、
+500（store 自己坏了，细节进日志——它可能带有本机路径）。
+
+`kite.lock` 跟着磁盘走：装了才记录（从 zip 装的主题没来源，所以把旧记录删掉），删了之后
+lock 空了就把文件本身删了。**跟随磁盘而不是跟随请求**是这个函数存在的理由——两条 handler 都
+不必知道 lock 的格式。
+
+#### 第三步：上传的主题不落盘也要能描述
+
+409 那份 `uploaded` 是“你发来的那一个”，而它不在磁盘上。所以描述有三个来源
+（`Where::{Builtin, Dir, Files}`）：内置的在二进制里、已装的在目录里、刚上传的在**归档的字节**里。
+同一个 `describe` 函数对三种来源，于是“409 里那个主题”和“201 里那个主题”不可能描述两种样子。
+
+这个形状的好处是 409 不必先写一个主题再读回来。另一个好处是**同一个描述只写一遍**：
+截图判定（`theme::screenshot_in`）、词包（`packs::check`）都跟着 `Where` 走。
+
+词包也是同一件事：`packs::read_one` 同时服务 `load`（目录）与 `check`（归档），因为
+**词包的顺序决定一个未列出的区域回落哪个**——两个读者各有一套排序，同一个主题就会在
+一个请求里说两种语言。
+
+#### 没抄的那一条，和抄了的那一条
+
+Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有模板”。本侧的主题是
+**模板在目录顶层**（D287），所以这条检查会拒掉本侧能画的主题、放过本侧不能画的。
+`theme::installable` 的注释写明为什么不抄。
+
+抄了的是 `pack.Load`（词包）：它在 Go 里是 `theme.Load`/`plugin.Load` 的一部分，所以一个
+`i18n/` 读不出来的包在 Go 上装不进去。本轮之前 Rust 只读过已装主题的词包，没读过**要装的那个**——
+那会让一个装进去就描述不出来的主题先落盘。`packs::check` 补上这一条（与 D300 的同一套读法）。
+
+#### 量出来的数字
+
+| | S62 | S63 |
+|---|---|---|
+| api-cover 作答 / 未搬 | 54 / 12 | **56 / 10** |
+| `cargo test --workspace` | 528 | **533**（534 个属性，1 条 `#[cfg(unix)]` 在 Windows 上不跑） |
+| `kite-cli --bins` | 344 | **349** |
+| Rust 行数 | 52,181 | **53,270**（+1 文件 `package.rs`） |
+| clippy / fmt | 干净 | 干净 |
+| release 二进制 | 48,849,920 | **48,942,592** |
+| `go test ./internal/serve/` 过滤跑 | ok 178.001s | **ok 258.511s** |
+
+#### 验证
+
+- `cargo test --workspace` **533 条全绿**；clippy `-D warnings` 干净；`cargo fmt --all --check` exit=0
+- `go test ./internal/serve/ -run 'TestTheRustApi.*Theme'` → 6 条 PASS（装、5 种拒、冲突 + replace、删、删在用、删不存在）
+- `go test ./internal/serve/ -run 'TestTheRust|TestParity|TestWhoAnswers'` → `ok 258.511s`
+- `api-cover.ps1`：**56 作答 / 10 未搬 / 0 差异**（`POST /themes` 两侧 400、`DELETE /themes/default` 两侧 400）
+- `build-cmp.ps1`：两个站 **14/14、9/9 逐字节同**（回归没破）
+- 交接证人第五次执行：`impl_parity_test.go` 的 501 列表现在是
+  `POST /api/v1/site/pin`、`POST /api/v1/plugins`、`DELETE /api/v1/plugins/paper`
+
+#### 提交形状
+
+一次提交（S63）：`package.rs`（~460 行 + 6 条单测）、`themes.rs` 的 `install`/`remove`
+与 `describe`/`Where` 重写、`theme.rs::installable/read/screenshot_in`、`plugin.rs::installable`、
+`packs.rs::check`、`themes_write_parity_test.go`（6 条 Go 测试）、两行路由。
+`plugin::installable` 与 `packs::check` 的插件那一半是**下一节要用的**（插件写面），
+本轮先落地是因为它与主题那半共用 `packs` 与 `Refusal`——拆开会让 `packs::read_one` 的
+拆分（一个读者服务两种来源）晚一轮才被真正用上。
+
+---
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -5592,7 +5693,10 @@ F 只在“BOM + ≥2 个顶层键”时发。一个只有 `site:` 的 `kite.yam
 | D313 | 11-28 | **导出就是构建：它不给站点留第二个看法** | `POST /export` 先 `build::perform` 到自己的临时目录，再把文件读回来打包——不查索引、不自己扫目录、不自己算 URL。于是导出与 `kite build` 在“哪一页、叫什么、多少字节”上不可能分歧。代价是一次整构建；换来的是**导出不会搬出一个索引会拒绝的站**（而这正是本轮 bug E 的样子）。失败文案里的临时目录名换成 `export`（`export.rs::pack`、§5.57） |
 | D314 | 11-28 | **BOM 只剥一次，所有读者共用那一次** | 一个带 `EF BB BF` 的 YAML 在 Go 上正常、在 `serde_yaml` 上被读成**文档边界**（于是 ≥2 个顶层键 = 两份文档 = 拒绝）。规则只有一份：`kite_site::yaml::strip_bom`，config/config、`theme.rs`、`plugin.rs`（两处）、`lock.rs`、`release.rs`、`packs.rs`、`render::i18n` 都调它。**不要在调用点重新写 `strip_prefix('\u{feff}')`**——第七个读者会忘（§7-158） |
 | D315 | 11-28 | **id 的归属规则也只有一份（`kite_site::claim`）** | 构建扫目录时没有“别人已经认领了这个 id”这个概念，索引用自己的 `id_taken` 有——于是同一个项目在两条路上两种答案。`claim::check(id, path, &mut BTreeMap)` 让两者共用一句话：`NO_ID` 裸句、duplicate 带 Go 的 `content: ` 前缀。**拒绝的句子就是契约**，所以它不写成两条相近的字符串。Doctor 的 `duplicate_ids` 保留自己的措辞（它是报告，不是拒绝） |
-
+| D316 | 11-28 | **包写入的那一半是 `package::put`/`package::remove`，不是两个 handler** | 主题与插件的写面做同一件事（写文件、改 `kite.lock`、删时一起删），而它们的拒绝句子**经 API 到达客户端**（Go 的 `content: invalid: …` / `content: not found: …`）。写成两个 handler 就是两套规则两套句子，漂移只会出现在其中一边。`Refusal` 三个形态对应三个状态：400/404/500。抽的是规则，不是文案（§5.58） |
+| D317 | 11-28 | **一个要装的包，先读它的词包再落盘** | Go 的 `theme.Load`/`plugin.Load` 里都有 `pack.Load`，所以 `i18n/` 读不出来的包在 Go 上装不进去。本轮之前 Rust 只读过**已装**主题的词包，于是“装进去就描述不出来”的包会先落盘。`packs::check` 在 `installable` 里跑，与 D300 的读法同一个（`read_one` 服务目录与归档两种来源）。**可以在装的时候失败的检查，不要留到描述的时候**（§5.58） |
+| D318 | 11-28 | **上传的包不落盘也要能描述（`Where::{Builtin, Dir, Files}`）** | 409 的 `uploaded` 是“你发来的那一个”，它不在磁盘上；先写再读回来会让一次拒绝留下半个主题，而把描述写两遍会让 201 与 409 描述两种样子。同一个 `describe` 对三种来源（二进制、目录、归档字节），截图判定与词包也跟着它走。**一个拒绝不该造出它拒绝的东西**（§5.58） |
+| D319 | 11-28 | **Go 的 `layouts/` 检查不抄** | Go 的 `theme.Load` 要求清单声明的每个 layout 在 `layouts/` 下有模板；本侧的主题是模板在目录顶层（D287）。抄它就会拒掉本侧能画的主题、放过本侧不能画的。不抄的理由写在 `theme::installable` 的注释里，不默漏（§5.58） |
 
 ---
 
@@ -6257,3 +6361,9 @@ F 只在“BOM + ≥2 个顶层键”时发。一个只有 `site:` 的 `kite.yam
      `Content-Disposition` 带一个到分钟的钟（Go 侧测试冻结、Rust 侧是真的），deflate 流也允许不同。
      **验收只看条目名与条目字节**；把“归档字节相同”写进断言，会让一个正确的实现因为压缩器的选择而红
      （Go 自己的导出测试也是解开再比）。
+160. **一个装包的对拍不比归档字节（S63）**：`themes_write_parity_test.go` 比的是状态、头部、正文
+     与磁盘上的文件，**不比 zip 本身**——两个实现读 zip 用的不是同一个库，而安装的判据是
+     “文件落在了哪里、是不是逐字节”（与 §7-159 的导出同一条规则）。
+161. **一条写面的“测什么”要写出来（S63）**：主题写面对拍里有两件事**不**比：Go 的 `layouts/`
+     检查（本侧不抄，D319）、上传主题的截图（Go 从一个已经加载的主题服务，本侧从归档字节里看）。
+     两条都写在测试文件的开头，因为“没比”和“比过了”在报表上长得一样。

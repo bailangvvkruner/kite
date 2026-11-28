@@ -4697,3 +4697,61 @@ kite: config: parse kite.yaml: deserializing from YAML containing more than one 
 ### 一句话
 
 **导出最值得写下来的不是 zip，是它逼出来的那句：一个项目在两个引擎上只能有一个答案。**
+
+---
+
+## S63（2026-11-28）：判完再写，是写面的第一步
+
+> 这是 S63 的复盘。S62 的条目在上面。
+> 数字：api-cover **56/10/0**、`cargo test --workspace` **533**、`kite-cli --bins` **349**、
+> Rust **106 文件 / 53,270 行 / 519+15 测试**、release 二进制 **48,942,592 B**、
+> `go test ./internal/serve/` 过滤跑 **ok 258.511s**。
+
+### 一句话
+
+**主题页的两个按钮现在是真的。** `POST /api/v1/themes` 收一个 zip 装进来，
+`DELETE /api/v1/themes/{name}` 拿出去，而它们守的规则与 Go 的 store 是同一套句子。
+
+### 这一轮真正发生的事
+
+S61 学会了“顺序就是规格”（连 GitHub：问完再写，所以拒绝是免费的）。S62 学会了
+“不给同一个对象留第二个看法”（导出就是构建）。S63 把前两条合起来用在**包**上：
+判完再写（所以一次拒绝不造半个主题），而“判”和“写”各自只有一个实现。
+
+三件具体的事：
+
+1. **`package::put`/`package::remove` 是存储的那一半。** 主题与插件的写面做的是同一件事，
+   而它们的拒绝句子**经 API 到达客户端**。写成两个 handler 就是两套规则，漂移只会出现在一边。
+2. **上传的包不落盘也要能描述。** 409 要给出 `installed` 与 `uploaded` 两份；先写再读回来会让
+   一次拒绝留下半个主题。`Where::{Builtin, Dir, Files}` 让同一个 `describe` 对三种来源。
+3. **一个要装的包，先读它的词包再落盘。** Go 的 `Load` 里都有 `pack.Load`；本轮之前 Rust 只读过
+   已装的词包，于是“装进去就描述不出来”的包会先落盘。
+
+### 这一轮没做到的事（写出来，不藏）
+
+- **`theme::installable` 不抄 Go 的 `layouts/` 检查**（D319）。理由是本侧的主题形状不同（D287），
+  但这意味着**一个 Go 侧装不进去的主题，本侧可能装得进去**。它不是 bug，是两种主题形状的
+  必然结果；但它是**一处“对拍比 Go 宽”的地方**，而上一轮记的是“比 Go 窄”（D310）。
+  两种方向都要写出来。
+- **测试里有两件事不比**：Go 的 `layouts/` 检查、上传主题的截图（§7-161）。
+  “没比”和“比过了”在报表上长得一样。
+- **`plugin::installable` 已经写了，但还没有 handler 用**（`#[allow(dead_code)]`）。
+  这是下一轮插件写面的起点，本轮先落地是因为它与主题那半共用 `packs` 与 `Refusal`。
+- e2e 仍没有 spec 碰 `/themes`。这两个按钮本轮靠 `api-cover.ps1` 与
+  `themes_write_parity_test.go` 验，不是靠 studio。
+
+### 留下的规则
+
+- **铁律 #225**：两条写面做同一件事时，规则要抽出来而不是抄一遍。
+- **D316**：包写的规则是 `package::put`/`package::remove`；`Refusal` 三个形态 = 400/404/500。
+- **D317**：可以在装的时候失败的检查，不要留到描述的时候。
+- **D318**：一个拒绝不该造出它拒绝的东西（`Where::Files`）。
+- **D319**：Go 的 `layouts/` 检查不抄，理由写在代码里。
+
+### 下一轮
+
+插件写面（`POST /plugins`、`DELETE /plugins/{id}`、`PUT /plugins/{id}/enabled`）——
+存储那半已经在 `package` 里，缺的是三句 API 的判断：换成 Go 的 409（开着的插件不能删）。
+然后是 `GET /openapi.json`，再是四条边角写（`site/pin`、词条名、单个附件）。
+
+---

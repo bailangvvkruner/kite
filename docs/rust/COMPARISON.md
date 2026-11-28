@@ -1,6 +1,6 @@
 # 纯 Rust 与 Go：对齐状态
 
-日期 2026-11-28。分支 `rust`，HEAD `6b51efc` + 本轮（S62）。
+日期 2026-11-28。分支 `rust`，HEAD `f24d90b` + 本轮（S63）。
 Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 
 所有数字都是本轮跑出来的，不是估的。每条都注明了怎么跑、跑在哪棵树上。
@@ -10,10 +10,10 @@ Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
 ## 一句话
 
 **能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 少了 12 条命令**，
-**API 少了 12 个 handler**（66 条路由里 54 条真的作答）。studio 的两个可见列表页
+**API 少了 10 个 handler**（66 条路由里 56 条真的作答）。studio 的两个可见列表页
 （`GET /themes`、`GET /plugins`）在 S59 答上了；“连 GitHub”在 S61 答上了（§5 的连 GitHub 一节），
-“导出站点”在本轮答上了（§5 的导出一节）。缺的那部分只剩**写面**：按 spec 装/删/开关主题与插件、
-改词条名、改/删单个附件、打开 API 文档。
+“导出站点”在 S62 答上了（§5 的导出一节），本轮答上的是**主题的装与删**（§5 的主题写面一节）。
+缺的那部分只剩**插件的写面**（装/删/开关）与几条边角写：改词条名、改/删单个附件、钉子、打开 API 文档。
 
 ---
 
@@ -32,7 +32,7 @@ Go 有、Rust 没有的 12 条：
 | `apps` | 查索引里的主题/插件，列出可升级的，升级 | 索引客户端已在 `apps/client.rs`，只差 CLI 面 |
 | `auth` | 设置/删除 studio 密码，报告是否需要密码 | `auth.rs` 有整套账号存储，缺 cobra 的八字命令 |
 | `completion` | 生成 shell 补全脚本 | clap 有自己的（`clap_complete`），要不要逐字节对齐要定 |
-| `github` | 显示/连接/断开 GitHub 仓库 | 读（GET）已搬；写（PUT）与 token 存储未搬 |
+| `github` | 显示/连接/断开 GitHub 仓库 | 读（GET）与写（PUT）都已搬；只差 cobra 的八字命令 |
 | `help` | 打印帮助（`kite help` 在 Go 是**真命令**，exit 0；Rust 报 `unrecognized subcommand`、exit 2） | clap 只给 `--help`，不给 `help` 子命令（§7-145） |
 | `import` | 从别的站（Hexo）导入内容 | `internal/importer` 848 行，未搬 |
 | `index` | 重建索引 | **依赖已就位**（`site::reindex`，serve 内部在用），只缺 CLI 面 |
@@ -108,18 +108,19 @@ Go 把 generator 注册在 hook bus 的 `DefaultPriority`（100），插件注�
 
 ---
 
-## 5. API：66 条路由，54 条真的作答
+## 5. API：66 条路由，56 条真的作答
 
 `D:\aaa\tmp\api-cover.ps1`：同一个站起两个 server，逐条打 66 条路由。
 判据是"501 还是不是"——未搬的 handler 返回 `501 {"code":"internal","message":"not ported yet: …"}`，
 所以"搬没搬"就等于"是不是 501"。
 
-**54 条作答，12 条 501，作答的状态码与 Go 一条不差（0 差异）。**
+**56 条作答，10 条 501，作答的状态码与 Go 一条不差（0 差异）。**
 （S58 是 47/19；S59 答上 5 条（`GET /themes`、`GET /themes/{name}`、
 `GET /themes/{name}/screenshot`、`GET /plugins`、`GET /plugins/{id}`）；
-S61 答上 `PUT /github`（§5.56）；本轮答上 `POST /export`（§5.57）。）
+S61 答上 `PUT /github`（§5.56）；S62 答上 `POST /export`（§5.57）；
+本轮答上 `POST /themes` 与 `DELETE /themes/{name}`（§5 的主题写面一节）。）
 
-12 条 501：
+10 条 501：
 
 | 路由 | Go 答什么 |
 |---|---|
@@ -128,7 +129,6 @@ S61 答上 `PUT /github`（§5.56）；本轮答上 `POST /export`（§5.57）�
 | `PUT /contents/{id}/media/{name}` | 404 |
 | `DELETE /contents/{id}/media/{name}` | 404 |
 | `GET/PUT/DELETE /taxonomies/{t}/terms/{term}` | 404 ×3 |
-| `POST /themes`、`DELETE /themes/{name}` | 400 |
 | `POST /plugins`、`DELETE /plugins/{id}`、`PUT /plugins/{id}/enabled` | 400 / 404 / 404 |
 
 **一个必须说清楚的限度**：登录是通的（`session: yes`，靠 `KITE_ADMIN_USER`/`KITE_ADMIN_PASSWORD`——
@@ -137,7 +137,7 @@ S61 答上 `PUT /github`（§5.56）；本轮答上 `POST /export`（§5.57）�
 **还不算数的**：登录后的写面（PUT/POST 的 body、版本冲突、幂等）本轮只比了状态码，
 那部分靠仓库里的 `internal/serve/*_parity_test.go`。
 
-54 条作答的逐条状态码（Go = Rust）：
+56 条作答的逐条状态码（Go = Rust）：
 ```
 GET  /setup 200                POST /setup 409
 GET  /auth/session 200         POST /auth/login 401
@@ -157,7 +157,8 @@ POST /contents/x/restore 428   POST /preview 400
 POST /wordcount 200            GET  /contents/x/media 404
 POST /contents/x/media 404     GET  /taxonomies 200
 POST /export 409               GET  /taxonomies/t/terms 404   POST /media 400
-GET  /themes 200               GET  /themes/default 200
+GET  /themes 200               POST /themes 400
+GET  /themes/default 200       DELETE /themes/default 400
 GET  /themes/default/screenshot 200
 GET  /plugins 200              GET  /plugins/probe 404
 GET  /apps 200                 GET  /apps/theme/default 404
@@ -174,7 +175,8 @@ GET  /previews/t/index.html 404
 
 `/themes` 与 `/plugins` 的 GET 在 S58 还是 studio 的两个空页面，S59 答上（§5.54）。
 `PUT /github` 在 S59 还是 501，S61 答上（§5.56）——**它是这 66 条里唯一要问外网的**。
-`POST /export` 在 S61 还是 501，本轮答上（§5.57）。
+`POST /export` 在 S61 还是 501，S62 答上（§5.57）。
+`POST /themes` 与 `DELETE /themes/{name}` 在 S62 还是 501，本轮答上（§5 的主题写面一节）。
 
 ### 这一轮在 `--impl=rust` 上抓到的四个 bug
 
@@ -301,6 +303,81 @@ BOM 这条是**探针写文件时写出来的**（PowerShell 的 `Set-Content -E
 
 ---
 
+### 主题的装与删：判完再写，所以拒绝不造半个主题（S63）
+
+S63。`POST /api/v1/themes` 收一个 zip，把它写成 `themes/<name>/`；`DELETE /api/v1/themes/{name}`
+把它拿掉。studio 的主题页就是这两条（`web/src/hooks/useThemes.ts::installTheme(file, replace)`
+发的是一个 `FormData`）。
+
+顺序就是规格，和连 GitHub 那条一样：
+
+```
+multipart 里的 file               不是 zip 的参数名 → 400 file
+  → 64 MB 上限                      → 413
+  → unpack（解包。路径、大小、条目数） → 400 file
+  → theme::read（清单能不能读）      → 400 file
+  → theme::installable（能画/名字能不能当目录/词包能不能读） → 400 file
+  → 已装而没有 replace=true          → 409，两边各一份描述
+  → package::put                     ← 到这一步才写第一个字节
+```
+
+**判完再写**的好处和上一节一样：每一个拒绝之后项目逐字节不变。一条失败的安装不会
+留下一个 `themes/paper/` 只写了一半的目录——那种目录在列表页上会长得像个主题，而它什么都不是。
+
+#### 存储的那一半是一个函数，不是两个 handler
+
+主题和插件的写面做的是同一件事（把一个包的文件写进项目、跟着改 `kite.lock`、删的时候一起删），
+所以规则写在 `package::put` / `package::remove`，两条 handler 共用：
+
+| 规则 | 句子（与 Go 的 store 逐字节同） |
+|---|---|
+| 名字是一个目录，不是路径 | `content: invalid: theme name "../etc"` |
+| 一个文件都没有 | `content: invalid: theme paper has no files` |
+| 文件名不能越界 | `content: invalid: theme file "../theme.yaml"` |
+| 同名的已装而没让替换 | `content: invalid: theme paper is already installed` |
+| 同名的位置是个文件 | `content: invalid: themes/paper is a file, not a theme` |
+| 同名的位置是个链接 | `content: invalid: themes/paper links to a theme kept elsewhere; change it there` |
+| 删一个不存在的 | `content: not found: theme paper` |
+
+这些句子带 `content:` 前缀是**故意的**：它们经 API 到达客户端，而另一边答的是同一个请求。
+`install` 在攻坚目录时会跟随链接，所以一个指向别处的 `themes/paper` 必须被拒绝，
+否则“装一个主题”会写到项目外面去（有一条 `#[cfg(unix)]` 的单测钉这这件事）。
+
+`kite.lock` 跟着磁盘走：装了才记录（从 zip 装的主题没来源，所以把旧记录删掉），
+删了之后 lock 空了就把文件本身删了。这与 Go 的 `writeLock` 同一个行为。
+
+#### 上传的主题不落盘也要能描述
+
+409 那份 `uploaded` 是“你发来的那一个”，而它不在磁盘上。所以描述只剩三个来源
+（`Where::{Builtin, Dir, Files}`）：内置主题在二进制里、已装的在目录里、刚上传的在**归档的字节**里。
+描述、截图判定、词包都是同一个函数对三种来源。
+
+这样 409 不必先写一个主题再读回来（那样一旦 409 就是个“写了一半”的项目），也不必把
+同一个描述写两遍。词包也是同一件事：`packs::read_one` 同时服务 `load`（目录）与 `check`（归档），
+因为**词包的顺序决定一个未列出的区域回落哪个**，两个读者不能各有一套排序。
+
+#### 没抄的那一条
+
+Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有模板”。本侧的主题是
+**模板在目录顶层**（D287），所以这条检查会拒掉本侧能画的主题、放过本侧不能画的。
+`theme::installable` 里写明了为什么不抄，而不是默默漏掉一项。
+
+#### 搬迁证人又换了一次
+
+`impl_parity_test.go` 的 501 列表现在是 `POST /api/v1/site/pin`、`POST /api/v1/plugins`、
+`DELETE /api/v1/plugins/paper`（铁律 #222 的第五次执行）。
+
+| | S62 | S63 |
+|---|---|---|
+| api-cover 作答 / 未搬 | 54 / 12 | **56 / 10** |
+| `cargo test --workspace` | 528 | **533**（519 `#[test]` + 15 tokio；Windows 上有一条 `#[cfg(unix)]` 不跑） |
+| `kite-cli --bins` | 344 | **349** |
+| Rust 行数 | 52,181 | **53,270**（+1 文件） |
+| `go test ./internal/serve/` 过滤跑 | ok 178.001s | **ok 258.511s** |
+| release 二进制 | 48,849,920 | **48,942,592** |
+
+---
+
 ## 6. 主题与插件：12 条 JSON 对比，8 条逐字节
 
 `D:\aaa\tmp\theme-plugin-json-cmp.ps1`：6 条路由 × 2 个 `Accept-Language`（无 / `zh-CN`）。
@@ -373,30 +450,31 @@ S61 又拿 `--impl=rust` 跑了一遍（`2.2m`），**还是那一条**。
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,118 | — |
-| Go 测试 | 126 | 36,715 | 819 个 `func Test*` |
-| Rust `kite-cli` | 78 | 38,960 | 332 + 15 |
-| Rust `kite-site` | 19 | 11,387 | 151 |
-| Rust `kite-index` | 6 | 1,675 | 28 |
-| Rust `kite-core` | 2 | 159 | 2 |
-| **Rust 合计** | **105** | **52,181** | **513 个 `#[test]` + 15 个 `#[tokio::test]`** |
+| Go 测试 | 127 | 37,094 | 824 个 `func Test*` |
+| Rust `kite-cli` | 79 | 40,020 | 338 + 15 |
+| Rust `kite-site` | 19 | 11,408 | 151 |
+| Rust `kite-index` | 6 | 1,681 | 28 |
+| Rust `kite-core` | 2 | 161 | 2 |
+| **Rust 合计** | **106** | **53,270** | **519 个 `#[test]` + 15 个 `#[tokio::test]`** |
 
-一次 `cargo test --workspace` 跑的是 **528 条**。
-（上一提交（HEAD `6b51efc`）的同一个量是 102 文件 / 51,092 行 / 498+15 = 513；本轮 +3 文件、
-+~1,100 行、+15 条 `#[test]` —— `export.rs`（776 行、5 条）、`claim.rs`（81 行、3 条）、
-`tests/bom.rs`（55 行、3 条），加上 BOM 规则落在六个读者上的 6 条。）
+一次 `cargo test --workspace` 跑的是 **533 条**（349 + 3 + 2 + 28 + 149 + 2；属性一共 534 个，
+差的那 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
+（上一提交（HEAD `f24d90b` 之前，S62 的 `014f478`）的同一个量是 105 文件 / 52,181 行 / 513+15 = 528；
+本轮 +1 文件、+~1,089 行、+6 条 `#[test]` —— `package.rs`（~460 行、6 条），
+`themes.rs` 重写的 `install`/`remove` 与 `themes_write_parity_test.go` 的 6 条 Go 测试不计在内。）
 
 Go 侧的测试文件本轮 +1（`internal/serve/export_parity_test.go`，3 个 `func Test*`）：
 **对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
 
 如果把整个仓库都算上（多两个 `embed.go`：`web/` 76 行、`themes/` 20 行），Go 是 **154 文件 / 41,214 行**、
-**127 测试文件 / 36,921 行 / 821 个 `func Test*`**。表里用 `internal/`+`cmd/` 的口径，
-是为了与上一轮同口径比较。（上一轮 126/36,722/818。）
+**128 测试文件 / 37,300 行 / 826 个 `func Test*`**。表里用 `internal/`+`cmd/` 的口径，
+是为了与上一轮同口径比较。（上一轮 127/37,094/824——本轮 +1 测试文件：`themes_write_parity_test.go`，6 个 `func Test*`。）
 
-Rust 的单测数（513）只有 Go（819）的 63%，但 Rust 有 Go 没有的对拍脚本
+Rust 的单测数（519+15）只有 Go（826）的 65%，但 Rust 有 Go 没有的对拍脚本
 （`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`、`export-probe`…），补的是
 "两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-`kite-cli --bins` **344 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,849,920 字节。
+`kite-cli --bins` **349 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 48,942,592 字节。
 
 ---
 
@@ -404,18 +482,19 @@ Rust 的单测数（513）只有 Go（819）的 63%，但 Rust 有 Go 没有的�
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | `POST /themes` / `DELETE /themes/{name}` | 从索引装/删主题（主题页的“安装”与“删除”） |
-| 2 | `POST /plugins` / `DELETE` / `PUT …/enabled` | 装/删/开关插件（插件页的全部写动作） |
-| 3 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
-| 4 | `POST /site/pin`、`terms/{term}` 三条、`media/{name}` 两条 | 钉子、改词条名、改/删单个附件 |
-| 5 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
-| 6 | `--cache`/`--pprof` | 只有性能调优时 |
-| 7 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
+| 1 | `POST /plugins` / `DELETE` / `PUT …/enabled` | 装/删/开关插件（插件页的全部写动作） |
+| 2 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
+| 3 | `POST /site/pin`、`terms/{term}` 三条、`media/{name}` 两条 | 钉子、改词条名、改/删单个附件 |
+| 4 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
+| 5 | `--cache`/`--pprof` | 只有性能调优时 |
+| 6 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
 
-前 3 条都是同一类**写面**：要接索引与 `kite.lock`，且三条都要一个自己的测试镖（装一个不存在的
-主题、装一个 manifest 不可用的插件、开关一个尚未安装的插件）。`PUT /github` 已经答上了（§5 里的连 GitHub 一节），
+头一条是一整类**写面**：要接 `kite.lock` 与项目里的状态，且它的每一条拒绝都是一句契约
+（装一个名字不合法的包、装一个清单读不出来的包、删一个开着的插件）。`PUT /github` 已经答上了（§5 里的连 GitHub 一节），
 它把 `ureq` 带进了依赖树，后面的网络面（`ping`、`apps`）也跟着有了路。
-`POST /export` 本轮答上——它只需要一个 handler 和一个 zip 容器（容器手写在 `export.rs`，D313）。
+`POST /export` 在 S62 答上——它只需要一个 handler 和一个 zip 容器（容器手写在 `export.rs`，D313）。
+本轮的 `POST /themes` / `DELETE /themes/{name}` 把**包写入的那一半抽成了一函**（`package::put`/`package::remove`），
+所以插件那三条只需接同一个函（再加“开着的插件不能删”这一条判断）。
 
 ---
 
@@ -423,7 +502,8 @@ Rust 的单测数（513）只有 Go（819）的 63%，但 Rust 有 Go 没有的�
 
 - **"用 Rust 写博客"是完整的**：建站、写、存、索引、预览、构建、serve 都通，构建输出逐字节同。
 - **studio 的两个列表页在 S59 补齐**：主题页与插件页现在都能读出内容——包括“这个主题/插件为什么不能用”。
-- **"替代 Halo 的 CMS"还差一层**：主题/插件**列表**有了，**装/删/开关**还没有；连 GitHub 与导出站点都有了。
+- **"替代 Halo 的 CMS"还差一层**：主题的**装/删**本轮有了（§5 的主题写面一节），
+  插件还差**装/删/开关**；连 GitHub 与导出站点都有了。
   插件仍然只有 `inject`，没有 WASM hooks。
 - **"纯 Rust、可删 Go"还差 CLI 面的 12 条命令**，其中 `index`/`list`/`publish` 只缺外壳；
   这 12 条包括 `help`——它在 Go 是真命令、在 clap 里只是 `--help`，不算必须对齐的那类。
@@ -438,6 +518,10 @@ Rust 的单测数（513）只有 Go（819）的 63%，但 Rust 有 Go 没有的�
 - S62 的导出没给站点留第二个看法：它先走 `build::perform`，再把文件读回来打包，
   所以**归档就是构建**。两个真分叉是它挖出来的：构建不查 id 归属（Go 查）、BOM 让 YAML 变成
   两份文档（Go 当签名丢掉）。两条都是“两个引擎对同一个项目给出不同答案”，不是新功能（D313–D315）。
+- S63 的写面与 S61 同构：**判完再写**。zip 解开、清单读过、名字验过、冲突问过，才写第一个字节；
+  所以每个拒绝之后项目逐字节不变（6 种拒绝各有断言）。存储的那一半被抽成
+  `package::put`/`package::remove`，因为同一套规则（名字是一个目录、不跟链接、同名不覆盖、
+  lock 跟随磁盘）接下来要服务插件与 CLI。
 
 ---
 
@@ -447,7 +531,7 @@ Rust 的单测数（513）只有 Go（819）的 63%，但 Rust 有 Go 没有的�
 # 构建输出逐字节
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\build-cmp.ps1
 
-# API 覆盖（54/66，501 = 未搬）
+# API 覆盖（56/66，501 = 未搬）
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\api-cover.ps1
 
 # 导出（两个真二进制的两个归档：条目名、条目字节、头部）
