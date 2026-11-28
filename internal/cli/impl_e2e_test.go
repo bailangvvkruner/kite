@@ -63,11 +63,17 @@ func TestTheRustApiIsServedByAChildProcess(t *testing.T) {
 	// And a route that has moved is answered by the other program: the bytes
 	// below can only come from it, which is what makes the comparison above
 	// worth anything.
-	moved := fetch(t, handed, http.MethodGet, "/api/v1/site")
+	//
+	// The witness has to be a route that is still unported, which is a fact that
+	// changes: `/api/v1/site` was this one until S14 answered it, and the test
+	// then said the API had not been handed over while it had. A route's
+	// porting makes its own witness stale, so the witness is the one the next
+	// session is about rather than the one that was convenient.
+	moved := fetch(t, handed, http.MethodPost, "/api/v1/site/pin")
 	if moved.status != http.StatusNotImplemented {
 		t.Fatalf("the api was not handed over: %d %s", moved.status, moved.body)
 	}
-	if want := "not ported yet: GET /api/v1/site"; !strings.Contains(moved.body, want) {
+	if want := "not ported yet: POST /api/v1/site/pin"; !strings.Contains(moved.body, want) {
 		t.Fatalf("body does not name the request\n  want: %s\n  got:  %s", want, moved.body)
 	}
 
@@ -96,7 +102,7 @@ func TestWhoAnswersTheApiIsAChoiceBetweenTwo(t *testing.T) {
 		{impl: "go", bin: "C:/nope/kite.exe", complaint: "means nothing without"},
 	} {
 		t.Run(c.impl+"/"+c.bin, func(t *testing.T) {
-			upstream, stop, err := implementation(context.Background(), c.impl, c.bin, t.TempDir(), false, quietLog())
+			upstream, stop, err := implementation(context.Background(), c.impl, c.bin, t.TempDir(), false, false, quietLog())
 			defer stop()
 
 			if c.complaint != "" {

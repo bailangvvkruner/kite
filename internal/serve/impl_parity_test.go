@@ -200,7 +200,7 @@ func rustImplOn(t *testing.T, dir, addr string, writable bool) *url.URL {
 	}
 	// Started in the project, not in a scratch directory: it reads the project
 	// it is asked about, so a child that cannot open one cannot answer either.
-	base, stop, err := serve.StartImplOn(context.Background(), bin, dir, addr, writable, quietLog())
+	base, stop, err := serve.StartImplOn(context.Background(), bin, dir, addr, writable, true, quietLog())
 	if err != nil {
 		t.Fatalf("start the rust implementation: %v", err)
 	}

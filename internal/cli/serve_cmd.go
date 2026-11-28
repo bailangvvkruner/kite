@@ -141,7 +141,7 @@ func serveCommand(shape commandShape) *cobra.Command {
 			}
 			guard := auth.New(account)
 
-			upstream, stopImpl, err := implementation(ctx, impl, rustBin, s.Project.Root, write, log)
+			upstream, stopImpl, err := implementation(ctx, impl, rustBin, s.Project.Root, write, admin, log)
 			if err != nil {
 				return err
 			}
@@ -248,7 +248,11 @@ func serveCommand(shape commandShape) *cobra.Command {
 // write is passed down because a child that answered `/site` from its own
 // defaults would tell the studio a writable site is read-only, and the studio
 // believes that answer: it is what draws the editor.
-func implementation(ctx context.Context, impl, bin, root string, write bool, log *slog.Logger) (*url.URL, func(), error) {
+//
+// admin goes down with it: the child answers the API this server routes, so it
+// mounts the same API whenever this one does. A child started without it
+// answers every forwarded request with the site's own 404 page.
+func implementation(ctx context.Context, impl, bin, root string, write, admin bool, log *slog.Logger) (*url.URL, func(), error) {
 	var none = func() {}
 	switch impl {
 	case "", "go":
@@ -260,7 +264,7 @@ func implementation(ctx context.Context, impl, bin, root string, write bool, log
 		if bin == "" {
 			return nil, none, errors.New("serve: --impl=rust needs --rust-bin=<path to the rust kite binary>")
 		}
-		base, stop, err := serve.StartImpl(ctx, bin, root, write, log)
+		base, stop, err := serve.StartImpl(ctx, bin, root, write, admin, log)
 		if err != nil {
 			return nil, none, err
 		}

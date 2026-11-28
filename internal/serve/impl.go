@@ -35,8 +35,15 @@ const implStartTimeout = 30 * time.Second
 // deployment this one does. A studio that saw a writable site turn read-only
 // because a route moved would hide the editor from an author who is allowed to
 // use it.
-func StartImpl(ctx context.Context, bin, dir string, writable bool, log *slog.Logger) (*url.URL, func(), error) {
-	return StartImplOn(ctx, bin, dir, "127.0.0.1", writable, log)
+//
+// admin is whether this server answers the API at all, and it is passed down
+// for the same reason writable is: the child stands behind the door this
+// server opens, so it has to serve the API whenever this one does. A child
+// that does not answers every forwarded request with the site's own 404 page,
+// which an operator reads as a page that is missing rather than as a flag that
+// was never passed.
+func StartImpl(ctx context.Context, bin, dir string, writable, admin bool, log *slog.Logger) (*url.URL, func(), error) {
+	return StartImplOn(ctx, bin, dir, "127.0.0.1", writable, admin, log)
 }
 
 // StartImplOn is [StartImpl] with the address the child is asked to listen on.
@@ -47,7 +54,7 @@ func StartImpl(ctx context.Context, bin, dir string, writable bool, log *slog.Lo
 // to be able to start the child somewhere other than the loopback, and to know
 // where to connect: the child says so, and an unspecified listening address is
 // not a place to connect to.
-func StartImplOn(ctx context.Context, bin, dir, addr string, writable bool, log *slog.Logger) (*url.URL, func(), error) {
+func StartImplOn(ctx context.Context, bin, dir, addr string, writable, admin bool, log *slog.Logger) (*url.URL, func(), error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -57,6 +64,12 @@ func StartImplOn(ctx context.Context, bin, dir, addr string, writable bool, log 
 	cmd := exec.CommandContext(ctx, bin, "serve", "--addr", addr, "--port", "0", "--exit-with-stdin", "--omit-index")
 	if writable {
 		cmd.Args = append(cmd.Args, "--write")
+	}
+	// The API this server routes is this child's to answer, so the door it
+	// closes is the same one: without this flag the child answers every
+	// forwarded request with the site's 404 page.
+	if admin {
+		cmd.Args = append(cmd.Args, "--admin")
 	}
 	// Started in the project, so that a handler reading files later reads the
 	// ones the caller meant.

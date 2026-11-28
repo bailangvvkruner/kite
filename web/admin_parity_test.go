@@ -162,7 +162,12 @@ func startRustServe(t *testing.T, bin string) (base string, stop func()) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, bin, "serve", "--port", "0")
+	// `--admin` because the admin is what is being compared: since S54 the
+	// studio's mount is a flag rather than the default, and a server started
+	// without it answers `/admin/` with the site's own 404 page. The Go side is
+	// hand-driven here with `Options{Admin: true}`, so the two have to be asked
+	// the same way.
+	cmd := exec.CommandContext(ctx, bin, "serve", "--port", "0", "--admin")
 	cmd.Dir = dir
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
