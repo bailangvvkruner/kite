@@ -19,6 +19,7 @@ pub mod paths;
 pub mod scan;
 pub mod schema;
 pub mod skim;
+pub mod term;
 pub mod time;
 pub mod types;
 pub mod yaml;

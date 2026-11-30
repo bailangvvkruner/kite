@@ -278,19 +278,8 @@ impl Writer {
         // always wins, because it was written to be read on its own. The word
         // counts stay the body's either way -- they count what the article is,
         // not what its summary says.
-        let description = item
-            .meta
-            .iter()
-            .find(|(key, _)| key == "description")
-            .and_then(|(_, value)| value.as_str())
-            .unwrap_or_default();
+        let written = excerpt_of(item);
         let skim = kite_site::skim::skim(&item.body);
-        let excerpt = kite_site::skim::excerpt(description);
-        let written = if excerpt.is_empty() {
-            skim.excerpt.clone()
-        } else {
-            excerpt
-        };
         let images = json_list(&skim.images)?;
 
         // A row for the same path or the same id goes first: a rename leaves an
@@ -386,6 +375,30 @@ impl Writer {
             .await
             .map_err(|err| err.to_string())?;
         Ok(())
+    }
+}
+
+/// The excerpt a listing shows of an item: the description when its author
+/// wrote one, and the opening of the body when they did not.
+///
+/// It is one function rather than two lines in `upsert`, because the API also
+/// answers with an excerpt -- a term's page lists the items carrying it, and
+/// the summary it draws for each one is the row the indexer would have written.
+/// A server that answers from the files it has just changed, before the index
+/// has been reconciled, has to compute the same string the index will hold a
+/// moment later, so the rule has to live in one place.
+pub fn excerpt_of(item: &kite_site::item::Item) -> String {
+    let description = item
+        .meta
+        .iter()
+        .find(|(key, _)| key == "description")
+        .and_then(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    let excerpt = kite_site::skim::excerpt(description);
+    match excerpt.is_empty() {
+        // The skim of the body is what is left when nothing describes it.
+        true => kite_site::skim::skim(&item.body).excerpt,
+        false => excerpt,
     }
 }
 

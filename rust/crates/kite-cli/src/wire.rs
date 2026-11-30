@@ -24,7 +24,7 @@ use crate::db::Row;
 use crate::url::Resolver;
 
 /// One row of a listing.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Summary {
     pub id: String,
     pub kind: String,
@@ -587,6 +587,35 @@ pub struct PluginDetail {
     pub stored: Vec<String>,
 }
 
+/// One term with every item that carries it: what renaming or removing the term
+/// would change.
+#[derive(Debug, Clone, Serialize)]
+pub struct TermDetail {
+    /// The term's name as the term list gives it: the way most of the items
+    /// outside the trash write it.
+    pub term: String,
+    /// How many items outside the trash carry the term, as the term list counts
+    /// it.
+    pub count: i64,
+    pub url: String,
+    /// The other ways its items write the term, as the term list gives them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+    /// Every item carrying the term, trashed ones included and marked: a change
+    /// to the term reaches them too, so that restoring one does not bring back a
+    /// term that was renamed or removed.
+    pub items: Vec<TermItem>,
+}
+
+/// One item that carries a term.
+#[derive(Debug, Clone, Serialize)]
+pub struct TermItem {
+    #[serde(flatten)]
+    pub summary: Summary,
+    #[serde(skip_serializing_if = "is_false")]
+    pub trashed: bool,
+}
+
 /// Projects an indexed row onto the wire, as `summaryOf` does.
 pub fn summary_of(
     row: &Row,
@@ -648,27 +677,7 @@ pub fn item_of(row: &Row, terms: &BTreeMap<String, Vec<String>>, resolver: &Reso
 /// A single item has no excerpt: its summary never carries one, and only a
 /// listing has an excerpt to show.
 pub fn item_from(item: &kite_site::item::Item, resolver: &Resolver) -> Item {
-    let summary = Summary {
-        id: item.id.clone(),
-        kind: item.kind.clone(),
-        slug: item.slug.clone(),
-        title: item.title.clone(),
-        status: item.status.clone(),
-        locale: item.locale.clone(),
-        excerpt: String::new(),
-        taxonomies: item.taxonomies.iter().cloned().collect(),
-        url: resolver.for_item(&item.kind, &item.slug, &item.locale),
-        locator: item.locator.clone(),
-        revision: item.revision.clone(),
-        created_at: timestamp(Some(item.created_at)),
-        updated_at: timestamp(Some(item.updated_at)),
-        published_at: timestamp(item.published_at),
-        modified_at: None,
-        pinned: item
-            .meta
-            .iter()
-            .any(|(key, value)| key == "pinned" && value.as_bool() == Some(true)),
-    };
+    let summary = summary_of_item(item, None, resolver);
     Item {
         summary,
         body: item.body.clone(),
@@ -680,6 +689,58 @@ pub fn item_from(item: &kite_site::item::Item, resolver: &Resolver) -> Item {
             .collect(),
         aliases: item.aliases.clone(),
         deleted_at: timestamp(item.deleted_at),
+    }
+}
+
+/// Projects an item read from its own file onto the wire, as `summaryOf` does
+/// for a row the index holds.
+///
+/// The two fields a row carries and a file does not are worked out here: the
+/// excerpt, which is what the indexer computes from the description or the
+/// opening of the body, and the moment the file changed, which is its mtime.
+/// Everything else is the item's own, so this is the same item a read of it
+/// answers -- which is what lets a change answer with the set it has just
+/// rewritten rather than with an index it may not own.
+pub fn summary_of_file(
+    item: &kite_site::item::Item,
+    modified_ns: i64,
+    resolver: &Resolver,
+) -> Summary {
+    summary_of_item(item, Some(modified_ns), resolver)
+}
+
+/// The one projection of a decoded item, with the two fields a file does not
+/// hold decided by the caller: a single item has no excerpt (only a listing
+/// shows one) and no modification time (the store's knowledge rather than the
+/// item's).
+fn summary_of_item(
+    item: &kite_site::item::Item,
+    modified_ns: Option<i64>,
+    resolver: &Resolver,
+) -> Summary {
+    Summary {
+        id: item.id.clone(),
+        kind: item.kind.clone(),
+        slug: item.slug.clone(),
+        title: item.title.clone(),
+        status: item.status.clone(),
+        locale: item.locale.clone(),
+        excerpt: match modified_ns {
+            Some(_) => kite_index::write::excerpt_of(item),
+            None => String::new(),
+        },
+        taxonomies: item.taxonomies.iter().cloned().collect(),
+        url: resolver.for_item(&item.kind, &item.slug, &item.locale),
+        locator: item.locator.clone(),
+        revision: item.revision.clone(),
+        created_at: timestamp(Some(item.created_at)),
+        updated_at: timestamp(Some(item.updated_at)),
+        published_at: timestamp(item.published_at),
+        modified_at: modified_ns.and_then(timestamp_nanos),
+        pinned: item
+            .meta
+            .iter()
+            .any(|(key, value)| key == "pinned" && value.as_bool() == Some(true)),
     }
 }
 

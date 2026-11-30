@@ -43,6 +43,15 @@ func TestTheRustApiChangesNothingButWhoAnswers(t *testing.T) {
 		{http.MethodDelete, "/api/v1/contents"},
 		// A catch-all pattern, asked for the path above it.
 		{http.MethodGet, "/api/v1/previews/token"},
+		// A route whose last segment is empty. A wildcard matches a non-empty
+		// segment, so `/contents/` is not `/contents/{id}` with an id of nothing:
+		// it is no route at all, and answers the router's own refusal. This is
+		// the one place where the two routers could disagree without either
+		// handler being wrong -- a term whose name holds a slash made the path
+		// shape worth asking about.
+		{http.MethodGet, "/api/v1/contents/"},
+		{http.MethodGet, "/api/v1/taxonomies/tags/terms/"},
+		{http.MethodPut, "/api/v1/taxonomies/tags/terms/"},
 		// Not the API at all.
 		{http.MethodGet, "/nope"},
 		{http.MethodGet, "/admin/index.html"},
@@ -84,9 +93,8 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 		// write that reaches past this project. Every read is answered now, so
 		// what is left here is what writing asks of a server.
 		{http.MethodPost, "/api/v1/site/pin"},
-		// The three writes left on a package are a plugin's switch (`POST` and
-		// `DELETE` moved in S64), an attachment renamed in place, and a term
-		// renamed across every item that carries it.
+		// The two writes left are an attachment renamed in place and one taken
+		// away. The plugin switch and the three routes on a term moved in S65.
 		{http.MethodGet, "/api/v1/openapi.json"},
 		{http.MethodPut, "/api/v1/contents/01J8KQ2P3R4S5T6V7W8X9YZ001/media/x.png"},
 	} {

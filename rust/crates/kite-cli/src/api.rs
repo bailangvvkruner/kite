@@ -341,6 +341,31 @@ async fn answer(
         if let Some(taxonomy) = capture("/taxonomies/{taxonomy}/terms", path) {
             return crate::taxonomies::terms(&state, &taxonomy, query).await;
         }
+        if let Some(rest) = path.strip_prefix("/taxonomies/") {
+            // A term is addressed by its taxonomy and its own name, which may
+            // hold a slash: the path arrives with the name escaped into one
+            // segment, and it is decoded before it is compared with anything.
+            let mut segments = rest.split('/');
+            let (Some(taxonomy), Some("terms"), Some(term), None) = (
+                segments.next(),
+                segments.next(),
+                segments.next(),
+                segments.next(),
+            ) else {
+                // A deeper path is one this side does not answer yet, and a
+                // term whose own name holds a slash arrives escaped, so this
+                // branch is only about routes nobody has ported.
+                return unported(&method, path);
+            };
+            if let (Some(taxonomy), Some(term)) = (decode(taxonomy), decode(term))
+                && !term.is_empty()
+            {
+                return crate::terms::get(&state, &taxonomy, &term).await;
+            }
+            // A path under one term that this side has not ported answers 501
+            // rather than an empty answer, as an unported route does anywhere.
+            return unported(&method, path);
+        }
         if path == "/contents" {
             return crate::contents::list(&state, query).await;
         }
@@ -534,6 +559,32 @@ async fn answer(
     if method == Method::POST && path == "/export" {
         return crate::export::post(&state).await;
     }
+
+    // A term renamed or removed reaches every item carrying it, so both are
+    // writes on a set rather than on an item: the same `If-Match` requirement,
+    // and the same ETag sent back as the term they were shown.
+    if let Some(rest) = path.strip_prefix("/taxonomies/") {
+        let mut segments = rest.split('/');
+        if let (Some(taxonomy), Some("terms"), Some(term), None) = (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        ) && let (Some(taxonomy), Some(term)) = (decode(taxonomy), decode(term))
+            && !term.is_empty()
+        {
+            match method {
+                Method::PUT => {
+                    return crate::terms::rename(&state, headers, &taxonomy, &term, body).await;
+                }
+                Method::DELETE => {
+                    return crate::terms::remove(&state, headers, &taxonomy, &term).await;
+                }
+                _ => {}
+            }
+        }
+    }
+
     // The first write of an item: everything the store owns -- the id, the
     // address, the timestamps -- is decided here rather than by the client.
     if method == Method::POST && path == "/contents" {
@@ -574,6 +625,16 @@ async fn answer(
 
     // Ported, or not. Until one is, the honest answer is that this
     // implementation does not answer it, rather than an empty success.
+    unported(&method, path)
+}
+
+/// The honest answer for a route this implementation has a name for and no
+/// handler behind, said in as many words.
+///
+/// It is a 501 rather than a 404 so that a client can tell "this server is
+/// unfinished" from "your URL is wrong", and so that a half-finished migration
+/// is never mistaken for a working one.
+fn unported(method: &Method, path: &str) -> Response {
     fail(
         StatusCode::NOT_IMPLEMENTED,
         "internal",
@@ -677,7 +738,14 @@ fn matches(pattern: &str, path: &str) -> bool {
             (Some(rest), Some(_)) if rest.starts_with("{*") => return true,
             (Some(segment), Some(asked)) => {
                 let is_param = segment.starts_with('{') && segment.ends_with('}');
+                // A parameter is one segment of a path, and a path segment is
+                // not empty: `/contents/` is not `/contents/{id}` with an empty
+                // id, which is what the Go router decides too -- its wildcard
+                // matches a non-empty segment only.
                 if !is_param && segment != asked {
+                    return false;
+                }
+                if is_param && asked.is_empty() && !segment.starts_with("{*") {
                     return false;
                 }
             }
@@ -909,6 +977,14 @@ mod tests {
         assert!(matches("/contents/{id}", "/contents/abc"));
         assert!(!matches("/contents/{id}", "/contents"));
         assert!(!matches("/contents/{id}", "/contents/abc/media"));
+        // A parameter is one *non-empty* segment, which is what a wildcard is
+        // in the Go router too: `/contents/` is not `/contents/{id}` with an
+        // empty id, it is a route that does not exist.
+        assert!(!matches("/contents/{id}", "/contents/"));
+        assert!(!matches(
+            "/taxonomies/{taxonomy}/terms/{term}",
+            "/taxonomies/t/terms/"
+        ));
         assert!(matches(
             "/contents/{id}/media/{name}",
             "/contents/abc/media/a.png"

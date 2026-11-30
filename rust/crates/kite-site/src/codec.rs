@@ -148,6 +148,72 @@ pub fn encode_new(item: &Item, taxonomies: &[String]) -> Vec<u8> {
     encode(item, taxonomies, b"").unwrap_or_default()
 }
 
+/// Renames one term in a file's list for a taxonomy, or takes it out when `to`
+/// is empty, keeping the list's order and a single copy of `to`.
+///
+/// A term is matched by its slug, so every way the file writes it changes, and a
+/// term it merges into is written as `to` as well, however the file wrote it. No
+/// other key changes but `updated_at`, which moves to `now` where the file keeps
+/// one; a list left empty takes its key out of the file.
+///
+/// This is the Go side's `codec.ChangeTerm`, and the rules are its rules rather
+/// than a simpler rename: the two implementations write the same file, and a
+/// term page that was renamed on one side would otherwise disagree with the same
+/// page on the other.
+pub fn change_term(
+    existing: &[u8],
+    taxonomy: &str,
+    term: &str,
+    to: &str,
+    now: i64,
+) -> Result<Vec<u8>, String> {
+    let mut doc = Document::parse(existing)?;
+
+    // A taxonomy the file writes as one scalar is a list of one, which is what
+    // `StringSlice` plus the `String` fallback does on the Go side.
+    let mut terms = doc.strings(taxonomy);
+    if terms.is_empty() {
+        let one = doc.string(taxonomy);
+        if !one.is_empty() {
+            terms = vec![one];
+        }
+    }
+    let from = crate::term::slug(term);
+    let into = crate::term::slug(to);
+    let carried = terms.iter().any(|t| crate::term::slug(t) == from);
+
+    let mut next: Vec<String> = Vec::with_capacity(terms.len());
+    for t in terms {
+        let mut keep = t;
+        if carried {
+            let slug = crate::term::slug(&keep);
+            if slug == from && to.is_empty() {
+                continue;
+            }
+            if slug == from || (!to.is_empty() && slug == into) {
+                keep = to.to_owned();
+            }
+        }
+        if !next.contains(&keep) {
+            next.push(keep);
+        }
+    }
+
+    if next.is_empty() {
+        doc.delete(taxonomy);
+    } else {
+        let terms = next.into_iter().map(Value::Text).collect();
+        doc.set(taxonomy, &Value::List(terms));
+    }
+
+    // An instant the file keeps moves to the moment of the edit; one it never
+    // kept is not introduced on the author's behalf.
+    if doc.declares("updated_at") {
+        doc.set("updated_at", &Value::Stamp(time::text(now)));
+    }
+    Ok(doc.bytes())
+}
+
 fn meta_value<'a>(item: &'a Item, key: &str) -> Option<&'a serde_yaml::Value> {
     item.meta
         .iter()
@@ -203,6 +269,104 @@ mod tests {
 
     // Every expected file below was written by the Go side and copied here
     // unchanged, which is what makes them a contract rather than a description.
+    #[test]
+    fn a_term_change_touches_only_its_own_line() {
+        const DOC: &str = "---\nid: 01J8KQ2P3R4S5T6V7W8X9YZABC\ntitle: A\nslug: a\n\
+            created_at: 2026-03-02T01:00:00Z\npublished_at: 2026-03-02T01:00:00Z\n\
+            cover: cover.png # the photo\ntags: [Blog, Kite, Notes]\n---\n\nBody.\n";
+        let now = time::parse("2026-09-25T08:00:00Z").unwrap();
+        // The cases are the Go side's own, so the two writers are held to one
+        // list rather than to two descriptions of the same rule.
+        for (name, tags, term, to, want) in [
+            (
+                "rename keeps the order",
+                None,
+                "Blog",
+                "Journal",
+                "tags: [Journal, Kite, Notes]",
+            ),
+            (
+                "merge keeps one copy",
+                None,
+                "Blog",
+                "Kite",
+                "tags: [Kite, Notes]",
+            ),
+            ("remove", None, "Kite", "", "tags: [Blog, Notes]"),
+            (
+                "rename every spelling",
+                Some("tags: [blog, Kite, BLOG]"),
+                "Blog",
+                "Journal",
+                "tags: [Journal, Kite]",
+            ),
+            (
+                "write one spelling",
+                Some("tags: [blog, Kite, BLOG]"),
+                "Blog",
+                "Blog",
+                "tags: [Blog, Kite]",
+            ),
+            (
+                "merge into another spelling",
+                Some("tags: [Blog, kite, Notes]"),
+                "Blog",
+                "Kite",
+                "tags: [Kite, Notes]",
+            ),
+            (
+                "remove every spelling",
+                Some("tags: [blog, Kite, BLOG]"),
+                "Blog",
+                "",
+                "tags: [Kite]",
+            ),
+        ] {
+            let line = tags.unwrap_or("tags: [Blog, Kite, Notes]");
+            let before = DOC.replace("tags: [Blog, Kite, Notes]", line);
+            let after = change_term(before.as_bytes(), "tags", term, to, now).expect("changes");
+            let text = String::from_utf8(after).unwrap();
+            assert_eq!(text, before.replace(line, want), "{name}");
+            assert!(text.contains("cover: cover.png # the photo"), "{name}");
+        }
+    }
+
+    // A taxonomy the file writes as one scalar is a list of one, and one left
+    // empty takes its key out rather than being written as `[]`.
+    #[test]
+    fn a_term_list_left_empty_is_taken_out() {
+        let before = "---\ntitle: A\nupdated_at: 2026-01-01T00:00:00Z\ntags: Go\ncategories: [Tech]\n---\nbody\n";
+        let after = change_term(
+            before.as_bytes(),
+            "tags",
+            "Go",
+            "",
+            time::parse("2026-09-25T08:00:00Z").unwrap(),
+        )
+        .expect("changes");
+        let text = String::from_utf8(after).unwrap();
+        assert!(!text.contains("tags"), "{text}");
+        assert!(text.contains("updated_at: 2026-09-25T08:00:00Z"), "{text}");
+        assert!(text.contains("categories: [Tech]"), "{text}");
+    }
+
+    // A file that keeps no `updated_at` does not gain one: the term change is
+    // one line of the author's file and nothing invented beside it.
+    #[test]
+    fn a_file_without_an_updated_at_does_not_grow_one() {
+        let before = "---\ntitle: A\ntags: [Go]\n---\nbody\n";
+        let after = change_term(
+            before.as_bytes(),
+            "tags",
+            "Go",
+            "Rust",
+            time::parse("2026-09-25T08:00:00Z").unwrap(),
+        )
+        .expect("changes");
+        let text = String::from_utf8(after).unwrap();
+        assert_eq!(text, "---\ntitle: A\ntags: [Rust]\n---\nbody\n");
+    }
+
     #[test]
     fn a_new_post_is_written_in_the_order_a_hand_writes_it() {
         let want = "---\n\

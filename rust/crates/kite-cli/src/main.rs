@@ -78,6 +78,7 @@ mod settings;
 mod setup;
 mod site;
 mod taxonomies;
+mod terms;
 mod theme;
 // Which themes a site can choose, and whether the one it named can be drawn.
 mod themecmd;
