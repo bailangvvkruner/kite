@@ -286,13 +286,14 @@ func TestTheRustApiAsksWhereARequestCameFromBeforeWhoIsAsking(t *testing.T) {
 //
 // What is compared here is that neither side *refuses* a cross-site read of a
 // page, and that the Go side and the child answer the same bytes. The headers
-// are not compared, and that is a finding rather than a covered-up difference:
-// the Go side serves a rendered page out of memory with `Cache-Control:
-// no-store`, while the child answers it through the same file handler a
-// `serve` writes for a built directory, which sends the file's mtime as
-// `Last-Modified` and its own `no-cache`/`Accept-Ranges`. That is a difference
-// in how a page is *delivered*, not in what it is, and it is written down as
-// D-numbers rather than compared here -- see `docs/rust/LLM_HANDOFF.md` §7-162.
+// are not compared, and that is a record rather than a covered-up difference:
+// the Go side answers a page `Cache-Control: no-store`, while this build answers
+// it `no-cache` with an `ETag`, a `Last-Modified` and `Accept-Ranges` -- the
+// deviation the user decided on in S45 (D242, HANDOFF §7-100: "deviate at the
+// page layer, stay byte-for-byte at the API layer"). Measured on two real
+// binaries by `D:\aaa\tmp\page-hdr-cmp.ps1`: `/` is `no-store` / 19,501 bytes on
+// the Go side and `no-cache` + `etag` + `last-modified` on this build's, same
+// bytes; `/posts/post-00/` is 404 on both and `no-store` on both.
 func TestTheRustSiteIsNotBehindTheOriginCheck(t *testing.T) {
 	root := newProject(t, 2)
 	child := rustImpl(t, root)

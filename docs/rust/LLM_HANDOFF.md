@@ -20,12 +20,17 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.58（S63）与 §7。
-> 一句话现状（S63 结束，2026-11-28）：**主题的装与删也搬完了——判完再写**。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.59（S64）与 §7。
+> 一句话现状（S64 结束，2026-11-30）：**门的第一次问“你从哪来”，以及包写的第二半也搬完了**。
 > **CLI**：Go 21 条 / Rust 9 条（Go 那 21 含 `help` 与 `completion`）；
 > 已搬的 13 条**flag 面全等**（`serve` 差 5、`run` 差 11，见 §7-141）。
-> **API**：66 条路由里 **56 条真的作答、10 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
-> 10 条里剩下的都是**写面**：插件的装/删/开关、`POST /site/pin`、词条名、单个附件、`/openapi.json`。
+> **API**：66 条路由里 **59 条真的作答、7 条 501**，作答的**状态码与 Go 零差异**（§7-147）。
+> 7 条里剩下的是 `GET /openapi.json`、`POST /site/pin`、词条名三条、单个附件两条——都是独立的、
+> 不需要新地基的工作。
+> **门的三问**（S64）：origin → 认领 → 会话，顺序即规格；`X-Forwarded-Host` 是这条规则
+> 在代理上的前提（不传下去就会拒掉 studio 自己的每一次写，D322、§5.59）。
+> **插件写面**（S64）：`POST /plugins` / `PUT /plugins/{id}/enabled` / `DELETE /plugins/{id}`，
+> 存储那半是 S63 的 `package`；新的三句判断（409 带两份描述、开着的不能删、开关是 append 不排序）。
 > **主题的装与删**（S63）：`POST /themes` 把 zip 解开、读清单、验名字、问冲突，**才写第一个字节**，
 > 所以 6 种拒绝之后项目逐字节不变；存储那半抽成 `package::put`/`package::remove`，
 > 拒绝句子是 Go store 的（`content: invalid:` / `content: not found:`）。`DELETE` 不碰内置主题与在用主题（§5.58）。
@@ -41,22 +46,23 @@
 > 构建侧 S62 动过一处：两份文件用同一个 id 现在和 Go 一样 exit 1（`kite_site::claim`，D315）。
 > **`--impl=rust`（Go 主机 + Rust 子进程）**：S60 修掉了路上的三个真 bug——
 > 索引读句柄污染本进程的写（D303）、交接少传 `--admin`（D305）、页面压缩之后再注入脚本（D304）。
-> 交接对拍 `go test ./internal/serve/ -run TestTheRust` S62 重跑全绿。
+> 交接对拍 `go test ./internal/serve/ -run TestTheRust` S64 重跑全绿（全套 531.083s）。
+> S64 又在这条路上改了一处 Go：`X-Forwarded-Host`（D322），否则子实现会拒掉 studio 自己的写。
 > **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）。
 > **空文件夹也能建站**（S53）：`kite run` 在空目录起一台只答 `/setup` 的服务器，产物与 Go 逐字节相同。
 > **`kite serve` 是一个反向代理式的服务器**：后台重建器把站写成 `public/`，页面从已发布的字节发出（`ETag` + `304`）；
 > 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
 > **e2e 20 / 1**：Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
 > 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github`（§7-119、§5 的四个 bug 一节）。
-> 下一步的优先级仍由“用户会不会撞到”决定：插件的写面（装/删/开关）→ `GET /openapi.json`，
-> 然后才是 `POST /site/pin` 与那几条 PUT/DELETE，最后是剩下的 12 条 CLI。
+> 下一步的优先级仍由“用户会不会撞到”决定：`GET /openapi.json` → `POST /site/pin`、
+> 词条名与单个附件那五条 → 剩下的 12 条 CLI。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify 已与 Go 逐字节对拍 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）+ 主题的装与删（S63）；剩插件的写面与那几条边角写 |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）+ 主题的装与删（S63）+ 插件写面与 origin 门（S64）；剩 7 条边角 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
@@ -5376,6 +5382,134 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
 本轮先落地是因为它与主题那半共用 `packs` 与 `Refusal`——拆开会让 `packs::read_one` 的
 拆分（一个读者服务两种来源）晚一轮才被真正用上。
 
+### 5.59 S64：门的三问与包写的第二半 —— 把假设变成判断
+
+`POST /api/v1/plugins`、`PUT /api/v1/plugins/{id}/enabled`、`DELETE /api/v1/plugins/{id}`
+是 studio 插件页的全部写动作；`origin::cross_site()` 是本侧唯一一处“早就记下来、一直没验”的假设
+（§7-59）。两件事在同一轮落地，因为它们都是“把写在文档里的话变成一句会执行的判断”。
+
+#### 一、门的三问，与它的顺序
+
+Go 的检查是三步：**你从哪来 → 这台服务器被认领了吗 → 你是谁**。第三步要读项目，
+第一步只要读几个头；把第一步放在后面，“带着合法 cookie 的跨站请求”正好是能过第三步的那一种，
+于是这道门在它唯一该拦的场合不存在。
+
+规则逐字照 Go：
+
+| 情形 | 是不是跨站请求 |
+|---|---|
+| `GET` / `HEAD` / `OPTIONS` | **不是**（读不改变任何东西，链接与预览都靠它） |
+| `Sec-Fetch-Site` 与 `Origin` 都没有 | 不是（不是浏览器发的，或老浏览器） |
+| `Sec-Fetch-Site: none` | 不是（打出来的地址、书签、桌面应用） |
+| `Sec-Fetch-Site: same-origin` | 不是（这是 studio 自己的页面） |
+| `Origin` 的 host ≠ 调用方问的 host | **是** |
+
+第四行是“页面不在这道门后面”：站点自己的页面从别处链过来仍然要被读到，
+所以这一轮有**两条**断言——一条验“API 拒”，一条验“页面不拒”。用一条暗示另一条，
+就是让一个“测试全绿”的实现悄悄把站点锁上。
+
+#### 二、`X-Forwarded-Host`：Go 侧这一轮也动了一处
+
+`Origin` 比的是**调用方问的那个 host**。子实现在代理后面，看到的 `Host` 是代理的
+（`127.0.0.1:1981`），而页面里的 `Origin` 是浏览器看到的名字。不把原来那个 host 传下去，
+子实现就会拿页面自己的 origin 去比代理的名字，于是 **studio 自己的每一次写都会被拒掉**，
+或者更坏：去比一个页面能选的字符串。
+
+`internal/api/api.go` 的 `newForward` 因此在 `Rewrite` 之后补一行：
+
+```go
+if host := r.In.Host; host != "" {
+    r.Out.Header.Set("X-Forwarded-Host", host)
+}
+```
+
+用**头**而不是 `Host` 字段，是因为请求必须送到代理自己的地址；而且这个头名下面
+页面塞什么都不会穿过 `Rewrite`（标准库先剥转发头）。这是本迁移里 Go 侧净增行的
+第二处（第一处是 D118 的 `allow()`），也是第一次“新实现的能力反过来要求旧实现改一行”。
+
+#### 三、三条写，三句判断
+
+| 判断 | 句子 | 状态 |
+|---|---|---|
+| 同 id 已装而没说替换 | `{id} is already installed; send replace=true to replace it` + `installed`/`uploaded` | 409 |
+| 开着的不能删 | `the plugin is turned on; turn it off before removing it` | 409 |
+| 跑不了的不能被打开 | `{id} cannot be used: {problem}` | 400 |
+
+存储那一半一行没改——它就是 S63 的 `package::put`/`package::remove`。
+**抽函数的回报在这一轮才看得见：`plugins.rs` 351 → 730 行，其中 379 行是三条 handler
+与那个自己读的 body 解码器，不是第二份 zip 与第二份 lock。**
+
+#### 四、唯一一处不靠 `derive` 的解码器
+
+`serde` 把一个 JSON 数组按位置读进 struct，所以 `[true]` 会静默变成 `enabled: true`，
+把插件打开。Go 说 `json: cannot unmarshal array into Go value of type api.PluginSwitch`。
+`Switch::read` 只有三十行，为的就是守住这个形状：
+
+| body | Go | 本侧（第一版） |
+|---|---|---|
+| `{"enable":true}` | 400 `unknown field "enable"` | 400（`deny_unknown_fields` 就够） |
+| `{"enabled":"yes"}` | 400 `cannot unmarshal string into … PluginSwitch.enabled of type bool` | 400，句子不同 |
+| `[true]` | 400 `cannot unmarshal array into Go value of type api.PluginSwitch` | **200，插件被打开了** |
+
+不是洁癖：一个把 `enable` 拼成 `enabled` 的客户端，不该被告知插件已经打开了。
+
+#### 五、一次红灯的来历：一条没人比过的断言
+
+origin 检查的第一版对拍里，`sameFile` 把页面的头也一起比了，于是红了三条
+（`Cache-Control` / `ETag` / `Last-Modified`）。查下去：它是 S45 用户拍板的偏离
+（D242、§7-100，页面层 `no-cache`、API 层逐字节），而 **S45 之后从没有一条测试在页面头
+层面上比过**——所以它一直没被记成“红”，也就一直没被读到。
+
+用两个真二进制量出来（`D:\aaa\tmp\page-hdr-cmp.ps1`）：
+
+| 路径 | Go | 本侧 | 字节 |
+|---|---|---|---|
+| `/` | 200 `no-store`，19,501 B | 200 `no-cache` + `ETag: W/"485d-…"` + `Last-Modified` + `Accept-Ranges`，19,501 B | **逐字节同** |
+| `/posts/post-00/` | 404 `no-store` | 404 `no-store` | 同（这个站里那篇文章的地址是 `/posts/post-00` 无尾斜杠） |
+| `/tags/` | 200 `no-store` | 200 `no-cache` + `ETag` | 逐字节同 |
+
+结论不是“改掉偏离”，而是**偏离只在“命中了构建产物”的那条路上**：404 页是画出来的，
+两边都 `no-store`；构建写出来的页面两边都当成文件，只是本侧多给了一个能换 304 的名字。
+所以对拍改成“比页面只比状态与字节”，理由与量据写在测试文件的开头。
+
+#### 六、量出来的数字
+
+| | S63 | S64 |
+|---|---|---|
+| api-cover 作答 / 未搬 / 差异 | 56 / 10 / 0 | **59 / 7 / 0** |
+| `cargo test --workspace` | 533 | **540**（属性 541，1 条 `#[cfg(unix)]` 在 Windows 上不编译） |
+| `kite-cli --bins` | 349 | **356** |
+| Rust 行数 | 53,160 | **54,411**（+1 文件 `origin.rs`） |
+| clippy / fmt | 干净 | 干净（本轮自己引入两处 lint，当轮修掉） |
+| release 二进制 | 48,942,592 | **48,984,576** |
+| `go test ./internal/serve/` | ok 258.511s | **ok 531.083s** |
+
+#### 七、验证
+
+- `cargo test --workspace` **540 全绿**；`clippy --workspace --all-targets -- -D warnings` 干净；
+  `cargo fmt --all --check` exit=0
+- `go test ./internal/serve/` **ok 531.083s**（全套，不是过滤跑；比上一轮多 272s：
+  本轮两套对拍各起两次子进程，而 `TestTheRustApiCountsFailedSignIns` 一条本身就要 26s——
+  那是 Go 侧的 argon2，不是本侧变慢）
+- `api-cover.ps1`：**59 作答 / 7 未搬 / 0 差异**
+- `build-cmp.ps1`：两个站 **14/14、9/9 逐字节同**（回归没破）
+- `cmd-cmp.ps1`：**4 same / 4 diff**，四条差异仍是 `go`/`rust` 工具链名与 `root` 路径（前两轮记过的两类）
+- `go test ./web/ -run TestTheRust` → ok（studio 的两边仍然一致）
+- 交接证人第六次执行：`impl_parity_test.go` 的 501 列表现在是
+  `POST /api/v1/site/pin`、`GET /api/v1/openapi.json`、`PUT /api/v1/contents/{id}/media/{name}`
+
+#### 八、提交形状
+
+三次提交（S64）：
+
+1. `ac2fe71` **门**：`origin.rs`（729 行、7 条单测）+ `origin_parity_test.go`（6 条）+
+   `api.rs` 的 `gate` 多一个 `method` + `api.go` 的 `X-Forwarded-Host`。
+2. `ebaaf06` **插件写面**：`plugins.rs` +379 行（三条 handler、`Switch::read`、`refused`/`missing`/
+   `conflict_answer`/`uploaded_plugin`）、`plugincmd::set_enabled` 提为 `pub(crate)`、
+   三行路由、`plugins_write_parity_test.go`（7 条）。`impl_parity_test.go` 的证人同时换掉。
+3. `8f9e837` **两条 lint**：`cargo clippy -- -D warnings` 在新代码上红（可省的 lifetime、
+   可合并的 guard）。单独一条提交，是因为“新代码带进来的 lint”比“旧代码本来就有的”更该当天清掉。
+
 ---
 ## 6. 决策日志
 
@@ -5697,6 +5831,9 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
 | D317 | 11-28 | **一个要装的包，先读它的词包再落盘** | Go 的 `theme.Load`/`plugin.Load` 里都有 `pack.Load`，所以 `i18n/` 读不出来的包在 Go 上装不进去。本轮之前 Rust 只读过**已装**主题的词包，于是“装进去就描述不出来”的包会先落盘。`packs::check` 在 `installable` 里跑，与 D300 的读法同一个（`read_one` 服务目录与归档两种来源）。**可以在装的时候失败的检查，不要留到描述的时候**（§5.58） |
 | D318 | 11-28 | **上传的包不落盘也要能描述（`Where::{Builtin, Dir, Files}`）** | 409 的 `uploaded` 是“你发来的那一个”，它不在磁盘上；先写再读回来会让一次拒绝留下半个主题，而把描述写两遍会让 201 与 409 描述两种样子。同一个 `describe` 对三种来源（二进制、目录、归档字节），截图判定与词包也跟着它走。**一个拒绝不该造出它拒绝的东西**（§5.58） |
 | D319 | 11-28 | **Go 的 `layouts/` 检查不抄** | Go 的 `theme.Load` 要求清单声明的每个 layout 在 `layouts/` 下有模板；本侧的主题是模板在目录顶层（D287）。抄它就会拒掉本侧能画的主题、放过本侧不能画的。不抄的理由写在 `theme::installable` 的注释里，不默漏（§5.58） |
+| D320 | 11-30 | **一个声明了 hook 的插件：本侧装得进、跑不了** | Go 的 `plugin.Load` 会编译 WASM 模块，所以一个 hook 声明错的插件在 Go 上装不进去；本侧不跑 hook，所以只写不跑。于是一个在 Go 上会被拒的包，在本侧会装进去并在列表里写出 `problem: this build runs no hooks`。与 D319 方向相同、与 D310 相反；**两个方向都要写出来**，否则下一轮不知道该补哪一头（§5.59） |
+| D321 | 11-30 | **页面级的 `Cache-Control` 偏离仍然成立（D242），但它现在是被测到的** | `sameFile` 把页面的头也一起比，于是一次新加的对拍红了三条（`no-store` vs `no-cache`+`ETag`+`Last-Modified`）。查下去它是 S45 用户拍板的偏离（§7-100）：页面层 `no-cache`、API 层逐字节。改法是“比页面只比状态与字节，头写进注释”，并用两个真二进制量出来（`page-hdr-cmp.ps1`）。**一条没人比过的断言不是“通过”，是“没测”**（§5.59） |
+| D322 | 11-30 | **`X-Forwarded-Host` 是反代的义务** | origin 检查比的不是这台服务器答的 host，而是**调用方问的 host**（Go 的 `net/http` 也是这样）。子实现在代理后面，看到的 `Host` 是代理的；不把原来那个 host 传下去，它就会拿页面自己的 origin 去比代理的名字，于是 studio 自己的每一次写都会被拒。这是本迁移里 Go 侧净增行的第二处（第一处是 D118） |
 
 ---
 
@@ -5906,10 +6043,10 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
     `\xff\xd8\xff`、GIF `GIF87a`/`GIF89a`、RIFF 加第 8–11 字节 `WEBP`；Go 用的是标准库那张表。语料里只有一个真 PNG，
     另三种图与三种拒（SVG、WAVE、截断）只在 Rust 单测里，**没有与 Go 对拍过**：一个只有两字节前缀的 `jpeg`、
     或 `RIFF` 后长度不够的文件，两边可能一个 200 一个 415。接 `PUT /account/avatar`（上传面）时补。
-59. **跨站检查（CSRF）没搬**（S24）：Go 的 `guard.CheckOrigin` 跑在门之前，靠 `Sec-Fetch-Site`，没有时比 `Origin` 与 `Host`，
-    两者都无（curl）则放行。Rust 侧今天**什么都不查**：一个带 `Origin: https://evil.example` 的写请求，Go 回 403
-    `cross_origin`、Rust 会照做。`--impl` 期间前端挡着所以看不出来（与 D100 同一个道理），
-    **但 Rust 自己暴露端口之前必须补**；而且它是写路径（S20/S21/S22）已经存在的不对称，不只 `/account`。
+59. ~~**跨站检查（CSRF）没搬**~~ **已销解（S64）**：见 `origin::cross_site()` 与 `origin_parity_test.go`（6 条）、
+    D322（`X-Forwarded-Host`）与 §5.59。原文留着，因为它记录的是一个真漏洞：“Rust 侧当时什么都不查：
+    一个带 `Origin: https://evil.example` 的写请求，Go 回 403 `cross_origin`、Rust 会照做。”
+    它在文档里挂了好几轮、每轮都说“还没搬”，本轮才变成一句会执行的判断。
 60. **"看见了文件变了"不等于"看见了里面的新行"**（S25，已部分销解）：一个在写入前后都活着的 `Database` 会继续从
     自己那份 `-wal` 视图与页面缓存答，即使 `Builder::new_local(same_path).build()` 再调一次（D105）。
     剩下没验的是：**并发**下两个请求同时遇到 stamp 变化；以及**每次写都重开**在真实负载下的开销
@@ -6367,3 +6504,15 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
 161. **一条写面的“测什么”要写出来（S63）**：主题写面对拍里有两件事**不**比：Go 的 `layouts/`
      检查（本侧不抄，D319）、上传主题的截图（Go 从一个已经加载的主题服务，本侧从归档字节里看）。
      两条都写在测试文件的开头，因为“没比”和“比过了”在报表上长得一样。
+162. **新代码带进来的 lint 当天修（S64）**：`cargo clippy --workspace --all-targets -- -D warnings`
+     在 S64 新写的 `origin.rs` 上红了两条（可省 `'a`、可合并的 `Some((_, z)) if z.is_empty()`）。
+     单独一条提交，因为“旧代码本来就有的”与“本轮带进来的”代价不同：后者会让下一个人以为 clippy
+     在这个仓库里是可选项，而它正是这个仓库用来代替“逐行翻译”的基础设施之一。
+163. **一条没人比过的断言不是“通过”，是“没测”（S64，D321）**：`sameFile` 把页面的头也一起比，
+     于是一次新加的对拍红了三条（`Cache-Control`/`ETag`/`Last-Modified`）。查下去它是 S45 用户
+     拍板的偏离（D242）：页面层 `no-cache`、API 层逐字节。**偏离本身没错，错在它从 S45 之后
+     没有任何一条测试比过它**，于是它既不是“绿”也不是“红”，只是没人看。
+164. **门的作用可能是另一道门的顺序（S64）**：origin 检查与会话检查各自都能“工作”，
+     但只有 origin 在会话**之前**，它才能拦住“带合法 cookie 的跨站请求”——而那正是它唯一
+     该拦的场合。所以验门不能各验各的，要验“先问什么、后问什么”（铁律 #226）。
+     同理反方向：站点页面**不在这道门后面**，要用另一条断言验，而不是用“API 拒了”暗示。
