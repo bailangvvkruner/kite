@@ -125,16 +125,26 @@ fn is_public(path: &str) -> bool {
 /// may not call anything has no business learning which endpoints exist -- which
 /// is why an unknown path and a real one are answered the same way here.
 ///
-/// What is not here yet is the other half of the Go side's check: where the
-/// request came from. A browser sends `Sec-Fetch-Site` and `Origin`, and a
-/// cross-site request carrying a valid cookie has to be refused even though it
-/// carries one. That is recorded as an unverified assumption rather than
-/// guessed at.
+/// Three checks, in the order the Go side asks them: where the request came
+/// from, whether the server is claimed at all, and then who is asking. Where it
+/// came from comes first because a cross-site request carrying a valid cookie
+/// is exactly the case that would pass the last check -- see [`crate::origin`].
 fn gate(
     state: &crate::contents::State,
+    method: &Method,
     path: &str,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
+    // A request a page on another site caused is refused before anything about
+    // this project is read: the browser sent the cookie because it was told to,
+    // not because its owner asked for anything.
+    if crate::origin::cross_site(method, headers, crate::origin::address(headers)) {
+        return Some(fail(
+            StatusCode::FORBIDDEN,
+            "cross_origin",
+            "this request came from another site and was refused",
+        ));
+    }
     // A server nobody has claimed has no account, so the check below would pass
     // everything through. The flow that claims it is the one open door, and it
     // is deliberately open, so nothing else may answer: an unconfigured server
@@ -196,7 +206,7 @@ pub async fn handle(
         );
     };
     let path = path.to_owned();
-    if let Some(refusal) = gate(&state, &path, &parts.headers) {
+    if let Some(refusal) = gate(&state, &parts.method, &path, &parts.headers) {
         return refusal;
     }
     let query = parts.uri.query().unwrap_or_default().to_owned();

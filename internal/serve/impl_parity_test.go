@@ -84,8 +84,11 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 		// write that reaches past this project. Every read is answered now, so
 		// what is left here is what writing asks of a server.
 		{http.MethodPost, "/api/v1/site/pin"},
-		{http.MethodPost, "/api/v1/plugins"},
-		{http.MethodDelete, "/api/v1/plugins/paper"},
+		// The three writes left on a package are a plugin's switch (`POST` and
+		// `DELETE` moved in S64), an attachment renamed in place, and a term
+		// renamed across every item that carries it.
+		{http.MethodGet, "/api/v1/openapi.json"},
+		{http.MethodPut, "/api/v1/contents/01J8KQ2P3R4S5T6V7W8X9YZ001/media/x.png"},
 	} {
 		t.Run(ask.method+" "+ask.path, func(t *testing.T) {
 			got := call(t, handler, ask.method, ask.path, nil)

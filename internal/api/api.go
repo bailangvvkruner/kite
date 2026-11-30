@@ -281,6 +281,21 @@ func newForward(upstream *url.URL, src SiteSource, log *slog.Logger) http.Handle
 			// The upstream is addressed at the prefix, because the routes on
 			// this side are matched without it.
 			r.SetURL(upstream)
+			// The host the caller asked for, which is what the implementation
+			// behind this proxy has to compare an `Origin` against: the standard
+			// library's cross-origin check allows a request when the host inside
+			// `Origin` is the host the request was sent to, and `r.Out.Host`
+			// below is the proxy's own. Without this the implementation would
+			// refuse every browser write the studio makes -- the ones from the
+			// studio's own page included -- or, worse, would compare against a
+			// string the page can choose.
+			//
+			// It is a header rather than the `Host` field because the request
+			// has to arrive at the proxy's address; nothing a page can set under
+			// this name survives `Rewrite`, which strips forwarding headers first.
+			if host := r.In.Host; host != "" {
+				r.Out.Header.Set("X-Forwarded-Host", host)
+			}
 			r.Out.Host = upstream.Host
 			// The reverse proxy drops X-Forwarded-Proto along with the rest of the
 			// forwarding headers, and the implementation behind it decides whether a
