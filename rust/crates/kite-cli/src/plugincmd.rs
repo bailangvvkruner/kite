@@ -145,9 +145,12 @@ pub fn run_switch(id: &str, on: bool) -> anyhow::Result<std::process::ExitCode> 
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-/// Writes `plugins.enabled`, leaving every other line of the configuration as
-/// it was.
-fn set_enabled(root: &Path, enabled: &[String]) -> anyhow::Result<()> {
+/// Adds a plugin to `plugins.enabled`, or takes it out.
+///
+/// This is the one place the list is written: the command line asks it, and so
+/// does the API's switch, so a site turned on from the studio and one turned on
+/// from a terminal write the same bytes.
+pub(crate) fn set_enabled(root: &Path, enabled: &[String]) -> anyhow::Result<()> {
     let file = root.join(kite_site::config::NAME);
     let current = std::fs::read(&file)
         .map_err(|err| anyhow::anyhow!("file store: read {}: {err}", kite_site::config::NAME))?;

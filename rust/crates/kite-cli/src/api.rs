@@ -419,6 +419,23 @@ async fn answer(
     {
         return crate::themes::remove(&state, &name).await;
     }
+    // A plugin is the same three writes, through the same store: installed as
+    // an archive, removed by id, and turned on or off -- the last of which is
+    // `plugins.enabled` changed by one, because its order is the order a build
+    // runs them in.
+    if method == Method::POST && path == "/plugins" {
+        return crate::plugins::install(&state, query, headers, body).await;
+    }
+    if method == Method::PUT
+        && let Some(id) = capture("/plugins/{id}/enabled", path)
+    {
+        return crate::plugins::switch(&state, headers, &id, body).await;
+    }
+    if method == Method::DELETE
+        && let Some(id) = capture("/plugins/{id}", path)
+    {
+        return crate::plugins::remove(&state, &id).await;
+    }
     if let Some(rest) = path.strip_prefix("/previews/") {
         let (token, within) = match rest.split_once('/') {
             Some((token, within)) => (token, Some(within)),
