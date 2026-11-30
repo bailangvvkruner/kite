@@ -173,7 +173,7 @@ pub fn named_host(raw: &str) -> Option<Vec<u8>> {
 /// The scheme is the one part of a URL that is never escaped, so it is read as
 /// letters, digits and three punctuation marks until a colon. Its case is folded,
 /// because `Parse` folds it.
-fn split_scheme<'a>(raw: &'a str) -> (String, &'a str) {
+fn split_scheme(raw: &str) -> (String, &str) {
     for (at, byte) in raw.bytes().enumerate() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' => {}
@@ -293,7 +293,7 @@ fn literal(host: &str) -> Option<Vec<u8>> {
 fn ipv6(text: &str) -> bool {
     let address = match text.split_once('%') {
         // An empty zone is refused even though the address alone would be fine.
-        Some((_, zone)) if zone.is_empty() => return false,
+        Some((_, "")) => return false,
         Some((address, _)) => address,
         None => text,
     };
