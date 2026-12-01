@@ -4918,4 +4918,99 @@ S61 学会了“顺序就是规格”（连 GitHub：问完再写，所以拒绝
 与单个附件的 `PUT`/`DELETE`。之后 CLI 的 12 条命令里最便宜的三条（`index`/`list`/`publish`）。
 **在那之前先合并三份 slug 规则**——它们今天不冲突，但一份规则写三遍就是三次会漂的机会。
 
+
+## S66（2026-12-01）：一份规则写四遍，错的是唯一没有证人的那一份
+
+> 这是 S66 的复盘。S65 的条目在上面。
+> 数字：api-cover **62/4/0**（未变）、`cargo test --workspace` **553**、`kite-cli --bins` **361**、
+> Rust **110 文件 / 55,782 行 / 539 `#[test]` + 15 `#[tokio::test]`**（属性 554，其中 1 条
+> `#[cfg(unix)]` 在 Windows 上不编译，所以跑 553 条）、release `kite.exe` **49,126,912 B**、
+> `kite-index.exe` **33,791,488 B**、`go test ./internal/serve/` **ok 514.104s**、
+> `go test ./internal/index/` **ok 11.155s（前一遍 11.441s）**。
+
+### 一句话
+
+**上一轮记下的债（三份 slug 规则）这一轮还了，而还债的手刚一伸进去就摸到第四份，且它是错的。**
+三轮以来 `kite-index write` 从没有过一条对拍——所以它能悄悄把 `ÉTÉ` 折成 `été`（Unicode 折叠），
+而 Go 只折 ASCII、写 `ÉtÉ`。补上写侧对拍之后，同一条测试又立刻抓到第二处真分歧：本侧的写完全不看 git。
+
+### 这一轮真正发生的事
+
+三件，都是"补证人"，而证人都先证明了自己比预想的更要紧。
+
+1. **四份 slug 规则合并成一份：`kite_site::term::slug`。** 上一轮记的是"三份"，实际是四份：
+   `db.rs::term_slug`、`render/site.rs::term_slug`、`kite-index/src/write.rs::term_slug`
+   与 `kite_site::term::slug`。前三份写法不同、结论相同（都只折 ASCII）；**第四份不同**
+   （`ch.to_lowercase()` 是 Unicode 折叠）。删掉三份，**19 处生产调用点**（`db.rs` 2、`url.rs` 3、
+   `settings.rs` 1、`render/site.rs` 11、`render/extras.rs` 1、`write.rs` 1）改成一个名字。
+   这不是"去重"，是**把一条规则从四个出口收到一个出口**：slug 同时是 URL 段、是 `terms.slug` 列、
+   是"分类名是不是只有空白斜杠破折号"的判断依据，三个消费者本来就该读同一个函数。
+
+2. **`kite-index write` 第一次有对拍（`internal/index/write_parity_test.go`，281 行，2 个子用例）。**
+   同一批字节写两棵树：Go `Reconcile` 写第一棵，Rust `kite-index write` 写第二棵，
+   两份 dump **逐列**比较，只把 `files.indexed_at_ns` 遮成 `i~`（那是"这一遍何时开始"，两侧本来就有权不同）。
+   两个副本的文件 mtime 被 `os.Chtimes` 钉成同一瞬间，否则 `files.mtime_ns` 这一列就会替两侧说话。
+   子用例 1（`with content`）的语料里刻意放了 `ÉTÉ`：第一遍跑就红在
+   `row … s"tags" s"ÉTÉ" s"ÉtÉ"` vs `… s"été"`——**这是本轮唯一一处"两侧对同一个项目写出了不同索引"**。
+   上一轮那种"读的对拍"（`dump_parity_test.go` 读 Go 写的库、`verify_parity_test.go` 比"谁该重读"）
+   结构上不可能发现它：它们都假设库已经是对的。
+
+3. **同一条测试的第二个子用例（`after a checkout`）抓到了 git。** 语料是"同一尺寸、同一 mtime、不同字节"的
+   两次修订——stat 永远说 `current`，只有 `git diff <prev> <head> -- content` 能说"这个文件被换过"。
+   补之前它红在两份 dump 的 `contents.revision` 列（Go 那一行是新摘要，本侧还留在旧行），补之后转绿。
+   拟合的办法是新增 `kite-index/src/git.rs`（125 行，1 条单测）：`head()`、`changed()`、`run()`
+   ——5 秒超时、stdout 由独立线程抽干（`git diff --name-only` 在上千文件时会把管道填满，
+   卡在写管道上的子进程会被自己的超时判成"没答"）、`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`、
+   任何失败都答 `None`（不是仓库、没装 git、exit 非零、超时、非 UTF-8，全算"没答"）。
+   `Writer` 侧是 `forced_by_git()`（在 stat 判定**之前**：`git` 说变了就不用看 stat）与
+   `record_git_head()`（写完整遍之后才记，所以"跑了但没 diff 成"的那一遍下次仍会重读）。
+   `meta.git_head` 因此成了 read model 的一列——**写侧对拍必须比整个 dump，包括 `meta`**。
+
+### 这一轮没做到的事（写出来，不藏）
+
+- **`verify` 仍只看 stat，不看 git。** `kite-index verify` 报的是"这个文件的 size/mtime/racy 与记忆不同"，
+  而 Go 的 `Reconcile` 还会为 `git diff` 说变了的文件强制重读一次。所以"checkout 之后 verify 说什么"
+  与"Go 会重读什么"在本侧仍不是同一个问题（§7-168）。写侧对拍覆盖了它（整棵 dump 一致），
+  但 verify 自己的那份报告没有。
+- **`forced_by_git` 的端到端证据只有 Go 那一条 subtest。** Rust 自己的测试只覆盖 `git.rs::parse()`；
+  `head`/`changed`/超时/抽干管道都没有单测，它们第一次被跑是在 `go test ./internal/index/` 里（§7-169）。
+  这不是"没写"，是"证据长在另一个仓库的一半里"——与 S64 那条 unix symlink 同一种形状。
+- **`after a checkout` 硬依赖本机 git。** 没有 git 的机器上它会**失败**而不是跳过：那棵语料的两份
+  commit 是在测试里 `git init/commit` 出来的，跳过它就等于什么都没验。这是一条有意的硬依赖，不是疏漏。
+- **"两侧删除落在同一秒 vs 落在两秒"这两种时机都仍然只是撞上的。**
+  `TestTheRustApiReadsATermsTrashAsTheGoSideDoes` 在本轮间歇红（5~10 次里红 1~2 次），
+  查下去不是实现的问题：两边各删一次，`deleted_at` 落在不同秒时两个文件就不逐字节同，
+  于是两个 revision 不同，于是**两个词的 ETag 本就该不同**。而它当时用的是 `sameTermRead`
+  （要求两个 tag 逐字符同）。改成"读一次、比形状"（新增 `termReadOnEachSide` + `sameTermAnswer`）之后
+  连跑 6 次绿，而 `sameTermRead` 的精确比较仍留在其余 7 处调用点——那里两侧文件确实逐字节同。
+  这条记成规则（D330），因为"同一个判据用在两种前提上"正是它红了一整轮的原因。
+
+### 留下的规则
+
+- **铁律 #229**：一份规则写 N 遍，漂移的只会是**没有证人的那一份**。
+  `kite_site::term::slug`、`db::term_slug`、`render::site.rs::term_slug` 三份都只折 ASCII（对的），
+  而 `kite-index::write.rs` 那份用了 `to_lowercase()`（Unicode 折叠，错的）——它能活到今天，
+  是因为读侧的两条对拍从来不跑写。**读的对拍不覆盖写**；补写侧对拍时，语料里必须有一个
+  "两侧答案会不同"的字符（这里是 `É`），否则两份 dump 会一起错（#229，D328）。
+- **铁律 #230**：一个"缓存"的相等不止是行，还有**它记住的提交**。
+  写侧对拍比的是整个 dump；`meta` 表里的 `git_head` 与 `schema_version` 一样是 read model 的一部分。
+  只比 `contents`/`terms`/`files` 的对拍会漏掉"本侧根本没记 head"这一整类分歧（#230，D329）。
+- **D328**：`kite_site::term::slug` 是唯一的词 slug 规则；三份副本删除，19 处生产调用点改用 `kite_site::term`。
+- **D329**：`kite-index` 自己跑 git（`git.rs`），`meta.git_head` 属于 read model；`git` 的任何失败
+  都等价于"没答"，因为 stat 走查仍是权威。
+- **D330**：`sameTermRead` 的精确 ETag 比较只适用于**两侧文件逐字节相同**的场合；一次各自发生的写
+  （`deleted_at` 落在不同秒）之后，比的是**标签的形状**（`sameTermAnswer`），不是它的数字。
+  把"它们必须不同"写成断言是猜时机，不是规格。
+- **D331**：`rebuild` 清 `meta.git_head` 而不是 `meta.schema_version`。Rust 的 `rebuild` 原来写的是
+  `schema_version = ""`（Go 写的是 `git_head = ""`）：那个空值会让下一遍打开数据库时判"版本不符"、
+  丢库重建，等于把一次 rebuild 变成两次。这是一个**一直存在、这轮才被写侧对拍看见**的错。
+
+### 下一轮
+
+`POST /site/pin` 与单个附件的 `PUT`/`DELETE`（三条都是"边角写"，不需要新地基）；
+`GET /openapi.json` 是运行时从路由表生成的描述（Go 侧 943 行），单独一轮。
+再之后 CLI 的 `index`（外壳已经齐了：`kite-index write` 会走查、会打印，
+缺的是 Go `kite index` 那句 `scanned N, indexed M, skipped K, removed R (took)`
+与 `N item(s) in the index`）与 `list`/`publish`。
+
 ---
