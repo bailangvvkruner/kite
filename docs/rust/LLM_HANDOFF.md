@@ -7070,13 +7070,15 @@ e2e（`KITE_BIN` 指向 Rust 二进制，`--workers=2`）：**22/22**。
      它测的是 `--impl=rust` 这套转发（Go 主机 + Rust 子进程）本身；那是要退役的机制。
      删它的正确时机是 Go 下线，与 `impl_e2e_test.go`、`--impl`、`--rust-bin` 同一次删。
      **在退役前给它挑一条新的"未移植"证人是不可能的**——因为一条都不剩了（D344）。
-175. **`cli.yml` 的 e2e 任务仍编 Go 二进制（S68，待改）**：`web/e2e/global-setup.ts` 已经
-     优先用 `KITE_BIN`（解析成绝对路径、`access` X_OK），只在没有它时才编 studio + Go 二进制。
-     `Makefile` 的 `e2e-rust` 本轮已改成纯 Rust（`rust-build` + `KITE_BIN=$(RUST_BIN)`，
-     删掉 `KITE_SERVE_IMPL`/`KITE_RUST_BIN`）。CI 那处只需把 `go build -o /tmp/kite ./cmd/kite`
-     换成 Rust 的 release 构建并保留 `KITE_BIN: /tmp/kite`。
-     障碍是 CI 要能编 Rust（`actions-rs`/`dtolnay/rust-toolchain`）与 studio 的 `dist`，
-     而本机无法验证 GitHub runner 上的结果。
+175. **浏览器套件现在只跑 Rust（S68，已改，未在 runner 上验）**：`web/e2e/global-setup.ts`
+     优先用 `KITE_BIN`（解析成绝对路径、`access` X_OK），没有它时**编 Rust 二进制**
+     （`CARGO_TARGET_DIR` 指向临时目录，所以嵌进去的正是刚编的 studio），不再编 Go。
+     `.github/workflows/ci.yml` 的 e2e 任务也换成 `dtolnay/rust-toolchain@stable` +
+     `cargo build --release -p kite-cli`，并**故意不装 Go**：套件若不再由 Rust 服务，这个任务
+     会失败而不是安静地回落。`Makefile` 的 `e2e-rust` 早已是 `rust-build` + `KITE_BIN=$(RUST_BIN)`。
+     本机验过两条：CI 那条构建命令 4m10s 出 `target/release/kite.exe`；不设 `KITE_BIN` 时
+     fallback 自己编出二进制后 `session.spec.ts` 绿（1 passed）。**没验的是 GitHub runner 上的
+     结果**（Rust 工具链、Chromium、studio 的 `dist` 三样都依赖 runner 环境）。
 176. **GPS 剥离仍是最大的"非 CLI"缺口（S68，未搬）**：`internal/render/img` 共 1,605 行
      （`location.go` 941、`process.go` 283、`processor.go` 244、`recipe.go` 137），
      覆盖 JPEG APP1 EXIF/XMP、PNG `eXIf`/`tEXt`/`zTXt`/`iTXt`、WebP、HEIF/AVIF。
@@ -7085,4 +7087,5 @@ e2e（`KITE_BIN` 指向 Rust 二进制，`--workers=2`）：**22/22**。
 177. **`-j` 里 `Meta` 的空列等于 `null` 还是 `{}`（S68，已按实测对上，但没有穷举）**：
      `of("{}")`、`of("")`、`of("null")` 三种空列在本轮只对拍过前两种（front matter 总是对象）。
      若某个条目写了 `meta: null`，Go 的列里会出现什么，没有实测。
+
 
