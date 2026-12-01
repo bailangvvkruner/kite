@@ -13,13 +13,15 @@ use std::path::Path;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart};
 use axum::http::{HeaderMap, Request, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 use kite_site::bundle;
 use kite_site::paths;
+use kite_site::scan::BUNDLE_INDEX;
 
 use crate::api;
 use crate::contents::{self, State};
+use crate::project::Project;
 use crate::wire;
 
 /// How large one uploaded file may be, in bytes.
@@ -116,6 +118,250 @@ pub async fn upload_site(state: &State, headers: &HeaderMap, body: Body) -> Resp
         return refusal;
     }
     store(state, headers, None, body).await
+}
+
+/// A new version of a file an item already keeps, put where the old one is so
+/// that every link to it still reaches it.
+///
+/// The name is the file's path within the bundle, so a replacement in a folder
+/// stays in that folder, and the uploaded file is asked for nothing but its
+/// bytes: what the client called the new version is not where it goes. That is
+/// also why the name has to be one the item already keeps: a replacement that
+/// could add a file would be an upload under another name, with links to a URL
+/// the studio never drew.
+pub async fn replace(
+    state: &State,
+    headers: &HeaderMap,
+    id: &str,
+    name: &str,
+    body: Body,
+) -> Response {
+    if let Some(refusal) = read_only(state) {
+        return refusal;
+    }
+    let owner = match contents::row_of(state, id).await {
+        Ok(row) => row,
+        Err(refusal) => return *refusal,
+    };
+    let project = state.project().await;
+    let dir = bundle_of(&project, &owner);
+    // The file has to be there before its bytes are read: a replacement that
+    // stored a file and then refused would answer 404 over a bundle it had
+    // just changed. A single file item keeps nothing of its own, and lists
+    // nothing.
+    let files = match dir.is_empty() {
+        true => Vec::new(),
+        false => match bundle::files(&project.root, &dir) {
+            Ok(files) => files,
+            Err(err) => return contents::internal(err.into()),
+        },
+    };
+    let Some(old) = files.into_iter().find(|file| file.name == name) else {
+        return api::fail(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("this item keeps no file called {name}"),
+        );
+    };
+
+    let got = match receive(headers, body).await {
+        Ok(got) => got,
+        Err(refusal) => return *refusal,
+    };
+    // The name stays, and with it what a browser takes the file for.
+    if !same_kind(&got.name, name) {
+        return api::fail_field(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request",
+            "file",
+            &format!(
+                "a file is replaced by one of its own kind: {}",
+                bundle::extension(name)
+            ),
+        );
+    }
+
+    let target = format!("{dir}/{name}");
+    if let Err(err) = crate::settings::write_atomically(&project.root, &target, &got.data) {
+        return contents::internal(err.into());
+    }
+
+    // The file keeps its place, so the answer is the listing's own description
+    // of it with the size the new bytes have.
+    let mut media = wire::Media {
+        name: name.to_owned(),
+        path: old.path,
+        url: String::new(),
+        link: name.to_owned(),
+        size: got.data.len() as u64,
+        media_type: bundle::type_of(name),
+        location_removed: got.located,
+    };
+    let page = project
+        .resolver
+        .for_item(&owner.kind, &owner.slug, &owner.locale);
+    media.url = join(&page, name);
+    match api::succeed_with(StatusCode::OK, &media) {
+        Ok(response) => response,
+        Err(err) => contents::internal(err.into()),
+    }
+}
+
+/// A file taken out of an item's bundle, named by its path within it.
+///
+/// A file that is not there is not an error: the caller asked for it to be gone,
+/// and it is.
+pub async fn remove(state: &State, id: &str, name: &str) -> Response {
+    if let Some(refusal) = read_only(state) {
+        return refusal;
+    }
+    // The item is the first question, because a name says nothing about an item
+    // nobody has. It is the store that is asked here, as Go's delete asks the
+    // store rather than the reader: the sentence a missing owner is given names
+    // it as one.
+    let owner = match owner_of(state, id).await {
+        Ok(row) => row,
+        Err(refusal) => return *refusal,
+    };
+    let project = state.project().await;
+    let dir = bundle_of(&project, &owner);
+    // Nothing is kept beside a single file item, so nothing is removed from one:
+    // what is dropped on it goes among the site's own files, and a delete here
+    // names a bundle it does not have.
+    if dir.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let target = match within(&project.root, &dir, name) {
+        Ok(target) => target,
+        Err(refusal) => return *refusal,
+    };
+    // A file that is already gone is the same as one just removed. Anything
+    // else is the store refusing, which is what it says.
+    match std::fs::remove_file(project.root.join(&target)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return contents::internal(anyhow::anyhow!("file store: remove {target}: {err}"));
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The item a delete names, answered as the store answers one: an id it does
+/// not know is missing as a media owner rather than as an item.
+///
+/// A replacement asks the reader instead, and says `content: not found: <id>`;
+/// the two sentences are Go's on either side, so both are kept.
+async fn owner_of(state: &State, id: &str) -> Result<crate::db::Row, Box<Response>> {
+    match state.index.get(id).await {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(Box::new(api::fail(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("content: not found: media owner {id}"),
+        ))),
+        Err(err) => Err(Box::new(contents::internal(err))),
+    }
+}
+
+/// The directory an item's own files live in, which is empty for an item kept
+/// as a single file or of a kind the project no longer declares.
+fn bundle_of(project: &Project, owner: &crate::db::Row) -> String {
+    project
+        .kinds
+        .iter()
+        .find(|kind| kind.kind == owner.kind)
+        .and_then(|kind| paths::media_dir(kind, &owner.locator))
+        .unwrap_or_default()
+}
+
+/// Where a file named by its path within a bundle lies, as Go's `bundleFile`
+/// decides it: a slash separated path that stays inside the bundle, passes
+/// through no hidden folder and no folder another item keeps its bundle in, and
+/// names no source.
+fn within(root: &Path, dir: &str, name: &str) -> Result<String, Box<Response>> {
+    let clean = clean_path(&name.replace('\\', "/"));
+    let invalid = || {
+        Box::new(api::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!("content: invalid: media name {name:?}"),
+        ))
+    };
+    // What Go's `fs.ValidPath` refuses, after `path.Clean` has been through it:
+    // a rooted path, the root itself, and one that climbs out of where it starts.
+    // A `.` element and a doubled slash clean away, so they arrive as a path that
+    // is fine.
+    if !valid(&clean) || paths::is_markdown(&clean) {
+        return Err(invalid());
+    }
+    let parts: Vec<&str> = clean.split('/').collect();
+    for (at, part) in parts.iter().enumerate() {
+        if part.starts_with('.') {
+            return Err(invalid());
+        }
+        if at < parts.len() - 1 {
+            // A folder holding another item's source is another item's bundle,
+            // and its files are that item's own.
+            let folder = format!("{dir}/{}", parts[..=at].join("/"));
+            if root.join(&folder).join(BUNDLE_INDEX).is_file() {
+                return Err(Box::new(api::fail(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &format!("content: invalid: {folder} is another item's bundle"),
+                )));
+            }
+        }
+    }
+    Ok(format!("{dir}/{clean}"))
+}
+
+/// Whether a cleaned path is one a file system may be asked for, as Go's
+/// `fs.ValidPath` decides it.
+fn valid(path: &str) -> bool {
+    path != "." && path != "/" && path != ".." && !path.starts_with('/') && !path.starts_with("../")
+}
+
+/// A path cleaned the way Go's `path.Clean` cleans one.
+///
+/// A name that arrives from a client is not a name taken from a walk, so it may
+/// hold `.` segments, doubled slashes and `..`: what they are removed for is to
+/// find out where the path really leads before anything is done about it.
+fn clean_path(path: &str) -> String {
+    let rooted = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    match (rooted, parts.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (true, false) => format!("/{}", parts.join("/")),
+        (false, true) => ".".to_owned(),
+        (false, false) => parts.join("/"),
+    }
+}
+
+/// Whether two names are of one kind of file, as `photo.jpg` and `photo.jpeg`
+/// are.
+///
+/// The extensions are folded first, because a picture renamed with a capital is
+/// the same kind of picture. Two extensions that differ are still one kind when
+/// a browser calls them one type, which is how a `.jpg` may be replaced by a
+/// `.jpeg`; an extension nobody knows a type for is only its own kind.
+fn same_kind(a: &str, b: &str) -> bool {
+    let x = bundle::extension(a).to_lowercase();
+    let y = bundle::extension(b).to_lowercase();
+    if x == y {
+        return true;
+    }
+    let known = bundle::type_of(&x);
+    !known.is_empty() && known == bundle::type_of(&y)
 }
 
 /// The one refusal every write starts with, said the same way by each of them.

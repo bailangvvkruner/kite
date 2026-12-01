@@ -32,7 +32,7 @@ use serde::Serialize;
 pub const PREFIX: &str = "/api/v1";
 
 /// The API's routes, as (method, path).
-const ROUTES: &[(&str, &str)] = &[
+pub(crate) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/openapi.json"),
     ("GET", "/setup"),
     ("POST", "/setup"),
@@ -280,6 +280,11 @@ async fn answer(
 
     // Ported routes, one at a time. The entry in the table above stays either
     // way: it is the API's surface, not this implementation's progress.
+    if method == Method::GET && path == "/openapi.json" {
+        // The description of the API, which is generated on the Go side from
+        // the types that answer it and served here as it comes.
+        return crate::openapi::get().await;
+    }
     if method == Method::GET {
         if path == "/setup" {
             return crate::setup::get(&state).await;
@@ -627,6 +632,19 @@ async fn answer(
     if method == Method::POST && path == "/media" {
         return crate::media::upload_site(&state, headers, body).await;
     }
+    // A file the item already keeps, replaced where it is. The name is its path
+    // within the bundle, so it arrives escaped into one segment and is decoded
+    // before it is compared with anything.
+    if let Some((id, name)) = media_of(path) {
+        if method == Method::PUT {
+            return crate::media::replace(&state, headers, &id, &name, body).await;
+        }
+        // And a file taken out of it, named the same way. A delete carries no
+        // body, so what the request holds is dropped rather than read.
+        if method == Method::DELETE {
+            return crate::media::remove(&state, &id, &name).await;
+        }
+    }
 
     // Ported, or not. Until one is, the honest answer is that this
     // implementation does not answer it, rather than an empty success.
@@ -700,6 +718,21 @@ fn capture(pattern: &str, path: &str) -> Option<String> {
             _ => return None,
         }
     }
+}
+
+/// An item and the path of one of its files, read out of a media route.
+///
+/// The file's name is one path segment holding its own slashes escaped, and the
+/// id is another, so both are decoded before anyone compares them.
+fn media_of(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/contents/")?;
+    let (id, name) = rest.split_once("/media/")?;
+    // A deeper path is not a file's name: the name arrives escaped into one
+    // segment, so a slash here means a route this side has not ported.
+    if id.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((decode(id)?, decode(name)?))
 }
 
 /// A percent-encoded path segment as the characters it stands for.

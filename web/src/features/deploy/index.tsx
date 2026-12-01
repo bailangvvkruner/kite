@@ -86,15 +86,18 @@ export function Deploy() {
               <Skeleton className="h-40 w-full rounded-xl" />
             ) : method === "export" ? (
               <ExportCard />
-            ) : inGit ? (
-              <>
-                <DeliveryCard />
-                <GitHubCard />
-              </>
             ) : (
+              // Laid out from the answer rather than around it. The delivery
+              // state is the only thing that decides whether the GitHub card
+              // has a publish card beside it, and it arrives a moment after the
+              // page does: a tree chosen before it landed would be rebuilt after
+              // it, which remounts the card and throws away what connecting it
+              // had just said. Waiting for the answer costs one skeleton, and
+              // the cards keep what they hold.
               <>
-                <GitHubCard />
-                <ManualCard />
+                {inGit && <DeliveryCard key="delivery" />}
+                <GitHubCard key="github" />
+                {!inGit && <ManualCard key="manual" />}
               </>
             )}
           </div>

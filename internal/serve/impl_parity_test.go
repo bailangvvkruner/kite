@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kite-plus/kite/internal/api"
 	"github.com/kite-plus/kite/internal/auth"
 	"github.com/kite-plus/kite/internal/serve"
 )
@@ -82,34 +83,63 @@ func TestTheRustApiChangesNothingButWhoAnswers(t *testing.T) {
 // It is a 501 rather than a 404 so that the studio can tell "this server is
 // unfinished" from "your URL is wrong", and so that a half-finished migration
 // is never mistaken for a working one.
-func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
+//
+// It was a list of routes and is now a check that there is nothing left to list:
+// every route in the table is answered, so a 501 anywhere is a route this side
+// has a name for and no handler behind. The reads are asked for real, which is
+// what proves it rather than a list that could fall behind; the writes have
+// tests of their own, since asking every one of them would change the project
+// they were asked about.
+func TestTheRustApiAnswersEveryRouteItHasANameFor(t *testing.T) {
 	root := newProject(t, 1)
-	rust := rustImpl(t, root)
-	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
+	rust := rustImplWriting(t, root, true)
+	handler := newServer(t, root, serve.Options{
+		Admin: true, Write: true, APIUpstream: rust,
+	}).Handler()
 
-	for _, ask := range []struct{ method, path string }{
-		// One for each shape of "not there yet": a route that is a surface rather
-		// than a document, and a write that reaches past this project. Every
-		// read is answered now, and so is the pin, so what is left here is what
-		// writing asks of a server.
-		{http.MethodGet, "/api/v1/openapi.json"},
-		// The two writes left are an attachment renamed in place and one taken
-		// away. The plugin switch, the three routes on a term and the pin moved in
-		// S65 and S67.
-		{http.MethodPut, "/api/v1/contents/01J8KQ2P3R4S5T6V7W8X9YZ001/media/x.png"},
-	} {
-		t.Run(ask.method+" "+ask.path, func(t *testing.T) {
-			got := call(t, handler, ask.method, ask.path, nil)
+	// A route's parameters are filled with values a project that has none of
+	// them still answers about: an id nobody has is a 404, and a theme nobody
+	// installed is one too. What is being asked is whether the handler is
+	// there, not whether the thing named exists.
+	filled := strings.NewReplacer(
+		"{id}", "01J8KQ2P3R4S5T6V7W8X9YZQ99",
+		"{name}", "a.png",
+		"{taxonomy}", "tags",
+		"{term}", "Go",
+		"{token}", "t",
+		"{*path}", "index.html",
+		"{kind}", "theme",
+		"{...}", "",
+	).Replace
 
-			if got.Code != http.StatusNotImplemented {
-				t.Fatalf("status: want %d, got %d", http.StatusNotImplemented, got.Code)
-			}
-			want := `{"error":{"code":"internal","message":"not ported yet: ` +
-				ask.method + " " + ask.path + `"}}` + "\n"
-			if body := got.Body.String(); body != want {
-				t.Fatalf("body\n  want: %s\n  got:  %s", want, body)
-			}
-		})
+	asked := 0
+	srv := api.New(api.Options{Site: func() api.View { return api.View{} }})
+	for _, route := range srv.Routes() {
+		method, path, ok := strings.Cut(route, " ")
+		if !ok || method != http.MethodGet {
+			continue
+		}
+		if path == api.OpenAPIPath {
+			continue // the document itself, asked about below
+		}
+		// A route names its parameters with braces; the filler above is what
+		// makes it an address.
+		target := api.Prefix + filled(path)
+		got := call(t, handler, method, target, nil)
+		asked++
+		if got.Code == http.StatusNotImplemented {
+			t.Fatalf("%s is answered with %d: %s", route, got.Code, got.Body)
+		}
+	}
+	if asked == 0 {
+		t.Fatal("the table names no route to ask")
+	}
+
+	// And the document, which is the one answer built from the table rather
+	// than written by hand.
+	got := call(t, handler, http.MethodGet, api.Prefix+api.OpenAPIPath, nil)
+	if got.Code != http.StatusOK {
+		t.Fatalf("the description: %d %s", got.Code, got.Body)
 	}
 }
 

@@ -91,6 +91,7 @@ mod update;
 mod url;
 // Where a state-changing request came from, which is the half of the door a
 // session cannot answer: a cookie travels with a request whoever caused it.
+mod openapi;
 mod origin;
 mod version;
 mod web;
