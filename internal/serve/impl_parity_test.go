@@ -88,14 +88,14 @@ func TestTheRustApiSaysWhichRequestItCannotAnswerYet(t *testing.T) {
 	handler := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
 	for _, ask := range []struct{ method, path string }{
-		// One for each shape of "not there yet": a write with an answer of its
-		// own to make, a route that is a surface rather than a document, and a
-		// write that reaches past this project. Every read is answered now, so
-		// what is left here is what writing asks of a server.
-		{http.MethodPost, "/api/v1/site/pin"},
-		// The two writes left are an attachment renamed in place and one taken
-		// away. The plugin switch and the three routes on a term moved in S65.
+		// One for each shape of "not there yet": a route that is a surface rather
+		// than a document, and a write that reaches past this project. Every
+		// read is answered now, and so is the pin, so what is left here is what
+		// writing asks of a server.
 		{http.MethodGet, "/api/v1/openapi.json"},
+		// The two writes left are an attachment renamed in place and one taken
+		// away. The plugin switch, the three routes on a term and the pin moved in
+		// S65 and S67.
 		{http.MethodPut, "/api/v1/contents/01J8KQ2P3R4S5T6V7W8X9YZ001/media/x.png"},
 	} {
 		t.Run(ask.method+" "+ask.path, func(t *testing.T) {

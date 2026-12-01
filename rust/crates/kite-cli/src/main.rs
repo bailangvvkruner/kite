@@ -47,6 +47,8 @@ mod export;
 mod multipart;
 // A plugin's descriptor, read for what a running studio has to know.
 mod packcmd;
+// `POST /api/v1/site/pin`, and the release it records.
+mod pin;
 // What a theme or a plugin says about itself in other languages, which is not
 // the same set of files as the words its pages are drawn with.
 mod packs;

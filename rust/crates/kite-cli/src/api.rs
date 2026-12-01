@@ -498,6 +498,11 @@ async fn answer(
         return crate::publish::push(&state, body).await;
     }
 
+    // The release the site builds with: a write that asks another computer
+    // for one file, and records what it answered in `kite.lock`.
+    if method == Method::POST && path == "/site/pin" {
+        return crate::pin::post(&state).await;
+    }
     if method == Method::POST && path == "/setup" {
         // Claiming the server: the only write that answers to a caller nobody
         // has ever checked, because there is nothing yet to check them against.
