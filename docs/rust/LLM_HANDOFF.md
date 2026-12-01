@@ -5870,6 +5870,138 @@ cargo build -p kite-cli --release     # 4m 14s
 - **"`kite.lock` 读不出来就 500"没有对拍**（§7-171）：句子逐字对上（`file store: …; fix the file, or delete it…`），
   但没有任何一条测试比过"锁坏了"这条路上的两侧答案。
 - **`/site/pin` 的 CLI 面没做**：Go 的 `kite wrapper` 也钉 release 并写脚本，本轮只搬了 API 那一半。
+### 5.63 S68：最后两条写、会描述自己的那份文档，与命令行上的两条索引命令
+
+这一轮的形状与前几轮不同：**没有"下一片路由"了**。`api-cover.ps1` 的第三列第一次全是 0：
+
+```
+answered by rust: 66, not ported: 0, answered-but-differs: 0
+```
+
+所以这一轮的工作分成四块，只有一块是"搬路由"。
+
+#### 一、附件的两条写：一句问读者，一句问存储
+
+`PUT|DELETE /api/v1/contents/{id}/media/{name}`（`media.rs` 的 `replace`/`remove`，
+`api.rs` 的 `media_of` 派发）。两侧的 404 句子不同，而这不只是措辞（D337）：
+
+- 替换先问**读者**：`content: not found: {id}`（索引里没有这一条）。
+- 删除先问**存储**：`content: not found: media owner {id}`（文件树上没有这一条的目录）。
+
+替换是**一次查找**，不是一次选择：名字必须已在包的清单里，否则 404
+`this item keeps no file called {name}`；上传的名字只贡献字节与一句 `same_kind`
+（小写扩展名相等，或 `bundle::type_of` 的 mime 相等），所以 `.jpeg` 能替换 `.jpg`（D338）。
+删除的路径校验照抄 Go 的 `bundleFile`（`clean_path` + `ValidPath` 的拒绝 + `index.md` +
+点开头 + `.DS_Store` → 400 `content: invalid: …`），且是幂等的（`remove_file` 宽容
+`NotFound`，204 就是"现在没有这个文件"，D339）。
+
+对拍：`internal/serve/media_write_parity_test.go`（432 行，5 条测试，**ok 15.605s**）；
+探针 `D:\aaa\tmp\media-probe.ps1` 两支二进制各 31 行、0 处不同。
+
+#### 二、那份文档：抄它的输出，不抄它的生成器
+
+`GET /api/v1/openapi.json` 在 Go 那边是 943 行生成器现算的。抄 943 行等于把一份规则写两遍
+（铁律 #229 的病），所以抄的是**它的输出**：`rust/crates/kite-cli/assets/openapi.json`，
+90,656 字节、一行 JSON、末尾一个 LF，唯一随版本变化的一处换成 `@VERSION@`，服务时用
+`kite_core::VERSION` 填回去（`openapi.rs`）。
+
+两条断言：`TestTheRustApiDescribesItselfAsTheGoSideDoes`（两个真二进制的响应体与头逐字节比）
+与 `TestTheOpenAPIAssetIsTheDocumentTheGoSideGenerates`（资产与当前生成器按解码 JSON 比，
+版本按 `dev`）——后一条是把资产钉在生成器上的带子：生成器一改它就红。
+
+同时 `impl_parity_test.go` 那张 501 清单**空了**，于是换成
+`TestTheRustApiAnswersEveryRouteItHasANameFor`：遍历路由表、把 `{id}` 填上实打、
+要求无一 501。**一张会变短的清单与一条会自己走一遍的断言不是同一种证据**。
+
+#### 三、e2e 抓到一个对拍永远抓不到的 bug
+
+这一轮最早红的是 e2e，且只在 Rust 二进制上红（10 条里 7 条）。查下去不是实现差异：
+`web/src/features/deploy/index.tsx` 把 `GitHubCard` 画在两条由 `/api/v1/publish` 的答案
+选择的树里，`/publish` 比一次 GitHub 连接的 `done` 步骤晚到时，React 重挂载这张卡、抹掉步骤清单。
+
+量出来的数：`/api/v1/publish` Go **798–855 ms**、Rust **586–632 ms**；Rust 快的那 70 ms
+缩短了窗口。修法**与实现无关**：`delivery` 一到就画一棵固定的树（已随 `0266148` 提交）。
+
+`--workers=4` 在两台机器上都零星红，`--workers=2` 是确定性绿：全套 **22/22**；
+`github.spec.ts` 在 Rust 与 Go 上各 **10/10**。
+
+#### 四、命令行：`index` 与 `list`（三条只有真跑才会发现的规则）
+
+Go 的 `internal/cli/index_cmd.go` 133 行；Rust 现在是
+`rust/crates/kite-cli/src/indexcmd.rs`（396 行）+ `meta.rs`（262 行，数字的写法）。
+
+1. **`list -j` 不是 API 的形状。** Go 直接序列化内部 `content.Page[content.Summary]`：
+   键是 `Items`/`NextCursor`/`HasMore`，每条从 `ID` 到 `ModifiedAt` **字段全在**
+   （空 `Taxonomies` → `null`，零时间 → `0001-01-01T00:00:00Z`）。Rust 第一版抄的是 API
+   形状，**85 行里错 84 行**（铁律 #234、D340）。
+2. **`index -j` 的 `took` 是 `Duration.Round` 的字符串**：四舍五入到 0.1 ms
+   （`(ns + 50_000) / 100_000`），`50µs → "100µs"`。按截断写，单测当场红（铁律 #235）。
+3. **`Meta` 里的数字要按 `encoding/json` 写**（D341）：`8.0 → 8`、`1e20 →
+   100000000000000000000`、`1e-7 → 1e-7`。`serde_json::Number` 做不到，于是打开
+   `arbitrary_precision`（让 `Number` 保住读到的原文），float 的文本交给
+   `meta::go_float` 自己算；6 条用例各是一个实测的 `json.Marshal` 输出。
+4. **一条本轮才知道是契约的规则**（D342）：cursor 的值个数 ≠ sort key 个数时，Go 拒答
+   `content: unsupported query: cursor does not match the sort order`；Rust 的
+   `cursor_clause` 原来返回 `None`（静默答第一页）。对拍抓出来的。
+
+对拍 `internal/cli/index_list_parity_test.go`（413 行，2 条测试，**ok 14.36s**）：
+- `TestTheRustCommandWritesTheIndexTheGoOneWrites`（10.55s）：两个项目副本各跑一遍 `index`，
+  比日志（遮 `(took)`）+ 索引库两张表（`contents` 全列与 `terms` 的四个列，直连 SQL，
+  因为 `dumpIndex` 在 `package index_test` 里不可导入）。
+- `TestTheRustListSaysWhatTheGoListSaysOfEachItem`（3.46s）：一份 Go 建的索引、两支二进制
+  各读一遍，比 `list`/`-j`/`--kind page`/`--limit 1`/`--tag beta`。
+
+探针：`s68-cli-cmp.ps1` 七条命令里 6 条 `same`，只有 `index -j` 差 `took`；
+`s68-cli-script.ps1` 143 行 / 143 行，差异只剩两个时长、两个二进制名前缀、PowerShell 的
+`+ CategoryInfo` 续行、以及 malformed cursor 里解码器自己的措辞（D343）。
+
+#### 五、量出来的数字
+
+| | S67 | S68 |
+|---|---|---|
+| api-cover 作答 / 未搬 / 差异 | 63 / 3 / 0 | **66 / 0 / 0** |
+| `cargo test --workspace` | 557 | **566**（374 + 3 + 2 + 29 + 156 + 2） |
+| `kite-cli --bins` | 365 | **374** |
+| Rust 文件 / 行 / 测试属性 | 111 / 56,098 / 543+15 | **114 / 57,192 / 551+16** |
+| Go 测试文件 / 行 / `func Test` | 131 / 39,473 / 857 | **134 / 40,487 / 866** |
+| release `kite.exe` | 49,131,008 | **49,519,104** |
+| `go test ./internal/serve/ -run TestTheRustApi` | ok 520.492s | **ok 467.011s** |
+| `go test ./internal/cli/`（含两条新对拍） | 无对拍 | **ok 14.36s** |
+| clippy / fmt | 干净 | 干净 |
+
+#### 六、没做到的
+
+- **`TestTheRustApiIsServedByAChildProcess` 现在红**：它拿 `/api/v1/site/pin` 当"尚未移植"的
+  见证，而 S67 已搬完。它测的是 `--impl=rust` 这套转发机制本身，那正是要退役的东西——
+  等 Go 下线时整个 `impl_e2e_test.go` 一起消失，**不在此之前给它换一根新的梁**（D344）。
+- **CLI 还有 10 条**：`apps`、`auth`、`completion`、`github`、`help`、`import`、`openapi`、
+  `ping`、`publish`、`wrapper`。
+- **GPS 剥离仍未搬**（`internal/render/img`：941+283+244+137 行，五种容器）。
+- `.github/workflows/ci.yml` 的 e2e 任务仍编 Go 二进制；`Makefile` 的 `e2e-rust` 已改成纯 Rust
+  （`rust-build` + `KITE_BIN=$(RUST_BIN)`），CI 那一处待改。
+
+#### 七、验证
+
+```
+cd D:\aaa\git\github\kite\rust; $env:CARGO_TARGET_DIR='D:\aaa\tmp\s68-rust'
+cargo test --workspace          # 566
+cargo clippy --workspace --all-targets -- -D warnings   # 干净
+cargo fmt --check                                        # 干净
+cargo build -p kite-cli --release
+
+cd D:\aaa\git\github\kite
+$env:KITE_GO_BIN='D:\aaa\tmp\kite-go-s68b.exe'
+$env:KITE_RUST_BIN='D:\aaa\tmp\s68-rust\release\kite.exe'
+go test ./internal/cli/ -run 'TestTheRustCommandWritesTheIndexTheGoOneWrites|TestTheRustListSaysWhatTheGoListSaysOfEachItem'
+go test ./internal/serve/ -run TestTheRustApi        # ok 467.011s
+
+powershell -File D:\aaa\tmp\api-cover.ps1           # 66 / 0 / 0
+```
+
+e2e（`KITE_BIN` 指向 Rust 二进制，`--workers=2`）：**22/22**。
+
+---
+
 
 ---
 
@@ -6210,6 +6342,14 @@ cargo build -p kite-cli --release     # 4m 14s
 | D334 | 12-01 | **钉子的写不复用 `package::write_lock`** | 后者是 private 且会“空则删文件”；一个钉子永远非空（`kite:` 这一个键就在），所以两个写法的产物逐字节相同。这不是“懒得复用”，是“复用会多一条不可能走到的分支”。取摘要那次读取则必须照抄 Go 的两处边界：`take(1<<20)` 是截断不是拒绝，搜索在字节上而不是重新解码的文本上 |
 | D335 | 12-01 | **答复是刚写下文件读回来的 `KiteRelease`，不是那个 pin** | 与 `/site` 的答复同一个投影（`KiteRelease::of`），所以 studio 不必再发一次请求就能重画面板；而“写完之后立即读回”也让这条路由顺手验了自己的写（对比 D323 的词条投影：同一个道理，同一把尺子） |
 | D336 | 12-01 | **需要一段网络的测试：先问二进制，再定地址，最后起子进程** | `serve.StartImplOn` 不传 `Env`，子进程继承**启动那一刻**的环境；而 `KITE_DOWNLOAD_URL` 要按 release 拼。第一版把这顺序写反了还加了一条“补救断言”——删掉它测试仍然绿，这就是该删的理由（铁律 #231、§5.62） |
+| D337 | 12-01 | **一个端点问"A 还是 B"不是风格：它报告的是哪件事** | 替换单个附件先问读者（`content: not found: {id}`），删除先问存储（`content: not found: media owner {id}`）。两个句子都照抄，因为作者要做的下一步不同；把它们统一成一句会让一条路由报告另一条对象的状态（铁律 #233） |
+| D338 | 12-01 | **替换是一次查找，不是一次选择** | 名字必须已在包的清单里，否则 404 `this item keeps no file called {name}`；上传的名字只贡献字节与 `same_kind`（小写扩展名相等**或** mime 相等），所以 `.jpeg` 能替换 `.jpg`。允许"改名替换"等于让一个 PUT 变成 POST，而它的地址里没有新名字 |
+| D339 | 12-01 | **删除是幂等的，于是 204 的意思是"现在没有这个文件"** | `remove_file` 宽容 `NotFound`，与 Go 的 `os.Remove` 后忽略不存在同规则；第二次 DELETE 不报 404——那个 204 描述的是**删除之后的状态**，不是"这次删除做了事" |
+| D340 | 12-01 | **`kite list -j` 的键是那个命令的协议，不是格式化偏好** | Go 的 CLI 序列化内部 `content.Page[content.Summary]`：`Items`/`NextCursor`/`HasMore`，每条 `ID`…`ModifiedAt` 字段全在，空 map → `null`，零时间 → `0001-01-01T00:00:00Z`。与 API 的 `omitempty` 是两套约定；把 API 形状当命令行形状，对拍 85 行里错 84 行（铁律 #234、§5.63） |
+| D341 | 12-01 | **数字的文本需要另一个序列化器** | Go 把 `float64` 写成 `8`/`1e20`=`100000000000000000000`/`1e-7`；`serde_json::Number` 保不住（`1e20` 读回来变 `1e+20`）。办法是打开 `arbitrary_precision` 让 `Number` 留住原文，再由 `meta::go_float` 按 Go 的分界（`1e-4 ≤ |x| < 1e21` 用十进制，否则指数带符号）算出文本（铁律 #235） |
+| D342 | 12-01 | **cursor 的值个数与 sort key 个数不等时必须拒答** | Go 答 `content: unsupported query: cursor does not match the sort order`。Rust 的 `cursor_clause` 原来返回 `None`，于是它安静地答了第一页——**一个"多安静"的差别，只要它改变答案就是契约**（§5.63） |
+| D343 | 12-01 | **malformed cursor 的内层措辞是实现自己的** | 对拍只比 exit code（=1）与前缀 `kite: content: malformed cursor: `，解码器自己的那句话不抄。这与"键是契约、值是噪声"同一条规则（D4）：能被脚本读的是前缀与退出码，不是语言内部的诊断文本 |
+| D344 | 12-01 | **不给要拆的架子换梁** | `TestTheRustApiIsServedByAChildProcess` 的"尚未移植"见证已经被搬完，它现在断言一个不存在的事实。修它的两条路：换一条新的 501 见证（但没有 501 了），或删掉那个文件（但它测的 `--impl=rust` 还没退役）。**取第三条：让它红着、写进文档**——它红的原因正是它该消失的时刻（§7-174） |
 
 ---
 
@@ -6924,3 +7064,25 @@ cargo build -p kite-cli --release     # 4m 14s
 173. **`Answer::Other` 的三种成因在日志里分不开（S67）**：500、清单里没有本 release 的归档、网络断
      都归到同一个 `checksums:false`，答案上这是对的（Go 也一样），但排查时看不出是哪一种。
      要不要在日志里分开记，等真有人问起再说。
+
+174. **`TestTheRustApiIsServedByAChildProcess` 红着（S68，已知，等退役）**：它拿
+     `/api/v1/site/pin` 当"尚未移植"的见证，S67 搬完了，于是它断言一件勾选过的事实。
+     它测的是 `--impl=rust` 这套转发（Go 主机 + Rust 子进程）本身；那是要退役的机制。
+     删它的正确时机是 Go 下线，与 `impl_e2e_test.go`、`--impl`、`--rust-bin` 同一次删。
+     **在退役前给它挑一条新的"未移植"证人是不可能的**——因为一条都不剩了（D344）。
+175. **`cli.yml` 的 e2e 任务仍编 Go 二进制（S68，待改）**：`web/e2e/global-setup.ts` 已经
+     优先用 `KITE_BIN`（解析成绝对路径、`access` X_OK），只在没有它时才编 studio + Go 二进制。
+     `Makefile` 的 `e2e-rust` 本轮已改成纯 Rust（`rust-build` + `KITE_BIN=$(RUST_BIN)`，
+     删掉 `KITE_SERVE_IMPL`/`KITE_RUST_BIN`）。CI 那处只需把 `go build -o /tmp/kite ./cmd/kite`
+     换成 Rust 的 release 构建并保留 `KITE_BIN: /tmp/kite`。
+     障碍是 CI 要能编 Rust（`actions-rs`/`dtolnay/rust-toolchain`）与 studio 的 `dist`，
+     而本机无法验证 GitHub runner 上的结果。
+176. **GPS 剥离仍是最大的"非 CLI"缺口（S68，未搬）**：`internal/render/img` 共 1,605 行
+     （`location.go` 941、`process.go` 283、`processor.go` 244、`recipe.go` 137），
+     覆盖 JPEG APP1 EXIF/XMP、PNG `eXIf`/`tEXt`/`zTXt`/`iTXt`、WebP、HEIF/AVIF。
+     它是"上传的图片里带着拍摄地"的唯一一道门；两边测试 504/311 行。
+     这是 Phase B 的隐私面，不是"少一条命令"。
+177. **`-j` 里 `Meta` 的空列等于 `null` 还是 `{}`（S68，已按实测对上，但没有穷举）**：
+     `of("{}")`、`of("")`、`of("null")` 三种空列在本轮只对拍过前两种（front matter 总是对象）。
+     若某个条目写了 `meta: null`，Go 的列里会出现什么，没有实测。
+

@@ -1,21 +1,29 @@
 # 纯 Rust 与 Go：对齐状态
 
-日期 2026-12-01。分支 `rust`，HEAD `8f1f9cc`（S67，已提交）。
-Go 二进制 `D:\aaa\tmp\kite-go.exe`，Rust `rust\target\release\kite.exe`。
+日期 2026-12-01。分支 `rust`，HEAD `0266148`（S68，已提交），本轮改动未提交。
+Go 二进制 `D:\aaa\tmp\kite-go-s68b.exe`，Rust `D:\aaa\tmp\s68-rust\release\kite.exe`。
 
-所有数字都是本轮（S67）跑出来的，不是估的。每条都注明了怎么跑、跑在哪棵树上。
+所有数字都是本轮（S68）跑出来的，不是估的。每条都注明了怎么跑、跑在哪棵树上。
 
 ---
 
 ## 一句话
 
-**能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 少了 12 条命令**，
-**API 少了 3 个 handler**（66 条路由里 63 条真的作答）。studio 的两个可见列表页
+**能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 还少 10 条命令**，
+**API 的 66 条路由全部真的作答**（0 条 501）。studio 的两个可见列表页
 （`GET /themes`、`GET /plugins`）在 S59 答上了；“连 GitHub”在 S61 答上了（§5 的连 GitHub 一节），
 “导出站点”在 S62 答上了（§5 的导出一节），S63 答上的是**主题的装与删**，
 S64 答上的是**插件的装、删、开关**与**门的第一次问“你从哪来”**，
-S65 答上的是**词条的三条**（读一条词、改名、去掉；§5.60），S67 答上的是**钉子**（§5.62）。
-缺的只剩三条边角：改/删单个附件、打开 API 文档。
+S65 答上的是**词条的三条**（读一条词、改名、去掉；§5.60），S67 答上的是**钉子**（§5.62），
+S68 答上的是**改/删单个附件**与**那份会描述自己的文档**，以及命令行上的**`index` 与 `list`**。
+API 这一面已经没有"还差一条"了。
+
+S66 没有新增一条路由，它动的是**索引的写**：词条的 slug 规则原来写了四份，
+而其中唯一没有证人的那一份是错的（Unicode 折叠 vs Go 的 ASCII 折叠），§5.61。
+S67 搬的是**唯一一条答案取决于别人怎么答的写**：`POST /site/pin` 要问网络有没有这个 release，
+所以它有两种都不算失败的结局（钉上版本并记摘要，或只钉版本），§5.62。
+S68 留下的不是三条路由，是两件事：**`-j` 的输出是那个命令的协议**（§5.63），
+以及**对拍证明两份后端说同一句话，e2e 才证明那句话摆在能用的界面上**（§5.64）。
 
 S66 没有新增一条路由，它动的是**索引的写**：词条的 slug 规则原来写了四份，
 而其中唯一没有证人的那一份是错的（Unicode 折叠 vs Go 的 ASCII 折叠），§5.61。
@@ -24,15 +32,15 @@ S67 搬的是**唯一一条答案取决于别人怎么答的写**：`POST /site/
 
 ---
 
-## 1. 命令行：21 → 9
+## 1. 命令行：21 → 11
 
 | | Go | Rust |
 |---|---|---|
-| 顶层命令 | 21 | 9 |
+| 顶层命令 | 21 | 11 |
 | 子命令（theme） | 7 | 5 |
 | 子命令（plugin） | 8 | 5 |
 
-Go 有、Rust 没有的 12 条：
+Go 有、Rust 没有的 10 条：
 
 | 命令 | 做什么 | 卡点 |
 |---|---|---|
@@ -42,8 +50,6 @@ Go 有、Rust 没有的 12 条：
 | `github` | 显示/连接/断开 GitHub 仓库 | 读（GET）与写（PUT）都已搬；只差 cobra 的八字命令 |
 | `help` | 打印帮助（`kite help` 在 Go 是**真命令**，exit 0；Rust 报 `unrecognized subcommand`、exit 2） | clap 只给 `--help`，不给 `help` 子命令（§7-145） |
 | `import` | 从别的站（Hexo）导入内容 | `internal/importer` 848 行，未搬 |
-| `index` | 重建索引 | **依赖已就位**（`site::reindex`，serve 内部在用），只缺 CLI 面 |
-| `list` | 从索引里列内容 | `contents.rs`/`query.rs` 有查询，缺 CLI 面 |
 | `openapi` | 打印 API 描述 | Rust 侧路由表是数据，生成器未搬 |
 | `ping` | 向 ping 服务通告新内容 | `internal/latest` 251 行，未搬 |
 | `publish` | 提交指定路径，按需推送 | `publish/*` 已在 API 里跑，缺 CLI 面 |
@@ -115,13 +121,13 @@ Go 把 generator 注册在 hook bus 的 `DefaultPriority`（100），插件注�
 
 ---
 
-## 5. API：66 条路由，63 条真的作答
+## 5. API：66 条路由，全部真的作答
 
 `D:\aaa\tmp\api-cover.ps1`：同一个站起两个 server，逐条打 66 条路由。
 判据是"501 还是不是"——未搬的 handler 返回 `501 {"code":"internal","message":"not ported yet: …"}`，
 所以"搬没搬"就等于"是不是 501"。
 
-**63 条作答，3 条 501，作答的状态码与 Go 一条不差（0 差异）。**
+**66 条作答，0 条 501，作答的状态码与 Go 一条不差（0 差异）。**
 （S58 是 47/19；S59 答上 5 条（`GET /themes`、`GET /themes/{name}`、
 `GET /themes/{name}/screenshot`、`GET /plugins`、`GET /plugins/{id}`）；
 S61 答上 `PUT /github`（§5.56）；S62 答上 `POST /export`（§5.57）；
@@ -388,23 +394,89 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
 **模板在目录顶层**（D287），所以这条检查会拒掉本侧能画的主题、放过本侧不能画的。
 `theme::installable` 里写明了为什么不抄，而不是默默漏掉一项。
 
-#### 搬迁证人又换了一次（S64）
+#### 搬迁证人：没有一条 501 可指了（S68）
 
-`impl_parity_test.go` 的 501 列表现在是 `POST /api/v1/site/pin`、`GET /api/v1/openapi.json`、
-`PUT /api/v1/contents/{id}/media/{name}`（铁律 #222 的第六次执行）。
-上一次的证人里，`POST /api/v1/plugins` 与 `DELETE /api/v1/plugins/{id}` 在 S64 就搬了——
-这正是铁律 #222 说的那件事：**证人必须指向一条仍然 501 的路由**。
-（S65 的证人仍是这三条，见 §5.60 末尾——S65 搬的三条不在证人里。）
+`impl_parity_test.go` 的 501 列表原来是三条：`POST /api/v1/site/pin`、`GET /api/v1/openapi.json`、
+`PUT /api/v1/contents/{id}/media/{name}`（铁律 #222 的第七次执行）。S67 与 S68 把这三条都搬完，
+于是**这张列表空了**：`TestTheRustApiAnswersEveryRouteItHasANameFor` 现在遍历路由表，
+把 `{id}` 这类参数填上实打，要求**无一 501**。
 
-| | S63 | S64 |
+这不是"证人不见了"，是**证人换了形状**：一张会变短的清单，和一个会自己走一遍的断言，
+不是同一种证据。前者每轮要人记得删一行；后者每轮自己回答"还有没有被落下的一条"。
+原来那条 `TestTheRustApiIsServedByAChildProcess` 用 `/api/v1/site/pin` 当"尚未移植"的见证，
+它现在断言的是一件不存在的事（跑起来是红的）；那个文件测的是 `--impl=rust` 这套转发机制本身，
+等 Go 下线时整个文件跟着消失，**不在此之前为它挑一条新的"未移植"证人**——那等于给一个
+要拆的架子换一根梁。
+
+| | S67 | S68 |
 |---|---|---|
-| api-cover 作答 / 未搬 | 56 / 10 | **59 / 7** |
-| `cargo test --workspace` | 533 | **540**（541 个属性，1 条 `#[cfg(unix)]` 在 Windows 上不编译） |
-| `kite-cli --bins` | 349 | **356** |
-| Rust 行数 | 53,270 | **54,410**（+1 文件 `origin.rs`，+8 条 `#[test]`） |
-| clippy / fmt | 干净 | 干净（`-D warnings` 在 S64 发现两处新代码的 lint，见 §5.59 末） |
-| `go test ./internal/serve/` 过滤跑 | ok 258.511s | **ok 531.083s** |
-| release 二进制 | 48,942,592 | **48,984,576** |
+| api-cover 作答 / 未搬 / 差异 | 63 / 3 / 0 | **66 / 0 / 0** |
+| `cargo test --workspace` | 557 | **566** |
+| `kite-cli --bins` | 365 | **374** |
+| Rust 文件 / 行 | 111 / 56,098 | **114 / 57,192** |
+| clippy / fmt | 干净 | 干净 |
+| `go test ./internal/serve/ -run TestTheRustApi` | ok 520.492s | **ok 467.011s** |
+| `go test ./internal/cli/`（index/list/version 对拍） | — | **ok 14.36s** |
+| release 二进制 | 49,131,008 | **49,519,104** |
+
+### 5.63 `kite index` 与 `kite list`：两条命令，三种只有真跑才会发现的形状（S68）
+
+`internal/cli/index_cmd.go` 两条命令、133 行。它们不是"只缺外壳"：搬完并逐字节对上，
+靠的是三件在别处都已经有答案、在这里答案不同的事。
+
+**一、`kite list -j` 不是 API 的形状。** Go 直接把内部结构 `content.Page[content.Summary]`
+序列化出来，于是键是 `Items`/`NextCursor`/`HasMore`，每一条从 `ID` 到 `ModifiedAt`
+**每个字段都在**：空的 `Taxonomies` 是 `null`，零时间是 `0001-01-01T00:00:00Z`，
+没有的 `PublishedAt` 是零值而不是省略。API 的 wire 形状是 `omitempty` 那一套。
+Rust 第一次写的是 API 的形状，对拍 85 行里错了 84 行——**一个命令行的输出是协议，
+不是格式化偏好**（铁律 #234）。
+
+**二、`took` 是 `time.Duration` 的四舍五入字符串。** Go 的 `Round(time.Millisecond/10)`
+是**五入**：50 µs 变成 `100µs`，不是 `50µs`。Rust 第一次按截断写，单测当场红。
+这不是"浮点误差"，是 Go 的 `Round` 定义：half away from zero（铁律 #235 的邻居）。
+
+**三、`Meta` 里的数字要按 `encoding/json` 写。** Go 存列时给整数留一个 `.0`，读回来是
+`float64`；`json.Marshal` 把 `8.0` 写成 `8`、把 `1e20` 写成 `100000000000000000000`、
+把 `1e-7` 写成 `1e-7`。`serde_json::Number` 做不到：`1e20` 读回来就变成 `1e+20`。
+办法是打开 `arbitrary_precision`（让 `Number` 保住它读到的原文），再把 float 的文本交给
+`crate::meta` 自己算（`go_float`），六个用例各是一个实测的 `json.Marshal` 输出。
+
+**四、还有一条规则，是本轮才知道它是"契约"的。** 一个 cursor 的值个数与 sort key 的个数
+不等时，Go 拒答 `content: unsupported query: cursor does not match the sort order`；
+Rust 的 `cursor_clause` 原来返回 `None`（静默给第一页）。对拍把它抓了出来。
+**一个"多安静"的差别，只要它改变答案就是契约。**
+
+对拍文件 `internal/cli/index_list_parity_test.go`（413 行）分成两条：
+
+- `TestTheRustCommandWritesTheIndexTheGoOneWrites`（**10.55s**）：两个项目副本、两支二进制
+  各跑一遍 `index`，比日志（遮 `(took)`）与索引库本身（`contents` 全列 `ORDER BY id`、
+  `terms` 的 `content_id/taxonomy/term/position`，直连 SQL 读，因为 `dumpIndex` 在
+  `package index_test` 里不可导入）。
+- `TestTheRustListSaysWhatTheGoListSaysOfEachItem`（**3.46s**）：一份 Go 建的索引、
+  两支二进制各读一遍，比 `list`、`list -j`、`--kind page`、`--limit 1`、`--tag beta`。
+
+修完形状之后，`D:\aaa\tmp\s68-cli-cmp.ps1` 的 7 条命令里 6 条 `same`，只有 `index -j`
+差在 `took`（`217.6ms` vs `246.8ms`）；而 `s68-cli-script.ps1` 的 143 行 / 143 行只差
+四处已分类的：两个时长、两个二进制名前缀、一段 PowerShell 的 `+ CategoryInfo` 续行、
+以及 malformed cursor 里解码器自己的措辞（铁律 #236）。
+
+### 5.64 一条对拍永远抓不到的 bug：e2e 在 Rust 二进制上红了七条（S68）
+
+这一轮最早开工的不是移植。e2e 在纯 Rust 二进制上 10 条红 7 条，而 Go 上 10/10 绿。
+查下去不是实现差异：studio 把 `GitHubCard` 画在两条由 `/api/v1/publish` 的答案选择的树里，
+当 `/publish` 比一次 GitHub 连接的 `done` 步骤晚到时，React 重挂载这张卡，把那次变更的
+步骤清单抹掉（`web/src/features/deploy/index.tsx`）。
+
+量出来的数：`/api/v1/publish` Go **798–855 ms**、Rust **586–632 ms**。Rust 快的那 70 ms
+缩短了窗口，于是同一份前端在 Go 上绿、在 Rust 上红。修法与实现无关：`delivery` 一到就画
+**一棵固定的树**。
+
+**这是这一轮最值钱的证据**：对拍证明两份后端说同一句话，e2e 才证明那句话摆在一个能用的
+界面上。`--workers=4` 在两台机器上都零星红（20 核 / 32 GB 的机器争用），`--workers=2`
+是那个确定性的绿；`github.spec.ts` 在 Rust 与 Go 上各 10/10。
+
+---
+
 
 ---
 
@@ -725,29 +797,29 @@ S59 还发现：`web/e2e/` 里**没有任何 spec 碰 `/themes` 或 `/plugins`**
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,133 | — |
-| Go 测试 | 131 | 39,473 | 857 个 `func Test*` |
-| Rust `kite-cli` | 82 | 42,407 | 354 + 15 |
+| Go 测试 | 134 | 40,487 | 866 个 `func Test*` |
+| Rust `kite-cli` | 85 | 43,501 | 362 + 16 |
 | Rust `kite-site` | 20 | 11,696 | 158 |
 | Rust `kite-index` | 7 | 1,834 | 29 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **111** | **56,098** | **543 个 `#[test]` + 15 个 `#[tokio::test]`** |
+| **Rust 合计** | **114** | **57,192** | **551 个 `#[test]` + 16 个 `#[tokio::test]`** |
 
-一次 `cargo test --workspace` 跑的是 **557 条**（365 + 3 + 2 + 29 + 156 + 2；属性一共 558 个，
+一次 `cargo test --workspace` 跑的是 **566 条**（374 + 3 + 2 + 29 + 156 + 2；属性一共 567 个，
 差的那 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
-（上一个提交（`8f1f9cc` 的父，`d963d80`，S66）的同一个量是 110 / 55,782 / 539+15 = 554 属性、跑 553；
-本轮 +1 文件（`kite-cli/src/pin.rs` 308 行）、+4 条单测，与一条 345 行的 Go 对拍文件（不进这一表）。
-净额：`kite-cli` **+315**（`pin.rs` 308、`api.rs` 5、`main.rs` 2），其余 crate 未动。）
 
-Go 侧本轮 **只新增了对拍文件**（`internal/serve/pin_parity_test.go` 345 行，另 `impl_parity_test.go` 的 7 行改动），
+（上一个提交（`0266148` 的父，`1ccc511`，S67）的同一个量是 111 / 56,098 / 543+15。
+本轮 +2 个源文件与 3 处改动，共 **+700** 行：`kite-cli/src/indexcmd.rs` 396（新）、
+`meta.rs` 262（新）、`wire.rs` +19（旧的数字规则整段搬去 `meta`，所以净额很小）、
+`db.rs` +12、`main.rs` +11。另有 +8 条单测，与一条 413 行的 Go 对拍文件（不进这一表）。）
+
+Go 侧本轮**只新增了对拍文件**（`internal/cli/index_list_parity_test.go` 413 行），
 一行 handler 未动：**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
-换成 `wc -l` 口径（本行以上全是它有原因的）：Go 非测试 152 / 41,133，Go 测试 131 / 39,473，
-Rust 111 / 56,098。
 
-Rust 的单测数（543+15）是 Go（857）的 64%，但 Rust 有 Go 没有的对拍脚本
+Rust 的单测数（551+16）是 Go（866）的 63%，但 Rust 有 Go 没有的对拍脚本
 （`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`、`export-probe`、
 `page-hdr-cmp`…），补的是"两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-`kite-cli --bins` **365 全绿**；clippy `-D warnings` 干净；fmt 干净；release 二进制 49,131,008 字节。
+clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,519,104** 字节（S67 同一个命令是 49,131,008）。
 
 ---
 
@@ -755,11 +827,9 @@ Rust 的单测数（543+15）是 Go（857）的 64%，但 Rust 有 Go 没有的�
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | `GET /openapi.json` | 任何按 spec 生成的客户端 |
-| 2 | `media/{name}` 两条 | 改/删单个附件 |
-| 3 | 12 条 CLI | 自动化脚本、CI 里的 `kite index`/`kite publish` |
-| 4 | `--cache`/`--pprof` | 只有性能调优时 |
-| 5 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
+| 1 | 10 条 CLI | 自动化脚本、CI 里的 `kite publish` |
+| 2 | `--cache`/`--pprof` | 只有性能调优时 |
+| 3 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
 
 词条的三条在 S65 做完了，是 studio 复用域名的全部动作；它们的价值不在“三条路由”，
 而在**一个词是一个集合而不是一条记录**：指纹盖住整个集合，409 带回当前 ETag，
@@ -828,7 +898,7 @@ S67 又把钉子搬了（§5.62）：它是这 66 条里唯一一条**答案取�
 # 构建输出逐字节
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\build-cmp.ps1
 
-# API 覆盖（63/66，501 = 未搬）
+# API 覆盖（66/66，0 = 未搬）
 powershell -ExecutionPolicy Bypass -File D:\aaa\tmp\api-cover.ps1
 
 # 页面头的两边（S64：no-store 与 no-cache+ETag 的偏离，逐条量出来）
@@ -879,5 +949,12 @@ go test ./internal/serve/ -run 'TestTheRustApi.*Pin|TestTheRustApiPinsWithout'
 cd D:\aaa\git\github\kite\web
 $env:PATH = "D:\nodejs\node-v26.13.1-win-x64;" + $env:PATH
 $env:CI = '1'; $env:KITE_BIN = 'D:\aaa\git\github\kite\rust\target\release\kite.exe'
-node node_modules\@playwright\test\cli.js test --workers=1
+node node_modules\@playwright\test\cli.js test --workers=2
+
+# 命令行的两条索引命令（S68：日志 + 索引库里两张表 + list 的五种说法）
+cd D:\aaa\git\github\kite
+$env:KITE_GO_BIN = "D:\aaa\tmp\kite-go-s68b.exe"
+$env:KITE_RUST_BIN = "D:\aaa\tmp\s68-rust\release\kite.exe"
+go test ./internal/cli/ -run 'TestTheRustCommandWritesTheIndexTheGoOneWrites|TestTheRustListSaysWhatTheGoListSaysOfEachItem'
 ```
+

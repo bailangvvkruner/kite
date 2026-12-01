@@ -5115,5 +5115,139 @@ S61 学会了“顺序就是规格”（连 GitHub：问完再写，所以拒绝
 （运行时从路由表生成的 943 行描述，单独一轮）。再之后 CLI：`wrapper`（连带把这一轮的
 `site/pin` 接到命令行上）、`index`、`list`/`publish`。
 
+## S68（2026-12-01）：最后两条写、会描述自己的那份文档，和两个"数字的取值范围"不是同一件事
+
+这一轮把 `/api/v1` 的 66 条路由全部答上了。剩下的是**写面**的最后两条（单个附件的
+`PUT`/`DELETE`）、那条会把自己描述一遍的 `GET /openapi.json`，还有命令行上两条从未搬过的
+索引命令。写完之后，`api-cover.ps1` 的第三列第一次全是 0：
+
+```
+answered by rust: 66, not ported: 0, answered-but-differs: 0
+```
+
+### 一、附件的两条写：一句问读者，一句问存储
+
+`PUT /contents/{id}/media/{name}` 与 `DELETE` 同一地址。Go 的这两条在同一个文件里
+（`internal/api/media.go`），回答却是**两种问法**：
+
+- 替换先问**读者**：`content: not found: {id}` 是"索引里没有这一条"；
+- 删除先问**存储**：`content: not found: media owner {id}` 是"文件树上没有这一条的目录"。
+
+两个句子都留在原处，一个字都没改（D337）。这不是为了对拍好看：它们报告的是两件不同的
+事，一条路径上没有这一条，和这条的记录里找不到它的目录，作者要做的动作不一样。
+
+**一次替换是一次查找，不是一次选择。** 名字必须已经在包的清单里，否则 404
+`this item keeps no file called {name}`。上传的文件名只贡献两样东西：字节，和一句
+`same_kind` 检查——小写后的扩展名相等，或者 `bundle::type_of` 给的 mime 相等，所以
+`.jpeg` 可以替换 `.jpg`（D338）。
+
+删除的路径校验就是 Go 的 `bundleFile`：`clean_path`（`path.Clean`）、`fs.ValidPath` 的
+拒绝、`index.md` 是另一个条目、点开头的部件、`.DS_Store`——每一种都落到 400
+`content: invalid: …`（D339）。删除是幂等的：`remove_file` 宽容 `NotFound`，204 就是
+"现在没有这个文件"（D340）。
+
+对拍是 5 条测试、16,495 字节，跑出来的时间是 `ok 15.605s`；两支二进制在同一份 fixture 上
+各自的输出是 31 行 / 31 行 / 0 处不同。
+
+### 二、那份文档：不抄生成器，抄它的输出
+
+`GET /openapi.json` 在 Go 那边是 943 行生成器（`internal/api/openapi.go`）现算的。抄那
+943 行是把一份规则写两遍，而那正是 S66 记下的病（铁律 #229）。所以抄的是**它的输出**：
+90,656 字节、一行 JSON、末尾一个 LF，唯一按版本变化的那一处换成 `@VERSION@`，服务时用
+`kite_core::VERSION` 填回去。
+
+两份断言：`TestTheRustApiDescribesItselfAsTheGoSideDoes`（两个真二进制的响应体与头逐字节
+比）和 `TestTheOpenAPIAssetIsTheDocumentTheGoSideGenerates`（资产与当前生成器按解码后的
+JSON 比，版本按 `dev`）。后者是那条把资产钉在生成器上的带子：生成器一改，它就红。
+
+`api-cover` 的 66 条从"65 答 1 未移植"变成 66/0/0；`TestTheRustApiAnswersEveryRouteItHasANameFor`
+替掉了原来那张"还有哪些 501"的清单——它遍历路由表，把 `{id}` 这类参数填上实打，要求无一
+501。**一张会变短的清单，和一个会自己走一遍的断言，不是同一种证据。**
+
+### 三、e2e 抓到一个对拍永远抓不到的 bug
+
+这一轮最早的事不是移植，而是 e2e 在纯 Rust 二进制上 10 个里红 7 个。查下去是 studio 自己
+的问题，不是实现差异：`web/src/features/deploy/index.tsx` 把 `GitHubCard` 画在两条由
+`/api/v1/publish` 的答案选择的树里，当 `/publish` 比一次 GitHub 连接的 `done` 步骤晚到时，
+React 重挂载这张卡，把那次变更的步骤清单抹掉。
+
+量出来的数字：`/api/v1/publish` Go 约 798–855 ms、Rust 约 586–632 ms。Rust 快的那 70 ms
+缩短了那个窗口，于是同一份前端在 Go 上 10/10 绿、在 Rust 上 7/10 红。
+
+修法是与实现无关的：`delivery` 一到就画**一棵固定的树**。这件事是这一轮最值钱的证据——
+**对拍证明两份后端说同一句话，e2e 才证明那句话摆在一个能用的界面上。** 用户这一轮的话
+是"一定要 e2e 测试"，这不是审计口味，是这条 bug 教的。
+
+### 四、命令行：`index` 与 `list`
+
+Go 的 `internal/cli/index_cmd.go` 两条命令、133 行，Rust 侧现在 395 行
+（`rust/crates/kite-cli/src/indexcmd.rs`）。逐字对齐的是那些作者脚本读的句子
+（`scanned 3, indexed 3, skipped 0, removed 0 (222.7ms)` / `3 item(s) in the index` /
+`more results: --cursor …`）。
+
+三处只有真跑才会发现的：
+
+1. **`-j` 的 `list` 不是 API 的形状。** Go 的 CLI 直接序列化内部结构
+   `content.Page[content.Summary]`，于是键是 `Items`/`NextCursor`/`HasMore`，而每一条是
+   `ID, Kind, …, Taxonomies, Locale, Locator, Revision, CreatedAt, UpdatedAt,
+   PublishedAt, Excerpt, Meta, WordCount, CJKCount, Images, Pinned, ModifiedAt`——**每个
+   字段都在，空的是 `null`/`""`/`[]`**，和 API 的 `omitempty` 是两套约定。Rust 第一次写的
+   是 API 的形状，对拍 85 行里错了 84 行。
+2. **`index -j` 的 `took` 是 `time.Duration` 的字符串。** `Round(time.Millisecond/10)`
+   是**四舍五入**：50 µs 变成 100 µs，不是 50。我第一次按截断写，单测立刻红。
+3. **`Meta` 里的数字要按 `encoding/json` 写。** Go 存列时给整数值的 float 留一个 `.0`，
+   读回来是 `float64`；`json.Marshal` 把 `8.0` 写成 `8`、把 `1e20` 写成
+   `100000000000000000000`、把 `1e-7` 写成 `1e-7`。`serde_json` 的 `Number` 做不到：
+   它从 `100000000000000000000` 读回来就变成 `1e+20`。
+
+第 3 条逼出了一件事：**一个"数字"在一份协议里不是一个值，是两种写法。** 解决办法是启用
+`serde_json` 的 `arbitrary_precision`（让 `Number` 保住它读到的原文），再把 float 的文本
+交给 `crate::meta` 自己算（`go_float`）。这条规则现在有 8 条用例，每一条都是一个 Go 的
+`json.Marshal` 输出实测的。
+
+### 五、留下的规则
+
+- **铁律 #233**：一个端点问"A 还是 B"，不是风格，是**它报告的是哪件事**。
+  替换问读者（这一条在索引里吗），删除问存储（文件树上有它的目录吗）。
+  两个句子都照抄，因为它们是给作者看的两条不同的下一步。
+- **铁律 #234**：两个数在同一个字段里，不代表同一个集合。`-j` 的键大小写、
+  有没有空字段，是那个命令的**协议**，不是格式化偏好。
+- **铁律 #235**：一个序列化器说不出的写法，不要让最强的那个序列化器去猜；把它交给
+  一个能说出那段文本的地方（这里是 `crate::meta` 的 `go_float`），并给每条规则一个
+  量出来的用例。
+
+### 数字
+
+- Rust：**114 文件 / 57,192 行 / 551 `#[test]` + 16 `#[tokio::test]`**（S67 是
+  111 / 56,098 / 543 + 15）。
+- Go：**152 文件 / 41,133 行**非测试，**134 / 40,487** 测试，**866** 个 `func Test`。
+- `cargo test --workspace`：**566** 通过（374 + 3 + 2 + 29 + 156 + 2；S67 记的是 557，本轮净增 9）。其中 `kite-cli` 自己的 bin 从 368 涨到 374（+7：`indexcmd` 1 条、`meta` 6 条；另外 `wire` 里删掉的那 1 条搬进了 `meta`，所以净增 7）。
+- `go test ./internal/serve/ -run TestTheRustApi`：**ok 467.011s**。
+- `go test ./internal/cli/`（`index`/`list`/`version` 三条对拍）：**ok 14.36s**。
+- `api-cover.ps1`：**66 answered / 0 not ported / 0 differs**（S67 是 63/3/0）。
+- `clippy -- -D warnings` 与 `fmt --check`：都干净。
+- 两支二进制同一份附件 fixture：**31 行 / 31 行 / 0 处不同**。
+- `/api/v1/publish`：Go **798–855 ms**、Rust **586–632 ms**（e2e 那个 bug 的窗口）。
+- e2e：`github.spec.ts` 在 Rust 上 10/10 绿、Go 上 10/10 绿；`--workers=2` 全套
+  **22/22**；`--workers=4` 两台机器都零星红（20 核 / 32 GB 下的机器争用，不是实现差异）。
+
+### 还没做的
+
+- `internal/cli/impl_e2e_test.go` 里那条 `TestTheRustApiIsServedByAChildProcess` 用它
+  当作"尚未移植"的那条路由（`/api/v1/site/pin`）已被 S67 搬完，它现在断言的是一个不存在
+  的事实，跑起来是红的。它测的是 `--impl=rust` 这个转发机制本身，而这正是要退役的东西：
+  等 Go 下线时整个文件跟着消失，不在此之前为它挑一条新的"未移植"证人（那等于给一个要拆的
+  架子换一根梁）。
+- CLI 还有 12 条命令在 Go：`apps`、`auth`、`build`（Rust 有）、`completion`、`github`、
+  `import`、`openapi`、`ping`、`publish`、`wrapper`。下一轮从 `wrapper` 起（它给
+  `/site/pin` 一个命令行的脸）与 `publish`。
+
+### 下一轮
+
+`kite wrapper`（§7-172 的 CLI 面）、`kite publish`，然后照片的 GPS 剥离
+（`internal/render/img.WithoutLocation`，941 行，JPEG/PNG/WebP/HEIF/AVIF 五种容器），
+那条是"上传的图片里带着拍摄地"的唯一一道门。
+
 ---
+
 
