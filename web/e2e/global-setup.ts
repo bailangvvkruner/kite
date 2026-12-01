@@ -24,13 +24,16 @@ export default async function globalSetup() {
   console.log("Building the studio and kite for the browser tests; set KITE_BIN to use a binary already built.");
   const out = await mkdtemp(path.join(tmpdir(), "kite-e2e-bin-"));
   const removeOut = () => rm(out, { recursive: true, force: true });
-  const bin = path.join(out, process.platform === "win32" ? "kite.exe" : "kite");
+  const bin = path.join(out, "release", process.platform === "win32" ? "kite.exe" : "kite");
   try {
     await exec("pnpm", ["exec", "vite", "build"], { cwd: web, shell: process.platform === "win32" });
-    await exec("go", ["build", "-o", bin, "./cmd/kite"], {
-      cwd: path.dirname(web),
-      env: { ...process.env, CGO_ENABLED: "0" },
-    });
+    // The Rust binary, built into this directory so that the studio it embeds
+    // is the one just built above rather than an older bundle on disk.
+    await exec(
+      "cargo",
+      ["build", "--release", "--manifest-path", path.join(path.dirname(web), "rust", "Cargo.toml"), "-p", "kite-cli"],
+      { cwd: path.dirname(web), env: { ...process.env, CARGO_TARGET_DIR: out } },
+    );
   } catch (err) {
     await removeOut();
     throw err;

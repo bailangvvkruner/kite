@@ -356,10 +356,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
+      # The browser suite runs the Rust binary. A Go toolchain is not installed
+      # here on purpose: if the suite ever stops being served by Rust, this job
+      # fails rather than quietly falling back to the other implementation.
+      - uses: dtolnay/rust-toolchain@stable
 
       - uses: pnpm/action-setup@v6
         with:
@@ -381,7 +381,8 @@ jobs:
         run: |
           set -eu
           pnpm --dir web build
-          go build -o /tmp/kite ./cmd/kite
+          cargo build --release --manifest-path rust/Cargo.toml -p kite-cli
+          cp rust/target/release/kite /tmp/kite
 
       - name: Install Chromium
         run: pnpm --dir web exec playwright install --with-deps chromium
