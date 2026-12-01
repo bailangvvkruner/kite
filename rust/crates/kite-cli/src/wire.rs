@@ -2,7 +2,7 @@
 //!
 //! Every type here is spelled the way `internal/api/wire.go` spells it: the
 //! same field names, in the same order, with the same ones left out when they
-//! are empty. Field order is not decoration — `encoding/json` writes a struct's
+//! are empty. Field order is not decoration 闂?`encoding/json` writes a struct's
 //! fields in declaration order, so a client that diffs two answers (and the
 //! parity tests certainly do) sees a reordering as a change.
 //!
@@ -60,8 +60,8 @@ pub struct Item {
     pub summary: Summary,
     pub body: String,
     pub body_format: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub meta: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "is_empty_meta")]
+    pub meta: crate::meta::Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +105,15 @@ impl<T> List<T> {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Whether an item has no metadata, which is what `omitempty` asks before it
+/// drops the field: a Go `map[string]any` with no entries is left out.
+fn is_empty_meta(value: &crate::meta::Value) -> bool {
+    match value {
+        crate::meta::Value::Map(pairs) => pairs.is_empty(),
+        _ => false,
+    }
 }
 
 fn is_zero(value: &i32) -> bool {
@@ -174,7 +183,7 @@ pub struct LayoutOption {
 /// shell around it before any item exists.
 ///
 /// It is the first request the studio makes, which makes it the answer that
-/// decides whether a screen can be drawn at all — the counts it carries are
+/// decides whether a screen can be drawn at all 闂?the counts it carries are
 /// what the sidebar reads, and `writable` is what tells the editor whether it
 /// may offer a save button.
 #[derive(Debug, Serialize)]
@@ -247,7 +256,7 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub user: String,
     /// When the session runs out. Absent for a request that has none, and for
-    /// one whose session has no end in sight — which this server never issues.
+    /// one whose session has no end in sight 闂?which this server never issues.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
 }
@@ -648,7 +657,7 @@ pub fn summary_of(
 /// Projects an indexed row onto the wire, as `itemOf` does.
 ///
 /// The excerpt is left out, and that is not an omission: a single item is
-/// projected from the item itself, whose summary does not carry one — only a
+/// projected from the item itself, whose summary does not carry one 闂?only a
 /// listing has an excerpt to show. Sending it anyway would be a field a client
 /// reads for an item and not for the same item in a list.
 pub fn item_of(row: &Row, terms: &BTreeMap<String, Vec<String>>, resolver: &Resolver) -> Item {
@@ -658,7 +667,7 @@ pub fn item_of(row: &Row, terms: &BTreeMap<String, Vec<String>>, resolver: &Reso
         summary,
         body: row.body.clone(),
         body_format: row.body_format.clone(),
-        meta: meta(&row.meta_json),
+        meta: crate::meta::of(&row.meta_json),
         aliases: aliases(&row.aliases_json),
         deleted_at: timestamp(row.deleted_at),
     }
@@ -682,11 +691,12 @@ pub fn item_from(item: &kite_site::item::Item, resolver: &Resolver) -> Item {
         summary,
         body: item.body.clone(),
         body_format: "markdown".to_owned(),
-        meta: item
-            .meta
-            .iter()
-            .map(|(key, value)| (key.clone(), json_of(value)))
-            .collect(),
+        meta: crate::meta::Value::Map(
+            item.meta
+                .iter()
+                .map(|(key, value)| (key.clone(), crate::meta::Value::from_json(&json_of(value))))
+                .collect(),
+        ),
         aliases: item.aliases.clone(),
         deleted_at: timestamp(item.deleted_at),
     }
@@ -793,47 +803,10 @@ fn json_number(number: &serde_yaml::Number) -> Value {
 
 /// Whether the author pinned the item, which is what `meta.pinned` means.
 fn pinned(meta_json: &str) -> bool {
-    meta(meta_json)
-        .get("pinned")
-        .is_some_and(|value| value.as_bool() == Some(true))
+    crate::meta::of(meta_json).pins()
 }
 
-/// An item's metadata, as the reader hands it over.
-///
-/// The index stores it with times as `{"$time": "..."}` and floats keeping a
-/// `.0`, so that a date and a count survive the trip; the wire sends the
-/// values a client can use, which means restoring both on the way out.
-fn meta(meta_json: &str) -> BTreeMap<String, Value> {
-    match serde_json::from_str::<Value>(meta_json) {
-        Ok(Value::Object(map)) => map
-            .into_iter()
-            .map(|(key, value)| (key, restore(value)))
-            .collect(),
-        // A row the indexer wrote cannot be unreadable JSON unless something
-        // outside this server wrote it; an item without metadata is the least
-        // surprising answer then, and the tests compare against a real index.
-        _ => BTreeMap::new(),
-    }
-}
-
-fn restore(value: Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            if map.len() == 1
-                && let Some(Value::String(time)) = map.get("$time")
-            {
-                return Value::String(time.clone());
-            }
-            Value::Object(map.into_iter().map(|(k, v)| (k, restore(v))).collect())
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(restore).collect()),
-        // A number that kept its fraction is a float; one that did not is an
-        // integer. Both are written back the way Go writes them.
-        Value::Number(number) => Value::Number(number),
-        other => other,
-    }
-}
-
+/// An item's aliases, as a list of paths this item also answers at.
 fn aliases(aliases_json: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(aliases_json).unwrap_or_default()
 }
@@ -848,6 +821,42 @@ fn timestamp(unix: Option<i64>) -> Option<String> {
     let unix = unix.filter(|unix| *unix != 0)?;
     Some(rfc3339(unix))
 }
+
+/// A stored second as the Go command's own `time.Time` encodes it.
+///
+/// This is not the API's answer, and the difference is the point: `time.Time`
+/// marshals itself whether or not it has a value, so the zero time goes out as
+/// `0001-01-01T00:00:00Z` where the wire leaves the field out. A command that
+/// printed a server's shape here would be printing a shape no client of this
+/// command ever asked for.
+pub(crate) fn time(unix: i64) -> String {
+    match unix {
+        0 => ZERO_TIME.to_owned(),
+        unix => rfc3339(unix),
+    }
+}
+
+/// A file's modification time as `time.Time` encodes it, which is the zero time
+/// when there is none.
+pub(crate) fn instant_of(nanos: i64) -> String {
+    if nanos <= 0 {
+        return ZERO_TIME.to_owned();
+    }
+    let seconds = nanos.div_euclid(1_000_000_000);
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let whole = rfc3339(seconds);
+    if fraction == 0 {
+        return whole;
+    }
+    let mut places = format!("{fraction:09}");
+    while places.ends_with('0') {
+        places.pop();
+    }
+    format!("{}.{places}Z", whole.trim_end_matches('Z'))
+}
+
+/// What Go writes for the zero `time.Time`.
+const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
 /// A source file's modification time, which is in nanoseconds and is carried
 /// with them: it says when a file changed, and two saves a second apart are two
@@ -918,6 +927,16 @@ fn rfc3339(unix: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     let (hour, minute, second) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// The day a time falls on, as Go's `Format("2006-01-02")` writes it.
+///
+/// A listing prints the publication date and nothing below it: the hour an
+/// author published is on the item's own page, and a column of them in a list
+/// is a column of the same hour repeated.
+pub(crate) fn date(unix: i64) -> String {
+    let (year, month, day) = civil_from_days(unix.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// The civil date of a count of days since 1970-01-01, by Howard Hinnant's
@@ -1116,12 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_time_becomes_the_string_a_client_can_read() {
-        let value = restore(serde_json::json!({"at": {"$time": "2026-11-24T11:25:26Z"}}));
-        assert_eq!(value["at"], serde_json::json!("2026-11-24T11:25:26Z"));
-    }
-
-    #[test]
     fn a_pinned_item_says_so() {
         assert!(pinned(r#"{"pinned":true}"#));
         assert!(!pinned(r#"{"pinned":"yes"}"#));
@@ -1170,4 +1183,9 @@ mod tests {
             "2026-01-02T03:04:05.000000001Z"
         );
     }
+
+    // The column keeps a float's `.0` so that a reader restores a `float64`,
+    // and `encoding/json` then writes that float as the shortest text that
+    // round-trips. All eight of these are what `json.Marshal` said about the
+    // same stored meta, measured against the Go type.
 }

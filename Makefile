@@ -39,16 +39,13 @@ e2e: web
 	cd web && $(PNPM) exec playwright install chromium
 	cd web && KITE_BIN=$(CURDIR)/bin/$(BINARY) $(PNPM) e2e
 
-# e2e-rust is the same browser suite with the API answered by the rust binary.
-# The studio is the same bytes either way, so only the answering changes; the
-# suite starts by asking /api/v1 for one of the site's own posts, which is why
-# it stays red until those routes stop saying "not ported yet".
-e2e-rust: build rust-build
+# e2e-rust is the browser suite over the rust binary alone: no Go process runs,
+# nothing is forwarded, and every answer -- the admin, the pages, the API -- is
+# this crate's. It was a Go server with --impl=rust until the last route moved;
+# now the suite is the proof that there is nothing left to forward.
+e2e-rust: rust-build
 	cd web && $(PNPM) exec playwright install chromium
-	cd web && KITE_BIN=$(CURDIR)/bin/$(BINARY) \
-		KITE_SERVE_IMPL=rust \
-		KITE_RUST_BIN=$(CURDIR)/$(RUST_BIN) \
-		$(PNPM) e2e
+	cd web && KITE_BIN=$(CURDIR)/$(RUST_BIN) $(PNPM) e2e
 
 # perf times Kite against the latency targets in docs/design/architecture.md
 # §29 on a generated site of 2000 posts. It takes a while and depends on the

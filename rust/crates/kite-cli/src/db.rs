@@ -52,7 +52,8 @@ const COLUMNS: &str = "id, kind, slug, title, status, locale, locator, path, rev
 /// file's modification time, which a list shows for an item that records no
 /// date of its own.
 const LIST_COLUMNS: &str = "id, kind, slug, title, status, locale, locator, revision, \
-     excerpt, meta_json, created_at, updated_at, published_at, \
+     excerpt, word_count, cjk_count, images_json, meta_json, created_at, updated_at, \
+     published_at, \
      COALESCE((SELECT mtime_ns FROM files WHERE files.path = contents.path), 0)";
 
 /// One row of the index, as stored.
@@ -79,6 +80,13 @@ pub struct Row {
     /// When the source file changed, in nanoseconds. Zero for a single item,
     /// whose query does not ask for it.
     pub modified_ns: i64,
+    /// How long the body reads as, and how many pictures it shows. Only a
+    /// listing asks for these: they are what the Go side's own `list` prints in
+    /// its JSON, so a listing of items is a listing of lengths too.
+    pub word_count: i64,
+    pub cjk_count: i64,
+    /// The pictures the item shows, in order and as written.
+    pub images_json: String,
 }
 
 /// One term of a taxonomy, as a term list draws it.
@@ -667,11 +675,14 @@ fn list_row(row: &turso::Row) -> anyhow::Result<Row> {
         locator: text(column(row, 6)?)?,
         revision: text(column(row, 7)?)?,
         excerpt: text(column(row, 8)?)?,
-        meta_json: text(column(row, 9)?)?,
-        created_at: integer(column(row, 10)?)?,
-        updated_at: integer(column(row, 11)?)?,
-        published_at: optional_integer(column(row, 12)?)?,
-        modified_ns: integer(column(row, 13)?)?,
+        word_count: integer(column(row, 9)?)?,
+        cjk_count: integer(column(row, 10)?)?,
+        images_json: text(column(row, 11)?)?,
+        meta_json: text(column(row, 12)?)?,
+        created_at: integer(column(row, 13)?)?,
+        updated_at: integer(column(row, 14)?)?,
+        published_at: optional_integer(column(row, 15)?)?,
+        modified_ns: integer(column(row, 16)?)?,
         ..Row::default()
     })
 }

@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "3"
 members = ["crates/kite-core", "crates/kite-cli", "crates/kite-index", "crates/kite-site"]
 
@@ -42,7 +42,12 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 # The settings form is a JSON request body, and the value it carries is written
 # into YAML: one shape converted from the other in `kite_site::yaml`.
-serde_json = "1"
+# `arbitrary_precision` is on for the whole workspace because one reader needs
+# a number it can write exactly: an item's metadata carries `float64` values,
+# and `encoding/json` writes those with a rule `serde_json` does not have. With
+# this feature a `Number` keeps the text it was read from, and `crate::meta`
+# decides the spelling.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 # Config and front matter are YAML on both sides, so tests read the same files
 # the program reads rather than filling in a struct by hand.
 serde_yaml = "0.9"
@@ -73,3 +78,4 @@ tempfile = "3"
 [profile.release]
 strip = "symbols"
 debug = false
+

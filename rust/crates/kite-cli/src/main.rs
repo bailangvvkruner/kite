@@ -34,6 +34,7 @@ mod first_site;
 // The files an item keeps beside it: the first read that looks at the content
 // directory rather than at the index.
 mod media;
+mod meta;
 // One item, written from the command line by the same rules a save uses.
 mod new;
 
@@ -91,6 +92,7 @@ mod update;
 mod url;
 // Where a state-changing request came from, which is the half of the door a
 // session cannot answer: a cookie travels with a request whoever caused it.
+mod indexcmd;
 mod openapi;
 mod origin;
 mod version;
@@ -150,6 +152,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: packcmd::PluginCmd,
     },
+
+    /// Update the derived content index
+    Index(indexcmd::Index),
+
+    /// List content from the index
+    List(indexcmd::List),
 }
 
 fn main() -> std::process::ExitCode {
@@ -213,5 +221,7 @@ fn main() -> std::process::ExitCode {
         }
         Cmd::Theme { cmd } => packcmd::run_theme(cmd, cli.json),
         Cmd::Plugin { cmd } => packcmd::run_plugin(cmd, cli.json),
+        Cmd::Index(cmd) => indexcmd::run(cmd, cli.json),
+        Cmd::List(cmd) => indexcmd::run_list(cmd, cli.json),
     }
 }
