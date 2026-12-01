@@ -8,6 +8,7 @@
 //! prefix and the kind's route, in that order.
 
 use kite_site::config::Config;
+use kite_site::term;
 use kite_site::types::Kind;
 
 /// How a link is spelled.
@@ -108,10 +109,7 @@ impl Resolver {
     /// its `/:taxonomy/:term`, so a site that could configure one could not the
     /// other.
     pub fn for_taxonomy(&self, taxonomy: &str, locale: &str) -> String {
-        let path = expand(
-            TAXONOMY_ROUTE,
-            &[("taxonomy", &crate::db::term_slug(taxonomy))],
-        );
+        let path = expand(TAXONOMY_ROUTE, &[("taxonomy", &term::slug(taxonomy))]);
         self.finish(locale, &path)
     }
 
@@ -124,8 +122,8 @@ impl Resolver {
         let path = expand(
             TERM_ROUTE,
             &[
-                ("taxonomy", &crate::db::term_slug(taxonomy)),
-                ("term", &crate::db::term_slug(term)),
+                ("taxonomy", &term::slug(taxonomy)),
+                ("term", &term::slug(term)),
             ],
         );
         self.finish(locale, &path)

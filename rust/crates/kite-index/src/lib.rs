@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub mod dump;
+pub mod git;
 pub mod metajson;
 pub mod verify;
 pub mod write;

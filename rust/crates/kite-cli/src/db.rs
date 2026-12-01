@@ -38,8 +38,9 @@ use std::path::PathBuf;
 
 use turso::{Builder, Connection, Database, Value};
 
-use crate::query::{Cursor, Page, Query, SortKey};
+use kite_site::term;
 
+use crate::query::{Cursor, Page, Query, SortKey};
 /// The columns an item is read from. Spelled out rather than `SELECT *` so that
 /// a schema that grows a column cannot silently shift what is read into what.
 const COLUMNS: &str = "id, kind, slug, title, status, locale, locator, path, revision, \
@@ -522,7 +523,7 @@ fn where_clause(query: &Query, with_cursor: bool) -> (String, Vec<Value>) {
             continue;
         }
         let mut args = vec![Value::Text(taxonomy.clone())];
-        args.extend(terms.iter().map(|term| Value::Text(term_slug(term))));
+        args.extend(terms.iter().map(|name| Value::Text(term::slug(name))));
         parts.push((
             format!(
                 "id IN (SELECT content_id FROM terms WHERE taxonomy = ? AND slug IN ({}))",
@@ -532,10 +533,10 @@ fn where_clause(query: &Query, with_cursor: bool) -> (String, Vec<Value>) {
         ));
     }
     for (taxonomy, terms) in &query.terms_all {
-        for term in terms {
+        for name in terms {
             parts.push((
                 "id IN (SELECT content_id FROM terms WHERE taxonomy = ? AND slug = ?)".to_owned(),
-                vec![Value::Text(taxonomy.clone()), Value::Text(term_slug(term))],
+                vec![Value::Text(taxonomy.clone()), Value::Text(term::slug(name))],
             ));
         }
     }
@@ -646,36 +647,6 @@ fn cursor_arg(field: &str, value: &str) -> Value {
         "published_at" | "updated_at" | "created_at" => Value::Integer(value.parse().unwrap_or(0)),
         _ => Value::Text(value.to_owned()),
     }
-}
-
-/// A term's page address, which is not the same thing as a slug: it folds ASCII
-/// case and turns spaces and slashes into dashes, and it leaves every other
-/// character alone.
-///
-/// Public within the crate because a taxonomy's page is addressed the same way
-/// as its terms': `url::Resolver` needs it to say where `/tags/` lives.
-pub(crate) fn term_slug(term: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = true;
-    for character in term.trim().chars() {
-        match character {
-            '/' | ' ' | '\t' => {
-                if !last_dash {
-                    out.push('-');
-                    last_dash = true;
-                }
-            }
-            'A'..='Z' => {
-                out.push(character.to_ascii_lowercase());
-                last_dash = false;
-            }
-            other => {
-                out.push(other);
-                last_dash = false;
-            }
-        }
-    }
-    out.trim_matches('-').to_owned()
 }
 
 fn placeholders(count: usize) -> String {

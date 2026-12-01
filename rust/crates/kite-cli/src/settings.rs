@@ -560,7 +560,7 @@ fn check_category(name: &str) -> String {
     if name.chars().any(char::is_control) {
         return "a category cannot hold line breaks or other control characters".to_owned();
     }
-    if crate::db::term_slug(name).is_empty() {
+    if kite_site::term::slug(name).is_empty() {
         return "a category needs more than spaces, slashes and dashes".to_owned();
     }
     String::new()

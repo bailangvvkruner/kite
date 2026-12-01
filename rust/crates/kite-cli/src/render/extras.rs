@@ -17,8 +17,9 @@ use axum::response::{IntoResponse, Response};
 use chrono::SecondsFormat;
 
 use crate::account::{RangeError, wanted};
-use crate::render::site::{Planned, PlannedItem, Site, generator, term_slug};
+use crate::render::site::{Planned, PlannedItem, Site, generator};
 use crate::render::time;
+use kite_site::term;
 
 /// One file of the site that is not a page.
 pub struct Extra {
@@ -300,7 +301,7 @@ fn categories(item: &PlannedItem) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for (_, terms) in taxonomies {
         for term in terms {
-            let slug = term_slug(term);
+            let slug = term::slug(term);
             if slug.is_empty() || seen.contains(&slug) {
                 continue;
             }

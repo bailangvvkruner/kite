@@ -174,19 +174,30 @@ func changeTerm(t *testing.T, p *pair, what, method, taxonomy, term, body string
 }
 
 // sameTermRead compares one read of a term on both sides.
+//
+// The tag is compared exactly, which only holds where no write has stamped its
+// own moment into the files: a deletion records when it happened, and two
+// copies deleted a second apart have two revisions to fingerprint. A read that
+// follows such a write is compared by `sameTermAnswer` instead, which checks
+// that the tag is a term's without demanding the digits.
 func sameTermRead(t *testing.T, p *pair, taxonomy, term string) *httptest.ResponseRecorder {
 	t.Helper()
-	want := termSend(t, p.fromGo, http.MethodGet, termPathOf(taxonomy, term), "", "")
-	got := termSend(t, p.fromRust, http.MethodGet, termPathOf(taxonomy, term), "", "")
-	// The two projects hold the same files here, so the tag fingerprinting them
-	// has to be the same string -- which is what lets a change send the tag
-	// back to either side without knowing which one it read.
+	want, got := termReadOnEachSide(t, p, taxonomy, term)
 	if a, b := want.Header().Get("ETag"), got.Header().Get("ETag"); a != b {
 		t.Fatalf("GET %s/%s: ETag: go %q, rust %q\n  go:   %s\n  rust: %s",
 			taxonomy, term, a, b, want.Body, got.Body)
 	}
 	sameTermAnswer(t, "GET "+taxonomy+"/"+term, want, got)
 	return want
+}
+
+// termReadOnEachSide asks both sides for one term and hands back what each
+// answered, without deciding how their tags are to be compared.
+func termReadOnEachSide(t *testing.T, p *pair, taxonomy, term string) (want, got *httptest.ResponseRecorder) {
+	t.Helper()
+	want = termSend(t, p.fromGo, http.MethodGet, termPathOf(taxonomy, term), "", "")
+	got = termSend(t, p.fromRust, http.MethodGet, termPathOf(taxonomy, term), "", "")
+	return want, got
 }
 
 // aPairFiledLikes is a pair of projects whose posts are filed as the caller
@@ -529,7 +540,14 @@ func TestTheRustApiReadsATermsTrashAsTheGoSideDoes(t *testing.T) {
 	}
 	sameFiles(t, "the same item trashed", p.goRoot, p.rustRoot)
 
-	want := sameTermRead(t, p, "tags", "Notes")
+	// Each side deleted the same item at its own moment, so the two files may
+	// carry two deletion times and therefore two revisions -- the one thing two
+	// copies of a project cannot share. Both sides must fingerprint the set
+	// they actually wrote, which is what `sameTermAnswer` checks: the tag is a
+	// term's tag (not an item's revision), and everything else about the answer
+	// agrees.
+	want, got := termReadOnEachSide(t, p, "tags", "Notes")
+	sameTermAnswer(t, "GET tags/Notes", want, got)
 	var detail struct {
 		Term  string `json:"term"`
 		Count int    `json:"count"`

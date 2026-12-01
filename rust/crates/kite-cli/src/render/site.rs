@@ -20,6 +20,7 @@ use crate::render::time::{self, Date};
 use crate::url::Style;
 use kite_site::config::{Any, Config};
 use kite_site::scan;
+use kite_site::term;
 use kite_site::types::{self, Kind, Order};
 
 /// What answering one path came to.
@@ -769,7 +770,7 @@ impl Site {
                     let list = address(&self.prefix, self.style, &kind_slug_of(kind, &self.kinds));
                     paginate(self.style, &list, *page)
                 }
-                Route::Taxonomy { name } => address(&self.prefix, self.style, &term_slug(name)),
+                Route::Taxonomy { name } => address(&self.prefix, self.style, &term::slug(name)),
                 Route::Term {
                     taxonomy,
                     term,
@@ -778,7 +779,7 @@ impl Site {
                     let base = address(
                         &self.prefix,
                         self.style,
-                        &format!("{}/{}", term_slug(taxonomy), term),
+                        &format!("{}/{}", term::slug(taxonomy), term),
                     );
                     paginate(self.style, &base, *page)
                 }
@@ -1049,7 +1050,7 @@ impl Site {
     }
 
     fn taxonomy(&self, name: &str) -> anyhow::Result<String> {
-        let base = self.join(&term_slug(name));
+        let base = self.join(&term::slug(name));
         // Terms are counted by the address they share, not the way they were
         // written: an item tagged Go and one tagged go are one term. The
         // spelling used most names it, and the listing is most used first.
@@ -1088,7 +1089,7 @@ impl Site {
             terms: terms
                 .into_iter()
                 .map(|(term, count)| TermCountCtx {
-                    url: self.join(&format!("{}/{}", term_slug(name), term_slug(&term))),
+                    url: self.join(&format!("{}/{}", term::slug(name), term::slug(&term))),
                     name: term,
                     count,
                 })
@@ -1111,7 +1112,7 @@ impl Site {
             })
             .collect();
         let size = self.page_size();
-        let base = self.join(&format!("{}/{term}", term_slug(taxonomy)));
+        let base = self.join(&format!("{}/{term}", term::slug(taxonomy)));
         let at = self.slice(&listing, page, size);
         let name = self.term_name(taxonomy, term);
         let ctx = Ctx {
@@ -1341,7 +1342,7 @@ impl Site {
     }
 
     fn term_url(&self, term: &Term) -> String {
-        self.join(&format!("{}/{}", term_slug(&term.taxonomy), term.slug))
+        self.join(&format!("{}/{}", term::slug(&term.taxonomy), term.slug))
     }
 
     fn years(&self, pages: &[&Page]) -> Vec<YearGroup> {
@@ -1370,7 +1371,7 @@ impl Site {
             .iter()
             .filter(|name| pages.iter().any(|page| page.uses(name)))
             .map(|name| LinkCtx {
-                url: self.join(&term_slug(name)),
+                url: self.join(&term::slug(name)),
                 name: self.taxonomy_title(name),
             })
             .collect()
@@ -1594,7 +1595,7 @@ fn page(
             terms.iter().map(move |name| Term {
                 taxonomy: taxonomy.clone(),
                 name: name.clone(),
-                slug: term_slug(name),
+                slug: term::slug(name),
             })
         })
         .collect();
@@ -1875,7 +1876,7 @@ fn routes(
 
     for taxonomy in taxonomies {
         routes.insert(
-            key(&address(&prefix, style, &term_slug(taxonomy))),
+            key(&address(&prefix, style, &term::slug(taxonomy))),
             Route::Taxonomy {
                 name: taxonomy.clone(),
             },
@@ -1887,7 +1888,7 @@ fn routes(
             let base = address(
                 &prefix,
                 style,
-                &format!("{}/{}", term_slug(&term.taxonomy), term.slug),
+                &format!("{}/{}", term::slug(&term.taxonomy), term.slug),
             );
             let total = pages
                 .iter()
@@ -1943,27 +1944,6 @@ fn external(path: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')),
         _ => false,
     }
-}
-
-/// A term as it appears in a URL: lower case, spaces and slashes as dashes.
-pub(crate) fn term_slug(term: &str) -> String {
-    let mut out = String::new();
-    let mut dash = true;
-    for ch in term.trim().chars() {
-        match ch {
-            '/' | ' ' | '\t' => {
-                if !dash {
-                    out.push('-');
-                    dash = true;
-                }
-            }
-            ch => {
-                out.push(ch.to_ascii_lowercase());
-                dash = false;
-            }
-        }
-    }
-    out.trim_matches('-').to_owned()
 }
 
 /// How many pages `total` items make at `size` a page, never fewer than one.

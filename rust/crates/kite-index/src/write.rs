@@ -32,6 +32,7 @@ pub const PATH: &str = ".kite/cache/index.db";
 pub const SCHEMA_VERSION: i64 = 6;
 
 const META_SCHEMA_VERSION: &str = "schema_version";
+const META_GIT_HEAD: &str = "git_head";
 
 /// Mirrors git's "racy timestamp" rule.
 ///
@@ -114,13 +115,15 @@ impl Writer {
     ///
     /// The walk is stat only; a file is re-read just when its size or mtime
     /// differs from the recorded values, or when the racy timestamp rule
-    /// applies. An item that will not parse becomes a problem and not a stop:
-    /// one broken post should print a line, not hide the rest of the site.
+    /// applies, or when git reports that the checkout moved it. An item that
+    /// will not parse becomes a problem and not a stop: one broken post should
+    /// print a line, not hide the rest of the site.
     pub async fn reconcile(&self, kinds: &[Kind]) -> Result<(Stats, Vec<Problem>), Error> {
         let mut stats = Stats::default();
         let mut problems = Vec::new();
 
         let known = self.known_files().await?;
+        let forced = self.forced_by_git().await?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
@@ -158,7 +161,8 @@ impl Writer {
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or_default();
 
-            if let Some(prev) = known.get(&item.path)
+            if !forced.contains(&item.path)
+                && let Some(prev) = known.get(&item.path)
                 && !needs_reread(prev, size, mtime_ns)
             {
                 stats.skipped += 1;
@@ -197,6 +201,7 @@ impl Writer {
         }
 
         stats.problems = problems.len();
+        self.record_git_head().await?;
         Ok((stats, problems))
     }
 
@@ -212,8 +217,41 @@ impl Writer {
         ] {
             self.index.execute(statement).await?;
         }
-        self.index.set_meta(META_SCHEMA_VERSION, "").await?;
+        // The commit the old index last saw describes rows that no longer
+        // exist, so it goes before the pass reads it: a rebuild re-reads every
+        // file anyway, and a stale head left beside a full re-read would force
+        // the same diff again on the next incremental pass.
+        self.index.set_meta(META_GIT_HEAD, "").await?;
         self.reconcile(kinds).await
+    }
+
+    /// The content paths git says a checkout moved since the index last ran.
+    ///
+    /// An empty set means git had nothing extra to force, which is the
+    /// ordinary case: the tree is not a repository, or it is on the commit the
+    /// index already saw, or the diff could not be read. Each of those is safe,
+    /// because the stat walk is still authoritative.
+    async fn forced_by_git(&self) -> Result<BTreeSet<String>, Error> {
+        let previous = self.index.meta(META_GIT_HEAD).await?.unwrap_or_default();
+        let Some(current) = crate::git::head(&self.root) else {
+            return Ok(BTreeSet::new());
+        };
+        if previous.is_empty() || previous == current {
+            return Ok(BTreeSet::new());
+        }
+        Ok(crate::git::changed(&self.root, &previous, &current).unwrap_or_default())
+    }
+
+    /// Remembers the commit the rows just written were read from.
+    ///
+    /// Recording it only after the pass is what makes a pass that ran on a
+    /// checkout it could not diff re-read those files next time, rather than
+    /// storing a head whose rows were never written.
+    async fn record_git_head(&self) -> Result<(), Error> {
+        let Some(head) = crate::git::head(&self.root) else {
+            return Ok(());
+        };
+        self.index.set_meta(META_GIT_HEAD, &head).await
     }
 
     async fn known_files(&self) -> Result<BTreeMap<String, FileRow>, Error> {
@@ -347,7 +385,7 @@ impl Writer {
                             item.id.as_str().into(),
                             taxonomy.as_str().into(),
                             term.as_str().into(),
-                            crate::write::term_slug(term).into(),
+                            kite_site::term::slug(term).into(),
                             (position as i64).into(),
                         ],
                     )
@@ -422,72 +460,48 @@ fn json_list(items: &[String]) -> Result<String, String> {
     serde_json::to_string(items).map_err(|err| err.to_string())
 }
 
-/// The slug of a term, which is not the slug of a title.
-///
-/// A title's slug is a URL segment, so everything a path cannot hold is either
-/// escaped or dropped. A term is a label a reader wrote -- `C++`, `.NET`, `C#`
-/// -- and its slug is the label lowercased with its spaces turned into dashes,
-/// because a taxonomy URL has to name it and `/admin/` groups by it. Dropping
-/// the `++` would file `C++` under `c` and merge it with `C`.
-///
-/// This is `content.TermSlug` on the Go side, and the two must agree: the slug
-/// is a column, and `/api/v1/taxonomies` answers with it.
-pub fn term_slug(term: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = true;
-    for ch in term.trim().chars() {
-        match ch {
-            '/' | ' ' | '\t' => {
-                if !last_dash {
-                    out.push('-');
-                    last_dash = true;
-                }
-            }
-            _ => {
-                out.extend(ch.to_lowercase());
-                last_dash = false;
-            }
-        }
-    }
-    out.trim_matches('-').to_owned()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // The rule itself lives in `kite_site::term`, which is where every other
+    // reader of it looks; these say that the column this writer fills is the
+    // one that rule produces, because the same slug decides a page's address.
+    use kite_site::term::slug;
 
     // A term keeps the characters a title would drop. `slugify` would answer
     // `c` for `C++`, filing it under the same slug as `C`.
     #[test]
     fn a_term_slug_keeps_what_a_path_would_drop() {
-        assert_eq!(term_slug("C++"), "c++");
-        assert_eq!(term_slug(".NET"), ".net");
-        assert_eq!(term_slug("C#"), "c#");
-        assert_eq!(term_slug("node.js"), "node.js");
+        assert_eq!(slug("C++"), "c++");
+        assert_eq!(slug(".NET"), ".net");
+        assert_eq!(slug("C#"), "c#");
+        assert_eq!(slug("node.js"), "node.js");
     }
 
     #[test]
     fn spaces_and_slashes_become_dashes() {
-        assert_eq!(term_slug("Machine Learning"), "machine-learning");
-        assert_eq!(term_slug("a/b"), "a-b");
-        assert_eq!(term_slug("a  b"), "a-b");
-        assert_eq!(term_slug("a/b c"), "a-b-c");
+        assert_eq!(slug("Machine Learning"), "machine-learning");
+        assert_eq!(slug("a/b"), "a-b");
+        assert_eq!(slug("a  b"), "a-b");
+        assert_eq!(slug("a/b c"), "a-b-c");
         // And a dash at either end is not part of the slug.
-        assert_eq!(term_slug(" a "), "a");
-        assert_eq!(term_slug("//a//"), "a");
+        assert_eq!(slug(" a "), "a");
+        assert_eq!(slug("//a//"), "a");
     }
 
     #[test]
     fn a_term_of_nothing_has_no_slug() {
-        assert_eq!(term_slug(""), "");
-        assert_eq!(term_slug("   "), "");
-        assert_eq!(term_slug("///"), "");
+        assert_eq!(slug(""), "");
+        assert_eq!(slug("   "), "");
+        assert_eq!(slug("///"), "");
     }
 
-    // Case folds both ways, so that `Go` and `go` cannot be filed apart.
+    // Case folds both ways, so that `Go` and `go` cannot be filed apart. Only
+    // ASCII folds: `ÉTÉ` keeps its accents, as the column the Go side writes
+    // does, which the Go parity test in internal/index compares row by row.
     #[test]
     fn case_folds() {
-        assert_eq!(term_slug("Go"), "go");
-        assert_eq!(term_slug("GO"), "go");
+        assert_eq!(slug("Go"), "go");
+        assert_eq!(slug("GO"), "go");
+        assert_eq!(slug("\u{00C9}T\u{00C9}"), "\u{00C9}t\u{00C9}");
     }
 }
