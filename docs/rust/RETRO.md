@@ -5014,3 +5014,106 @@ S61 学会了“顺序就是规格”（连 GitHub：问完再写，所以拒绝
 与 `N item(s) in the index`）与 `list`/`publish`。
 
 ---
+
+## S67（2026-12-01）：一次写要问网络，问的是“这个版本存在吗”
+
+> 这是 S67 的复盘。S66 的条目在上面。
+> 数字：api-cover **63/3/0**（作答 63、未搬 3、差异 0）、`cargo test --workspace` **557**、
+> `kite-cli --bins` **365**、Rust **111 文件 / 56,098 行 / 543 `#[test]` + 15 `#[tokio::test]`**
+> （属性 558，其中 1 条 `#[cfg(unix)]` 在 Windows 上不编译，所以跑 557 条）、
+> release `kite.exe` **49,131,008 B**、`kite-index.exe` **33,791,488 B**、
+> `go test ./internal/serve/` **ok 499.906s**、`go test ./internal/index/` **ok 10.840s**。
+
+### 一句话
+
+**这一轮搬的是“唯一一条答案取决于别人怎么答”的写：它问的是一台不在这台机器上的服务器，
+所以它有两种都不算失败的结局——钉上版本并记下摘要，或者只钉版本。**
+
+`POST /api/v1/site/pin` 把本进程自己那个 release 写进 `kite.lock`，让 `kitew` 与它的部署流程
+用“预览时那个 Kite”来构建站点。它问的三个问题按顺序就是它的规格：能不能写（405 `read_only`）、
+这个二进制有没有名字（源码构建是 409 `conflict`，句子带版本号）、那个 release 有没有 `checksums.txt`
+（有就记 `sha256:<hex>`；404 是 409 `no_release`；其他任何失败都只钉版本、不记摘要）。
+
+### 这一轮真正发生的事
+
+1. **`pin.rs`（308 行：1–233 行是路由本体，234–308 行是 4 条单测）。** 版本规则复用 S66 已有的 `release::names_release`
+   （Go `kitew.Release` 的同一套：三段数字 + 可选 pre-release，`-dirty` 不算 release），
+   写盘复用 `lock::File::bytes()` 与 `settings::write_atomically`。
+   取摘要的那一段刻意照抄 Go 的三个细节：**20 秒超时**（`kitew.Pin` 的 `context.WithTimeout`）、
+   **`io.LimitReader` 的 1 MiB 是“截断”而不是“拒绝”**、**`  kite_<version>_` 的搜索是在字节上**
+   （`bytes.Contains`）而不是在重新解码出的文本上。
+   写盘失败时用 `anyhow::Result` 回给调用方再套 `internal()`，因为 `Result<(), Response>` 会触发
+   `clippy::result_large_err`——这是 clippy 替我们说出“错误分支不该扛着一个响应”。
+
+2. **`internal/serve/pin_parity_test.go`（345 行，5 个用例）。** 每个用例都同时比答案与文件：
+   read-only 拒绝、源码构建的拒绝、钉上一个真 release（假 release 服务器供 `checksums.txt`）、
+   一个从未发布的 release、一个答 500 的镜像。前两个用例是 `dev` 二进制也能比的，后三个需要
+   **一个真的说了版本的二进制**，于是写了 `KITE_VERSION=0.1.7 cargo build --release` 到
+   `D:\aaa\tmp\s67-stamped`，用 `KITE_RUST_BIN` 指过去跑：
+
+   ```
+   --- PASS: TestTheRustApiRefusesAPinItMayNotMake (1.05s)
+   --- SKIP: TestTheRustApiRefusesToPinABuildFromSource (0.04s)   # 瀹冨凡缁忎笉鍙簮鐮佹瀯寤轰簡
+   --- PASS: TestTheRustApiPinsTheReleaseItRuns (1.58s)
+   --- PASS: TestTheRustApiRefusesAPinTheDownloadsDoNotHave (1.06s)
+   --- PASS: TestTheRustApiPinsWithoutADigestWhenTheListCannotBeFetched (1.60s)
+   ok  github.com/kite-plus/kite/internal/serve  5.411s
+   ```
+   在 `dev` 二进制上相反：前两个绿、后三个 SKIP（各带一句原因）。**一条测试两种运行都要跑过**，
+   否则“跳过”会被读成“通过”。
+
+3. **两个未知量的先后：版本 → 地址 → 子进程。** 下载地址必须**在 Rust 子进程启动之前**就设好
+   （`serve.StartImplOn` 不传 `Env`，子进程继承本进程的环境），而地址依赖版本，版本又只有问二进制才知道。
+   所以测试先跑一次 `kite version --json`（`rustRelease()`），拿到 release 之后再起 pair。
+   第一版测试把这两件事写反了（先 start，再 `t.Setenv`），还加了一堆断言想补救；
+   最后一句话就删掉了：**顺序错了的补救写不出证据，只有顺序对才写得出。**
+
+### 这一轮没做到的事（写出来，不藏）
+
+- **“1 MiB 是截断不是拒绝”没有证人。** 我第一版写的是 `.take((1 << 20) + 1)` 然后 `data.len() > 1 << 20`
+  就 `Answer::Other`（=不记摘要），而 Go 的 `io.LimitReader` 只是把超过的部分丢掉、照常算摘要。
+  这条差异在写的时候被读出来的，不是测试抓到的：假服务器只发几十字节的清单。
+  现在代码对了，但**没有任何一条测试问过“1 MiB 之后的字节算不算”**（§7-170）。
+- **“`kite.lock` 读不出来就 500”没有对拍。** Go 的 `pinKite` 在读不出锁时返回 `lockError`，
+  被 `failErr` 兜底成 500 `internal`；本侧 `record()` 返回 `anyhow` 再 `internal()`，句子逐字对上，
+  但“锁坏了”这条路上两边的答案没有任何测试比过（§7-171）。
+- **`GET /openapi.json` 与两条单个附件的写仍是 501。** 这三条与这一轮无关，只是计数要更新：
+  `api-cover.ps1` 现在给出 **63 / 3 / 0**，而 `impl_parity_test.go` 的“不能作答”列表从 3 条减到 2 条。
+- **`/site/pin` 没有 CLI 面。** Go 那边 `kite wrapper` 也会钉 release（并且写 `kitew`/`kitew.ps1`）；
+  本轮只搬了 API 这一半。`wrapper` 是下一批 CLI 命令里的第一条，不是这一轮的残留。
+
+### 留下的规则
+
+- **铁律 #231**：一条**验证顺序有依赖**的证据，只能在依赖满足之后才写。
+  `POST /site/pin` 的答案取决于“下载地址”与“二进制版本”两件事，而地址由版本决定；
+  测试里先起子进程再设地址，等于让子进程带着旧环境去问新问题——断言写得再多也只是在解释一个错的前提。
+  这类测试的形状是：**先问二进制，再定地址，最后起 pair**。
+- **铁律 #232**：改回一个文件之后，如果 size 与 mtime 都没变，`cargo` 不会重编，
+  于是“改回来就变绿”这句话是**假的证人**。本轮第一次恢复变异时实际发生的就是这个：
+  `Copy-Item` 把 `pin.rs` 换回去，`cargo build` 只用 0.68s 说 Finished，测试**仍然红**，
+  直到 `(Get-Item pin.rs).LastWriteTime = Get-Date` 再编 28s 才绿。
+  **变异测试的“恢复后转绿”必须包含一次强制的重编**，否则得到的是“同一个变异跑了两遍”。
+- **D332**：`POST /site/pin` 的三个问题按固定顺序问，顺序就是规格：先 read-only（不读任何东西）、
+  再“二进制有没有名字”（不碰网络）、最后才取摘要。Go 的 `handlePin` 就是这个顺序，
+  而它也保证了两件小事：只读部署上的源码构建答 `read_only`，不是答 `conflict`。
+- **D333**：取摘要失败分三类而不是两类。**404 = 这个 release 从未发布**（409 `no_release`，句子是
+  store 的 `no such release: Kite <v> was never released`）；**200 但清单里没有本 release 的归档**
+  与**其余一切失败**（500、网络断、线程消失）都归“答不出摘要”，于是只钉版本、`checksums: false`。
+  多出来的第三类是 Go 的 `kitew.Pin` 原本就有的：`bytes.Contains` 那一行不是装饰。
+- **D334**：钉子写 `kite.lock` 不复用 `package::write_lock`（它是 private，且会“空则删文件”）。
+  一个钉子的锁永远非空（`kite` 这一个键就在），所以两个写法的结果逐字节相同；
+  这不是“懒得复用”，是“复用会多一条不可能走到的分支”。
+- **D335**：答复不是钉子，而是**刚写下文件读回来的 `KiteRelease`**（与 `/site` 同一个投影）：
+  studio 不必再发一次请求就能重画面板；而“写完立即读回”也让这条路由顺手验了自己的写。
+- **D336**：需要一段网络的测试，形状是**先问二进制 → 再定地址 → 最后起 pair**。
+  `serve.StartImplOn` 不传 `Env`，子进程继承的是启动那一刻的环境；地址又由版本决定。
+  反了顺序再加断言，只是在解释一个错前提（铁律 #231）。
+
+### 下一轮
+
+单个附件的 `PUT`/`DELETE`（`Go` 答 404，`api-cover` 的那两条），然后 `GET /openapi.json`
+（运行时从路由表生成的 943 行描述，单独一轮）。再之后 CLI：`wrapper`（连带把这一轮的
+`site/pin` 接到命令行上）、`index`、`list`/`publish`。
+
+---
+

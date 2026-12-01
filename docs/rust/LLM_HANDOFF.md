@@ -20,14 +20,18 @@
 - Rust 侧：`rust/` workspace，两 crate，只有 `kite version` 一条命令。
 - 验收状态：`kite version` 与 `kite version --json` 的 stdout / stderr / 退出码与 Go 二进制逐字节一致（唯一归一化项：工具链名 `go1.27.4` ↔ `rust1.100.0`）。
 
-> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.61（S66）与 §7。
-> 一句话现状（S66 结束，2026-12-01）：**索引的写第一次有了对拍，而它一上来就报了两个真分歧**。
-> API 仍是 **62 作答 / 4 条 501**（S66 没动路由）；**CLI** Go 21 / Rust 9 也没动。
-> 本轮还的是 S65 记下的债：**四份 slug 规则（不是三份）删成一份 `kite_site::term::slug`**，
-> 19 处生产调用点改读它。错的那份是 `kite-index/src/write.rs` 的 `to_lowercase()`（Unicode 折叠，
-> `ÉTÉ` → `été`，Go 写 `ÉtÉ`），而它正是 `terms.slug` 这一列的唯一写手、也正好是唯一没被任何测试问过的一份。
-> 同一条写侧对拍的第二条子用例又抓到：**本侧的写根本不看 git**（同尺寸同 mtime 的 checkout 不会被重读），
-> 于是本轮新增 `kite-index/src/git.rs` 与 `meta.git_head`（写侧对拍比**整个** dump，D328–D331、§5.61）。
+> 下面这张表是 **S1 当天**的切面，不是当前状态；最新进度看 §5.62（S67）与 §7。
+> 一句话现状（S67 结束，2026-12-01）：**最后一条“要问别人”的写也搬了；它问的是“这个版本存在吗”，
+> 而它能把两种都不算失败的结局分开答。**
+> API **63 作答 / 3 条 501**（S67 答上 `POST /site/pin`）；**CLI** Go 21 / Rust 9 未动。
+> **钉子**（S67）：`POST /site/pin` 把本进程那个 release 写进 `kite.lock`。三个问题按顺序问：
+> 能不能写（405 `read_only`）→ 这个二进制有名字吗（源码构建 409 `conflict`，句子带版本）→
+> 那个 release 有 `checksums.txt` 吗（有就记 `sha256:<hex>`；404 是 409 `no_release`；其余一切失败只钉版本，
+> `checksums:false`）。答复不是钉子而是 `GET /site` 那份描述的全文，因为它就是刚写下文件读回来的
+> （D332–D336、§5.62）。两个教训在测试侧不在实现侧：**顺序有依赖的证据只能在依赖满足后写**（铁律 #231），
+> **“改回来就变绿”必须有强制重编**（铁律 #232）。
+> **索引的写**（S66）：第一次有对拍，一上来就报了两个真分歧（四份 slug 规则里唯一没证人的那份错、
+> 本侧的写不看 git）；新增 `kite-index/src/git.rs` 与 `meta.git_head`（D328–D331、§5.61）。
 > **词条的三条**（S65）：`GET`/`PUT`/`DELETE /taxonomies/{tax}/{term}`，它们是**一个集合的三个动作**：
 > ETag 盖住整个集合（`term:` + 排序 id/revision 的 sha256 前 16 字节），改名先问完整个集合才写第一个字节，
 > 409 带回当前 ETag。改完的答复从**刚写下的文件**投影（`excerpt_of` 只写一遍，D323–D327、§5.60）。
@@ -50,7 +54,7 @@
 > 构建侧 S62 动过一处：两份文件用同一个 id 现在和 Go 一样 exit 1（`kite_site::claim`，D315）。
 > **`--impl=rust`（Go 主机 + Rust 子进程）**：S60 修掉了路上的三个真 bug——
 > 索引读句柄污染本进程的写（D303）、交接少传 `--admin`（D305）、页面压缩之后再注入脚本（D304）。
-> 交接对拍 `go test ./internal/serve/ -run TestTheRust` S66 重跑全绿（全套 514.104s）。
+> 交接对拍 `go test ./internal/serve/ -run TestTheRust` S67 重跑全绿（全套 499.906s）。
 > S64 又在这条路上改了一处 Go：`X-Forwarded-Host`（D322），否则子实现会拒掉 studio 自己的写。
 > **索引器在 Rust 手里**（S50）：turso `=0.9.0-pre.6`，reconcile 与 Go 全量对拍，磁盘变更后自动重建（S51）；
 > S66 起它也像 Go 一样看 git（同尺寸同 mtime 的 checkout 会被重读，`meta.git_head`，D329）。
@@ -59,16 +63,16 @@
 > 站点渲染（S36）两站 66/67 页逐字节（剩 1 页是高亮块内部，§7-84）；性能（S47）14 胜 0 负。
 > **e2e 20 / 1**：Go 与 `--impl=rust` 各跑一遍，**红的是同一条 `github.spec.ts`**，
 > 而它红在**前端定位竞态**（spec 自己打桩了 API），不是 `PUT /github`（§7-119、§5 的四个 bug 一节）。
-> 下一步的优先级仍由“用户会不会撞到”决定：`GET /openapi.json` → `POST /site/pin`
-> 与单个附件那两条 → 剩下的 12 条 CLI。词条名那三条已在 S65 搬完（§5.60）。
-> S66 的结论只有一句：**“没搬的东西”在进度表上看得见，“没人问的东西”看不见**——而那才是错的那些。
+> 下一步的优先级仍由“用户会不会撞到”决定：单个附件那两条 → `GET /openapi.json`
+> → 剩下的 12 条 CLI（先 `wrapper`，它会把这个钉子的 CLI 面补上）。词条名那三条已在 S65 搬完（§5.60）。
+> S67 的结论是：**一条会问网络的写，它的规格长在“网络怎么答”上**——不是“发了请求就行”。
 
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
 | R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify/write 已与 Go 对拍（写侧对拍 S66 补上） |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
-| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）+ 主题的装与删（S63）+ 插件写面与 origin 门（S64）+ 词条三条（S65）；剩 4 条边角 |
+| R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）+ 主题的装与删（S63）+ 插件写面与 origin 门（S64）+ 词条三条（S65）+ 钉子（S67）；剩 3 条边角 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
 | R6 静态文件与压缩 | 已完成 | 13/14 用例快于 Go，1 持平 |
 | R6b 服务端即构建产物 | 已完成（S43–S45） | 后台重建 → `public/` → 直接发字节；14 用例 12 胜 2 平 0 负 |
@@ -842,6 +846,15 @@ go test -count=1 -run Parity -v ./internal/cli/
      `meta` 表里的 `git_head` 与 `schema_version` 一样是 read model 的一部分。只比 `contents`/`terms`/`files`
      会漏掉“本侧根本没记 head”这一整类分歧；而 `git diff prev..head` 说变了的文件必须重读，
      因为一次 checkout 可以把文件换成**同尺寸、同 mtime**的字节（D329、§5.61）。
+231. **[S67] 一条验证顺序有依赖的证据，只能在依赖满足之后才写**：`POST /site/pin` 的答案取决于
+     “二进制叫哪个 release”与“下载地址指向哪”，而地址由版本决定；测试里先起子进程（它继承**启动那一刻**
+     的环境）再改地址，等于让子进程带着旧环境去问新问题——之后再多的断言也只是在解释一个错前提。
+     这类测试的形状固定为：**先问二进制，再定地址，最后起 pair**。当你想加一条“补救断言”时，
+     先删掉它看测试还行不行；行就说明顺序对了（§5.62）。
+232. **[S67] “改回来就变绿”必须包含一次强制重编**：`Copy-Item` 恢复一个 `.rs`，size 与 mtime 都保持
+     原样时 cargo 不重编——0.68s 的 `Finished` 与仍然红的用例，看起来像“变异没被撤销”。
+     变异测试的恢复步骤是：拷回 → **改 mtime** → 重编 → 跑；否则你得到的是“同一个变异跑了两遍”，
+     而那句“恢复后转绿”没有证人（§5.62）。
 
 ---
 
@@ -5765,9 +5778,101 @@ Go 清的是 `meta.git_head`。空 `schema_version` 会让**下一遍打开数�
 **没做到的**：`kite-index verify` 仍只看 stat 不看 git（§7-168）；`git.rs` 的 `head`/`changed`/超时/
 抽干管道只有 Go 侧那一条 subtest（§7-169）。
 
----
+### 5.62 S67：钉子——一条答案取决于别人怎么答的写
+
+`POST /api/v1/site/pin` 是 S67 之前剩下四条 501 里按 §7 优先级排第二的那一条。它把本进程自己那个 release 写进
+`kite.lock`，让 `kitew` 与它的部署流程用"预览时那个 Kite"来构建站点。搬它不是靠新地基，
+而是把已有的两块（`release::names_release` 与 `lock::File::bytes`）接上一条网络调用。
+
+#### 一、三个问题，顺序是规格
+
+| 顺序 | 问题 | 答 | 句子 |
+|---|---|---|---|
+| 1 | 这个部署能写吗 | 405 `read_only` | `this server is read only` |
+| 2 | 这个二进制有名字吗 | 409 `conflict` | `this Kite, <version>, is a build from source, which no release stands for` |
+| 3 | 这个 release 有 `checksums.txt` 吗 | 200，记 `sha256:<hex>` | — |
+| 3' | 同上，但答 404 | 409 `no_release` | `no such release: Kite <v> was never released` |
+| 3'' | 同上，但答 500 / 清单里没有本 release 的归档 / 线程消失 | 200，只钉版本 | `checksums:false` |
+
+第 3'' 类是 Go 的 `kitew.Pin` 原本就有的：`bytes.Contains(data, "  kite_<v>_")` 那一行不是装饰。
+搬到 Rust 时它是两处很具体的对齐：
+
+| Go | Rust | 为什么必须一致 |
+|---|---|---|
+| `io.LimitReader(body, 1<<20)` | `reader.take(1 << 20)`，读完照算摘要 | 超限是**截断**，不是"拒绝" |
+| `bytes.Contains(data, …)` | `data.windows(needle.len()).any(…)` | 搜索在**字节**上，不在重新解码的文本上 |
+| `context.WithTimeout(ctx, 20*time.Second)` | `ureq::…timeout(TIMEOUT)`，`spawn_blocking` 里跑 | 一个答人的服务器不该被一次往返扣住一个 async 线程 |
+
+**答复不是钉子，而是 `GET /site` 那份 release 描述的全文**——它就是刚写下的文件读回来的，
+所以 studio 不发第二次请求就能重画面板：
+
+```
+{"pinned":"0.1.7","checksums":true,"running":"0.1.7","wrapper":false}
+```
+
+#### 二、测试的形状：先问二进制，再定地址，最后起 pair
+
+`Rust` 侧是子进程（`serve.StartImplOn` 不传 `Env`），继承的是**启动那一刻**的环境；
+而下载地址要按 release 拼，release 只有问二进制才知道。所以顺序不能反：
+
+```go
+running := rustRelease(t)                                     // kite version --json → kitew.Release
+if running == "" { t.Skip("...stamp KITE_VERSION=0.1.7...") }
+p := pinPair(t, true, aReleaseServer(t, running, aListOf(running)))   // Setenv 在 start 之前
+```
+
+第一版把顺序写反了（先 `pinPair`，后 `t.Setenv`），然后加了一个 `KITE_DOWNLOAD_URL_PAIRED`
+的断言去"补救"。**删掉那句断言测试仍然绿**，说明顺序对了就不需要补救（铁律 #231）。
+
+五个用例，两层证人：
+
+| 用例 | dev 二进制 | stamped 二进制 |
+|---|---|---|
+| `RefusesAPinItMayNotMake`（405 `read_only`） | PASS | PASS |
+| `RefusesToPinABuildFromSource`（409 `conflict`） | PASS | SKIP（它已经不叫源码构建了） |
+| `PinsTheReleaseItRuns`（200 + 摘要） | SKIP | PASS |
+| `RefusesAPinTheDownloadsDoNotHave`（409 `no_release`） | SKIP | PASS |
+| `PinsWithoutADigestWhenTheListCannotBeFetched`（200 + 无摘要） | SKIP | PASS |
+
+**两种运行都要跑过**：SKIP 不是 PASS。stamped 那一份用独立 target 目录编（`D:\aaa\tmp\s67-stamped`），
+不改仓库的 `rust/target`：
+
+```powershell
+cd rust; $env:KITE_VERSION='0.1.7'; $env:KITE_COMMIT='ac43ef9'; $env:KITE_DATE='2026-01-02T03:04:05Z'
+$env:CARGO_TARGET_DIR='D:\aaa\tmp\s67-stamped'
+cargo build -p kite-cli --release     # 4m 14s
+```
+
+#### 三、变异测试：改回来不等于变绿
+
+把 `Answer::Missing => Err(Refusal::NeverReleased(...))` 改成 `Ok(pin)`，
+"从未发布"那条红成 `go 409 / rust 200`。把文件 `Copy-Item` 拷回去再 `cargo build`，
+28 秒的编译被短路成 **0.68s Finished**，测试**仍然红**。`(Get-Item pin.rs).LastWriteTime = Get-Date`
+之后再编 28s 才绿：**size 与 mtime 都没变的"改回来"，cargo 看不见**（铁律 #232）。
+同一件事在 `git add` 上也有（S66 的 stat-cache 陷阱），这里是它的 Rust 版。
+
+#### 四、量出来的数字
+
+| | S66 | S67 |
+|---|---|---|
+| api-cover 作答 / 未搬 / 差异 | 62 / 4 / 0 | **63 / 3 / 0** |
+| `cargo test --workspace` | 553 | **557**（属性 558，1 条 `#[cfg(unix)]` 不在 Windows 上编） |
+| `kite-cli --bins` | 361 | **365** |
+| Rust 行数 | 110 / 55,782 | **111 / 56,098**（`pin.rs` 308 + `api.rs` 5 + `main.rs` 2） |
+| 测试属性 | 539+15 | **543+15** |
+| release `kite.exe` | 49,126,912 | **49,131,008** |
+| `go test ./internal/serve/` | ok 514.104s | **ok 499.906s** |
+| Go 测试行 | 130 / 39,128 / 852 | **131 / 39,473 / 857** |
+
+#### 五、没做到的
+
+- **"1 MiB 是截断不是拒绝"没有证人**（§7-170）：假服务器只发几十字节，两处对齐都是读 Go 源码读出来的。
+- **"`kite.lock` 读不出来就 500"没有对拍**（§7-171）：句子逐字对上（`file store: …; fix the file, or delete it…`），
+  但没有任何一条测试比过"锁坏了"这条路上的两侧答案。
+- **`/site/pin` 的 CLI 面没做**：Go 的 `kite wrapper` 也钉 release 并写脚本，本轮只搬了 API 那一半。
 
 ---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -6100,6 +6205,11 @@ Go 清的是 `meta.git_head`。空 `schema_version` 会让**下一遍打开数�
 | D329 | 12-01 | **`kite-index` 自己跑 git，且任何失败都等价于“没答”** | Go 的 `Reconcile` 在 stat 走查之外还会为 `git diff prev..head -- content` 说变了的文件强制重读。一次 checkout 可以把文件换成同尺寸、同 mtime 的字节，所以 stat 不是权威。`git.rs` 的 5 秒超时、抽干管道、`GIT_TERMINAL_PROMPT=0`/`GIT_OPTIONAL_LOCKS=0` 逐项对上 `git.go`；不是仓库/没装 git/exit 非零/超时/非 UTF-8 全部算 `None`，因为 stat 走查仍能盖住（§5.61） |
 | D330 | 12-01 | **比 ETag 的“数字”还是“形状”，取决于两侧文件是否逐字节相同** | `sameTermRead` 要求两个 tag 逐字符同，只适用**两侧文件逐字节相同**的读（本轮 7 处）；一次各自发生的写（删除各自登 `deleted_at`、可能落在不同秒）之后，两个 revision 本就不同，比的是标签的形状（`sameTermAnswer`）。把它写成“两个 tag 必须不同”是猜时机（CLI 与子进程常落在同一秒），所以不那么写（§5.61） |
 | D331 | 12-01 | **`rebuild` 清 `meta.git_head`，不清 `meta.schema_version`** | Rust 的 `rebuild` 原来写 `schema_version = ""`（Go 写的是 `git_head = ""`）。空 `schema_version` 会让下一遍打开数据库时判“版本不符”、丢库重建，等于把一次 rebuild 变成两次；而旧 head 留在全量重读旁边，会让下一遍再 diff 同一批文件一次。（§5.61） |
+| D332 | 12-01 | **`POST /site/pin` 的问法是按固定顺序的三个问题，顺序就是规格** | 先 read-only（不读任何东西）→ 再“二进制有没有名字”（不碰网络）→ 最后才取摘要。Go 的 `handlePin` 就是这个顺序，而它保证了两件小事：只读部署上的源码构建答 `read_only` 而不是 `conflict`；而一个源码构建永远不会因为网络慢而先答 500（§5.62、铁律 #226） |
+| D333 | 12-01 | **取摘要失败分三类而不是两类** | 404 = 这个 release 从未发布（409 `no_release`，句子是 store 的 `no such release: Kite <v> was never released`）；**200 但清单里没有本 release 的归档**与**其余一切失败**（500、网络断、线程消失）都归“答不出摘要”，于是只钉版本 + `checksums:false`。多出来的第三类是 Go 的 `kitew.Pin` 原本就有的：`bytes.Contains(data, "  kite_<v>_")` 不是装饰 |
+| D334 | 12-01 | **钉子的写不复用 `package::write_lock`** | 后者是 private 且会“空则删文件”；一个钉子永远非空（`kite:` 这一个键就在），所以两个写法的产物逐字节相同。这不是“懒得复用”，是“复用会多一条不可能走到的分支”。取摘要那次读取则必须照抄 Go 的两处边界：`take(1<<20)` 是截断不是拒绝，搜索在字节上而不是重新解码的文本上 |
+| D335 | 12-01 | **答复是刚写下文件读回来的 `KiteRelease`，不是那个 pin** | 与 `/site` 的答复同一个投影（`KiteRelease::of`），所以 studio 不必再发一次请求就能重画面板；而“写完之后立即读回”也让这条路由顺手验了自己的写（对比 D323 的词条投影：同一个道理，同一把尺子） |
+| D336 | 12-01 | **需要一段网络的测试：先问二进制，再定地址，最后起子进程** | `serve.StartImplOn` 不传 `Env`，子进程继承**启动那一刻**的环境；而 `KITE_DOWNLOAD_URL` 要按 release 拼。第一版把这顺序写反了还加了一条“补救断言”——删掉它测试仍然绿，这就是该删的理由（铁律 #231、§5.62） |
 
 ---
 
@@ -6800,3 +6910,17 @@ Go 清的是 `meta.git_head`。空 `schema_version` 会让**下一遍打开数�
 169. **`git.rs` 只有 `parse()` 有单测（S66，未验）**：`head`/`changed`/5 秒超时/抽干管道都没有自己的测试，
      它们第一次被跑是在 `go test ./internal/index/` 里（`after a checkout` 那条）。这不等于没证：那条
      subtest 跑了真 git；但“超时时答 None”与“大 diff 不会把自己卡死”两件事没有任何一条测试直接问过。
+170. **"1 MiB 是截断不是拒绝"没有证人（S67，未验）**：`pin::checksums` 用 `take(1 << 20)` 截断，超过的部分
+     不进摘要——与 Go 的 `io.LimitReader` 同规则（D333）。第一版写成了"超限就 `Answer::Other`"，
+     是读 Go 源码读出来的，不是测试抓到的：假 release 服务器只发几十字节。要证它得让假服务器发
+     1 MiB + 1 字节的两份清单（一份把目标行放在前 1 MiB 里、一份放在它之后），
+     并断言前者记下的摘要对、后者与 Go 一样"找不到这个归档"。
+171. **"`kite.lock` 读不出来"这条路上没有对拍（S67，未验）**：Go 的 `pinKite` 在读不出锁时返回 `lockError`，
+     被 `failErr` 兜底成 500 `internal`；本侧 `record()` 返回 `anyhow` 再 `internal()`，句子逐字对上
+     （`file store: …; fix the file, or delete it to forget where packages came from`），
+     但没有任何一条测试比过这条路上的两侧答案。写一个坏锁再 POST 一次，两行就能验。
+172. **`/site/pin` 的 CLI 面没搬（S67）**：Go 的 `kite wrapper` 也钉 release 并写 `kitew`/`kitew.ps1`；
+     本轮只搬了 API 那一半。`wrapper` 是下一批 CLI 的第一条，不是这一轮的残留。
+173. **`Answer::Other` 的三种成因在日志里分不开（S67）**：500、清单里没有本 release 的归档、网络断
+     都归到同一个 `checksums:false`，答案上这是对的（Go 也一样），但排查时看不出是哪一种。
+     要不要在日志里分开记，等真有人问起再说。
