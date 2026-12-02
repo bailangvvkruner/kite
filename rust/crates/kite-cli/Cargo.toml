@@ -18,6 +18,11 @@ kite-core = { path = "../kite-core" }
 kite-site = { path = "../kite-site" }
 kite-index = { path = "../kite-index" }
 clap = { workspace = true }
+# `kite completion` writes the script a shell needs to complete these commands,
+# and the generator has to be the parser's own: a script that offered a flag
+# clap would refuse is worse than no script at all. `clap_complete` is that
+# generator, and it emits for the four shells the Go side emits for.
+clap_complete = "4.6.12"
 serde = { workspace = true }
 serde_json = "1"
 

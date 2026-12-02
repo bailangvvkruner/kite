@@ -9,12 +9,16 @@ use clap::{CommandFactory, Parser, Subcommand};
 mod api;
 // The index of themes and plugins, and installing from it.
 mod apps;
+// `kite apps`: find themes and plugins in the index, and keep them up to date.
+mod appscmd;
 // Zip archives, read here rather than by a crate, because the bytes in them
 // are what a theme's files are and the reader is where they are checked.
 mod archive;
 // Who is using the studio: the menu the editor draws once it has a session.
 mod account;
 mod auth;
+// `kite auth`: the three things a person does to the studio account.
+mod authcmd;
 // The site, written to disk: the same reading a server does, done once.
 mod build;
 mod content_types;
@@ -94,11 +98,20 @@ mod themes;
 mod trash;
 mod update;
 mod url;
+// `kite github`: link the site to a repository on GitHub.
+mod githubcmd;
+// `kite completion`: the script a shell needs to complete these commands.
+mod completioncmd;
+// `kite help`: the help a `--help` flag would have printed, as a command.
+mod helpcmd;
 // Where a state-changing request came from, which is the half of the door a
 // session cannot answer: a cookie travels with a request whoever caused it.
 mod indexcmd;
 mod openapi;
+mod openapicmd;
+// `kite ping`: tell update services that the site has changed.
 mod origin;
+mod ping;
 mod version;
 mod web;
 mod wire;
@@ -115,7 +128,7 @@ mod wrapper;
     disable_version_flag = true,
     disable_help_subcommand = true
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// emit machine readable output
     #[arg(short = 'j', long = "json", global = true)]
     json: bool,
@@ -170,6 +183,28 @@ enum Cmd {
 
     /// Commit content, and push it when asked to
     Publish(publishcmd::Publish),
+
+    /// Tell update services that the site has changed
+    Ping(ping::Ping),
+
+    /// Print the API description
+    Openapi(openapicmd::Openapi),
+
+    /// Manage the account that guards the studio
+    Auth(authcmd::Auth),
+
+    /// Link the site to a repository on GitHub
+    #[command(name = "github")]
+    GitHub(githubcmd::GitHub),
+
+    /// Help about any command
+    Help(helpcmd::Help),
+
+    /// Generate the autocompletion script for the specified shell
+    Completion(completioncmd::Completion),
+
+    /// Find themes and plugins in the index, and keep them up to date
+    Apps(appscmd::Apps),
 }
 
 fn main() -> std::process::ExitCode {
@@ -237,5 +272,12 @@ fn main() -> std::process::ExitCode {
         Cmd::List(cmd) => indexcmd::run_list(cmd, cli.json),
         Cmd::Wrapper(cmd) => wrapper::run(cmd, cli.json),
         Cmd::Publish(cmd) => publishcmd::run(cmd, cli.json),
+        Cmd::Ping(cmd) => ping::run(cmd, cli.json),
+        Cmd::Openapi(cmd) => openapicmd::run(cmd, cli.json),
+        Cmd::Auth(cmd) => authcmd::run(cmd, cli.json),
+        Cmd::GitHub(cmd) => githubcmd::run(cmd, cli.json),
+        Cmd::Help(cmd) => helpcmd::run(cmd, cli.json),
+        Cmd::Completion(cmd) => completioncmd::run(cmd, cli.json),
+        Cmd::Apps(cmd) => appscmd::run(cmd, cli.json),
     }
 }

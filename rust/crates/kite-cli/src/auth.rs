@@ -272,7 +272,11 @@ pub fn open(root: &Path) -> anyhow::Result<Option<Account>> {
 /// An account built from `KITE_ADMIN_USER` and `KITE_ADMIN_PASSWORD` (or
 /// `KITE_ADMIN_PASSWORD_HASH`, for a deployment that would rather not put a
 /// plaintext password in a process listing).
-fn from_env() -> anyhow::Result<Option<Account>> {
+/// The account named by the environment, if there is one.
+///
+/// Public because `kite auth set-password` tells a person when the account it
+/// just wrote will not be the one a sign-in is checked against.
+pub fn from_env() -> anyhow::Result<Option<Account>> {
     let user = std::env::var("KITE_ADMIN_USER").unwrap_or_default();
     let password = std::env::var("KITE_ADMIN_PASSWORD").unwrap_or_default();
     let stored = std::env::var("KITE_ADMIN_PASSWORD_HASH").unwrap_or_default();
@@ -308,7 +312,11 @@ fn from_env() -> anyhow::Result<Option<Account>> {
 }
 
 /// The account stored in a project, if there is one.
-fn load(root: &Path) -> anyhow::Result<Option<Account>> {
+///
+/// Only the file is read, unlike [`open`], which reads the environment first:
+/// this is what a command that changes the file looks at, and an account named
+/// in a variable is one it cannot change.
+pub fn load(root: &Path) -> anyhow::Result<Option<Account>> {
     let data = match std::fs::read(root.join(FILE)) {
         Ok(data) => data,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

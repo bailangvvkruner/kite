@@ -25,17 +25,17 @@ use crate::contents::{self, State};
 
 /// Where a token given in the studio is kept, relative to the project root: a
 /// directory every project Kite creates ignores, readable by its owner alone.
-const TOKEN_FILE: &str = ".kite/secrets/github.json";
+pub const TOKEN_FILE: &str = ".kite/secrets/github.json";
 
 /// Supplies the token instead, for a container or CI, and wins over the file.
-pub(super) const TOKEN_ENV: &str = "KITE_GITHUB_TOKEN";
+pub const TOKEN_ENV: &str = "KITE_GITHUB_TOKEN";
 
 /// Where repositories on GitHub are pushed to over https.
-pub(super) const HOST: &str = "https://github.com";
+pub const HOST: &str = "https://github.com";
 
 /// As `GitHubState.Token` says it: the environment wins, then the file.
-pub(super) const TOKEN_SAVED: &str = "saved";
-pub(super) const TOKEN_ENVIRONMENT: &str = "environment";
+pub const TOKEN_SAVED: &str = "saved";
+pub const TOKEN_ENVIRONMENT: &str = "environment";
 
 /// Reads one environment variable, as this process's own unless a caller says
 /// otherwise.
@@ -44,11 +44,11 @@ pub(super) const TOKEN_ENVIRONMENT: &str = "environment";
 /// is: a connect writes a token file and makes a commit as whoever it says it
 /// is, and a test that had to change the process's environment to prove that
 /// would be changing it for every other test in the same binary.
-pub(super) type Env<'a> = &'a dyn Fn(&str) -> String;
+pub type Env<'a> = &'a dyn Fn(&str) -> String;
 
 /// The process's own environment, trimmed of nothing: a caller trims what it
 /// wants trimmed.
-pub(super) fn process(key: &str) -> String {
+pub fn process(key: &str) -> String {
     std::env::var(key).unwrap_or_default()
 }
 
@@ -112,10 +112,13 @@ pub(super) fn answering(root: &Path, env: Env) -> Response {
     }
 }
 
-/// The link as it stands, without an HTTP answer around it: what a test reads
-/// back after a connect has written it.
-#[cfg(test)]
-pub(super) fn linking(root: &Path, env: Box<dyn Fn(&str) -> String>) -> GitHubState {
+/// The link as it stands, without an HTTP answer around it.
+///
+/// Two callers: `GET /api/v1/github` wraps it in a response, and
+/// `kite github` prints it as a report. That is the point of it being here
+/// rather than in either of them -- the panel and the terminal ask one
+/// function what the link is.
+pub fn linking(root: &Path, env: Box<dyn Fn(&str) -> String>) -> GitHubState {
     described(root, &*env)
 }
 
@@ -197,7 +200,7 @@ pub(super) fn token(root: &Path, env: Env) -> (String, &'static str) {
 /// accepted: a file a future version wrote could mean anything, and this
 /// program would be guessing at which half of it to believe.
 #[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
-pub(super) struct Account {
+pub struct Account {
     #[serde(default)]
     pub version: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -224,7 +227,7 @@ fn is_zero(value: &i64) -> bool {
 /// questions about the link answer by reporting no token -- but a connect is
 /// about to overwrite that file, and overwriting something unreadable is how an
 /// author loses what they meant to keep.
-pub(super) fn read_account(root: &Path) -> Result<Account, std::io::Error> {
+pub fn read_account(root: &Path) -> Result<Account, std::io::Error> {
     let path = root.join(TOKEN_FILE);
     let data = match std::fs::read(&path) {
         Ok(data) => data,
@@ -245,7 +248,7 @@ pub(super) fn read_account(root: &Path) -> Result<Account, std::io::Error> {
 /// The folder is readable by its owner alone, and so is the file: this is a
 /// credential, and a repository Kite creates ignores the folder it lives in so
 /// that a `git add -A` cannot carry it anywhere.
-pub(super) fn write_account(root: &Path, account: &Account) -> std::io::Result<()> {
+pub fn write_account(root: &Path, account: &Account) -> std::io::Result<()> {
     let account = Account {
         version: 1,
         ..account.clone()
@@ -279,6 +282,12 @@ fn set_mode(path: &Path, mode: u32) {
     }
     #[cfg(not(unix))]
     let _ = (path, mode);
+}
+
+/// Takes the saved token away, for the command that has a person behind it.
+///
+pub fn forget_file(root: &Path) -> std::io::Result<()> {
+    remove(root)
 }
 
 /// Takes the saved token away. One that is not there is already what was asked

@@ -11,14 +11,15 @@
 //! repository. See [`git`] for why nothing is reimplemented.
 
 mod apply;
-mod connect;
+// `kite github connect` speaks to the same module the studio's panel does.
+pub mod connect;
 mod ghapi;
 mod git;
-mod github;
+pub mod github;
 mod plan;
 mod remote;
 mod state;
-mod wire;
+pub mod wire;
 
 pub use apply::{Applied, apply};
 pub use git::Git;

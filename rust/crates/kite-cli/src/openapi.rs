@@ -28,12 +28,6 @@ const MARKER: &str = "@VERSION@";
 
 /// The description of this API, with its own version stamped into it.
 pub async fn get() -> Response {
-    // The version goes through the same escape the rest of the body did: a
-    // version is not allowed to hold a `<` or an `&`, and a body that broke its
-    // own JSON over one would be a document nobody could parse.
-    let version = String::from_utf8(crate::wire::go_escape(kite_core::VERSION.as_bytes()))
-        .unwrap_or_else(|_| kite_core::VERSION.to_owned());
-    let body = DOCUMENT.replace(MARKER, &version);
     (
         StatusCode::OK,
         [
@@ -42,9 +36,23 @@ pub async fn get() -> Response {
             // that are.
             (header::CACHE_CONTROL, "no-store"),
         ],
-        body,
+        body(),
     )
         .into_response()
+}
+
+/// The description of this API, with this build's version stamped into it.
+///
+/// The bytes are the ones `GET /api/v1/openapi.json` answers with, which is
+/// what makes `kite openapi` and the route the same document: a client
+/// generated from a terminal and one generated from a response cannot disagree.
+pub fn body() -> String {
+    // The version goes through the same escape the rest of the body did: a
+    // version is not allowed to hold a `<` or an `&`, and a body that broke its
+    // own JSON over one would be a document nobody could parse.
+    let version = String::from_utf8(crate::wire::go_escape(kite_core::VERSION.as_bytes()))
+        .unwrap_or_else(|_| kite_core::VERSION.to_owned());
+    DOCUMENT.replace(MARKER, &version)
 }
 
 #[cfg(test)]

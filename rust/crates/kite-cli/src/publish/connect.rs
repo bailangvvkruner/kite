@@ -38,7 +38,7 @@ use crate::wire;
 /// told its site deploys with Pages when it does not.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Asked {
+pub struct Asked {
     pub repo: String,
     pub token: String,
     pub pages: bool,
@@ -50,7 +50,7 @@ pub(super) struct Asked {
 /// with the state of the project or of GitHub and carries a code a client can
 /// explain, while a failure is this server's own -- a file it could not write --
 /// and is answered as an internal error.
-pub(super) enum Stopped {
+pub enum Stopped {
     Refused(Problem),
     Failed(anyhow::Error),
 }
@@ -89,7 +89,7 @@ impl From<anyhow::Error> for Stopped {
 /// `Options.Getenv` is: this writes a token file and makes a commit as whoever
 /// it says it is, and a test that had to change the process's environment to
 /// prove that would be changing it for every other test in the same binary.
-pub(super) struct Options {
+pub struct Options {
     pub env: Box<dyn Fn(&str) -> String>,
     /// Added to every git command, which is how a test keeps a global
     /// gitconfig out of the answer.
@@ -145,7 +145,7 @@ pub(super) async fn put(state: &State, body: Body) -> Response {
 }
 
 /// Everything a connect does, in the order it must be done in.
-pub(super) fn link(root: &Path, opts: &Options, asked: &Asked) -> Result<GitHubState, Stopped> {
+pub fn link(root: &Path, opts: &Options, asked: &Asked) -> Result<GitHubState, Stopped> {
     let host = github::host(&*opts.env);
 
     // What an author typed, before anything is asked of anyone: a name that

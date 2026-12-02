@@ -359,6 +359,12 @@ fn cli_summary(row: &crate::db::Row, terms: Option<&BTreeMap<String, Vec<String>
 
 pub(crate) fn write_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
+    // Go's encoder escapes `&`, `<` and `>` inside a string, and serde_json
+    // does not; a URL with two query parameters is written `\u0026amp;` by the
+    // Go side and `&` by a plain serde round trip. The escape is applied to
+    // the serialised document rather than to its values, because that is the
+    // one place where every string is already quoted.
+    text = String::from_utf8(crate::wire::go_escape(text.as_bytes()))?;
     // One trailing newline, as Go's `json.Encoder` writes: it ends the document
     // rather than starting a new one, so there is no `println!` here.
     text.push('\n');
