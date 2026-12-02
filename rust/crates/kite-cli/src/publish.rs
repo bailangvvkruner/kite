@@ -20,9 +20,12 @@ mod remote;
 mod state;
 mod wire;
 
+pub use apply::{Applied, apply};
 pub use git::Git;
 pub use github::{forget, linked};
-pub use state::delivery;
+pub use plan::plan as look;
+pub use remote::{Outcome, push as push_committed};
+pub use state::{delivery, repository};
 pub use wire::{post, preflight, push};
 
 /// `PUT /api/v1/github`: link this project to a repository on GitHub.

@@ -210,7 +210,11 @@ fn send(git: &Git, mut result: Payload, remote: &str, branch: &str) -> Outcome {
 /// replay builds on. It is only ever asked after a push, or by the author:
 /// fetching is a network call, and a preflight that waited on one would be a
 /// preflight nobody runs.
-fn remote_change(git: &Git, remote: &str, branch: &str) -> Result<(RemoteChange, String), Problem> {
+pub(super) fn remote_change(
+    git: &Git,
+    remote: &str,
+    branch: &str,
+) -> Result<(RemoteChange, String), Problem> {
     let upstream = fetch(git, remote, branch)?;
     let local = head(git);
     let mut change = RemoteChange {

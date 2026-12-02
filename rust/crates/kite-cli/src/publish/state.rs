@@ -40,7 +40,11 @@ fn unpublished() -> DeliveryState {
 }
 
 /// How far a repository has got, as far as this computer can tell.
-fn repository(root: &Path) -> DeliveryState {
+///
+/// The command line asks this too, for `kite publish --all`: the paths a
+/// publish would carry are the same paths the panel lists, and two answers to
+/// that question would be two ideas of what a publish is.
+pub fn repository(root: &Path) -> DeliveryState {
     let git = Git::new(root);
     let mut out = DeliveryState {
         local: DONE,

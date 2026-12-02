@@ -76,8 +76,20 @@ pub fn apply(root: &Path, plan: &Plan) -> Applied {
             result.pushed = true;
             Applied::Done(result)
         }
-        // The commit stands: it is on the branch and nothing is lost.
-        Err(problem) => Applied::Stopped(problem, Some(result)),
+        // The commit stands: it is on the branch and nothing is lost. A push
+        // refused because the remote moved on is explained further, because
+        // what it has is the thing the author needs to decide about: it is
+        // fetched here rather than left to whoever prints the answer, so that
+        // one publish and one `--push` describe the same remote the same way.
+        Err(problem) => {
+            if problem.code == "remote_moved"
+                && let Ok((change, _)) =
+                    super::remote::remote_change(&git, &plan.remote, &plan.branch)
+            {
+                result.remote = Some(change);
+            }
+            Applied::Stopped(problem, Some(result))
+        }
     }
 }
 

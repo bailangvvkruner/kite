@@ -73,6 +73,8 @@ mod published;
 mod requires;
 // Where the content has got to: the repository, and what a publish would carry.
 mod publish;
+// `kite publish`: that module's own answer, printed for a person.
+mod publishcmd;
 mod query;
 mod release;
 mod reload;
@@ -165,6 +167,9 @@ enum Cmd {
 
     /// Pin the Kite release the site builds with, and write kitew
     Wrapper(wrapper::Wrapper),
+
+    /// Commit content, and push it when asked to
+    Publish(publishcmd::Publish),
 }
 
 fn main() -> std::process::ExitCode {
@@ -231,5 +236,6 @@ fn main() -> std::process::ExitCode {
         Cmd::Index(cmd) => indexcmd::run(cmd, cli.json),
         Cmd::List(cmd) => indexcmd::run_list(cmd, cli.json),
         Cmd::Wrapper(cmd) => wrapper::run(cmd, cli.json),
+        Cmd::Publish(cmd) => publishcmd::run(cmd, cli.json),
     }
 }
