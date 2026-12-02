@@ -5352,7 +5352,117 @@ Rust 第一次写成 struct（声明顺序 → `version`、`checksums`、`writte
 `kite publish`（把 S28/S29 的读与写接到命令行），然后 `kite ping`（`internal/latest`
 251 行），都是"已经有 API 半边、只缺命令面"的那一类；GPS 剥离是唯一一件不是这个形状的事。
 
+## S70（2026-12-01）：一个命令面的活，和一条早就搬过来的代码里被对拍翻出来的缺口
+
+`POST /api/v1/publish` 从 S28 起就在作答，而 `kite publish` 是剩下九条命令里的一条。
+它背后的模块早就在了——`publish/{plan,apply,remote,state}.rs` 共 4,731 行——缺的只是
+一个作者能读的形状。
+
+这一轮因此分成两半，而且**第二半不是这一轮新写的**。
+
+### 一、命令面：什么都不决定
+
+`publishcmd.rs`（342 行）只做三件事：把 flag 摆出来、把计划印成人读的样子、把哈希截到八位。
+计划本身与它所有的拒绝句子都来自 `publish::look`——**一条命令如果自己判断"要不要拒绝"，
+它就成了第二个关于"这个项目是什么"的意见**。这同 S69 的 `wrapper`、S68 的 `index`。
+
+`--all` 的路径取自 `publish::repository`，也就是回答 `GET /publish` 的那个函数（D347）。
+面板上的按钮与命令行上的 flag 于是不可能意味着两次不同的发布。
+
+`Stop(String)` 取代了一个枚举（D348）：一次发布在印完计划之后停下的，**计划就是它的解释**，
+剩下的那一句是给脚本读的，只该说一次。
+
+### 二、对拍翻出来的那一条：`apply` 的 push 失败不取 remote
+
+这是这一轮唯一一处**动到已搬代码**的地方，而且不是新功能。
+
+`kite publish content --push` 在一个远程已经往前走了的仓库上，Go 说：
+
+```
+  committed dd739d8d
+
+  origin/main has 1 commit(s) this branch does not:
+    e634a876 somebody else's publish (Kite Author)
+
+  none of them change what you published, so your commit can go on top:
+    kite publish --push --rebase
+```
+
+Rust 说：
+
+```
+  committed <hash>
+```
+
+然后两边都 `committed, but not pushed`。**差别不在命令行，在 `apply`**：Go 的 `Apply` 在
+push 被拒后填了 `Result.Remote`，Rust 的 `apply` 只回了一个 `Problem`。
+
+值得写下来的是它为什么没在 API 那一轮被发现：`POST /api/v1/publish` 走同一条 `apply`，
+所以**它那一半的答案一直是缺的**，只是 `GET /publish` 的另一条路径（`remote::push` 的
+`send`）会填 `result.remote`，而面板读的是那条。一个模块有两条进同一条路的门，
+只有一条门后的东西被比过。
+
+修法不是"在命令里补一段打印"，而是让 `apply` 在 `remote_moved` 时问 `remote_change`——
+一次 `kite publish` 与一次 `kite publish --push` 于是用同一段话说同一个远程。
+
+### 三、比不了的那两个哈希
+
+一个提交哈希命名的是它被做出来的那一刻。两个仓库差一秒各做一次提交，**它们不可能共享
+一个哈希**。所以对拍里遮掉两类：`  committed <hash>` 与 `  pushed <hash>`，以及远程那段
+解释里 `    <hash> <subject> (<author>)` 的那个。
+
+遮罩第一次写错了两回：第一版只遮前两种，远程那段就红；第二版用 `line[8] == ' '` 判哈希，
+而八位哈希占的是 4..11、第 12 位才是空格，于是把 `    kite publish --push --rebase`
+这行提示也遮成了 `<hash>lish --push --rebase`。**一个遮罩把不该遮的东西遮掉，是最难发现的
+一种测试通过**（铁律 #239）。
+
+留下的规则是：**遮哈希要按"八位十六进制 + 一个空格"的形状判，而不是按缩进判**——
+那段解释里提示行与提交行都用四空格缩进。
+
+### 四、两条被测出来的形状
+
+对拍里有两处是**只有真跑才会发现**的：
+
+- `--all` 会不会带上 `notes.txt`。答案是两侧都不带——因为 `repository()` 只列 `WATCHED`。
+  如果命令自己实现一遍 `git status --porcelain`，这条测试才会红。它绿，说明那条共享是
+  真的。
+- `--rebase`：一个远程已经往前走了、但**没有改到这次发布碰的文件**的仓库里，两侧都
+  *拒绝推送并且不丢提交*（`origin/main..HEAD` 仍是 1）。一条 `--rebase` 的测试如果只比
+  "退出码相同"，它会在两个都成功重放的世界里也绿。这里断的是**没重放**这个状态。
+
+### 留下的规则
+
+- **铁律 #239**：一个遮罩把不该遮的东西遮掉，是最难发现的一种测试通过。按形状判，别按缩进判。
+- **铁律 #240**：一个模块有两条门进同一条路，要问哪一条门被比过。`apply` 与 `remote::push`
+  都走到推，只有后者填了 `Remote`；对拍挂在**没被比过的那条**上，红在 API 已"搬完"之后。
+
+### 数字
+
+- Rust：**117 文件 / 57,998 行 / 575 个测试属性**（370+16 在 `kite-cli`，158 在 `kite-site`，
+  29 在 `kite-index`，2 在 `kite-core`）。S69 是 116 / 57,627 / 574+16。
+- `cargo test --workspace`：**574** 通过（382 + 3 + 2 + 29 + 156 + 2；S69 是 573，本轮 +1）。
+- `kite-cli --bins`：381 → **382**（`publishcmd` 的 `short` 一条）。
+- Go 侧新增 `publish_parity_test.go`：**7 条测试 / 402 行 / ok 60.553s**。
+- clippy `-D warnings` 与 fmt：干净。
+- `go test ./internal/cli/`：除已知的 D344 那条外全绿（`98.885s`）。
+- `go test ./internal/serve/ -run TestTheRustApi -count=1`：**ok 490.485s**。
+- `api-cover.ps1`：**66 / 0 / 0**。
+- 手工对拍（`D:\aaa\tmp\pub-manual2`）：`publish content` 两侧 stdout 逐字节同、
+  log 的 `%s|%ae` 两侧相同、`git status --porcelain -uno` 两侧都是空。
+
+### 还没做的
+
+- CLI 还剩 8 条：`apps`、`auth`、`completion`、`github`、`help`、`import`、`openapi`、`ping`。
+- GPS 剥离（`internal/render/img`，1,605 行）仍未搬。
+- `TestTheRustApiIsServedByAChildProcess` 红着，等 `--impl` 退役（D344）。
+
+### 下一轮
+
+`kite ping`（`internal/latest` 251 行，命令面 92 行）是剩下八条里最小的；`kite github`
+是"读与写都已搬、只差 cobra 的八字命令"那一类。两条都不需要新的引擎。
+
 ---
+
 
 
 

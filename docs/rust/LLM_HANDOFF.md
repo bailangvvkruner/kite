@@ -6114,6 +6114,96 @@ serve 对拍要用 `D:\aaa\tmp\s69-rust-dev` 与 `kite-go-s68b.exe`（两支都�
 
 ---
 
+### 5.65 S70：一个命令面的活，和一条早已搬过来的代码里被对拍翻出来的缺口
+
+`POST /api/v1/publish` 从 S28 起就作答，而 `kite publish` 是剩下九条命令里的一条。它背后的
+模块早在（`publish/{plan,apply,remote,state}.rs` 共 4,731 行），缺的只是作者能读的形状。
+
+#### 一、命令面什么都不决定（D347）
+
+`publishcmd.rs`（342 行）只做三件事：摆 flag、把计划印成人读的样子、把哈希截到八位。计划与
+它所有的拒绝句子都来自 `publish::look`——**一条命令若自己判断"要不要拒绝"，它就成了第二个关于
+"这个项目是什么"的意见**（同 S69 的 `wrapper`、S68 的 `index`）。
+
+`--all` 的路径取自 `publish::repository`，也就是回答 `GET /publish` 的那个函数。面板的按钮与
+命令行的 flag 于是不可能意味着两次不同的发布。
+
+`Stop(String)` 取代枚举（D348）：一次发布在印完计划之后停下的，**计划就是它的解释**，
+剩下的那一句是给脚本读的，只该说一次。
+
+#### 二、`apply` 的 push 失败不取 remote（这一轮唯一动到已搬代码的地方）
+
+`kite publish content --push` 在一个远程已经往前走了的仓库上，Go 印出远程有什么与"可以放到它
+上面"的提示；Rust 只印 `committed <hash>`。差别不在命令行，在 `apply`：Go 的 `Apply` 在 push
+被拒后填 `Result.Remote`，Rust 的 `apply` 只回一个 `Problem`。
+
+**它为什么在 API 那一轮没被发现**：`POST /api/v1/publish` 走 `apply`（缺 `Remote`），
+`GET /publish` 与 `--push` 走 `remote::push` 的 `send`（填 `Remote`），而面板读的是后者。
+**一个模块有两条门进同一条路，只有一条门后的东西被比过**（铁律 #240）。
+
+修法：`apply` 在 `remote_moved` 时问 `remote_change`（原为私有，本轮变 `pub(super)`），
+一次 `kite publish` 与一次 `kite publish --push` 于是用同一段话说同一个远程。
+
+#### 三、比不了的两个哈希
+
+一个提交哈希命名的是它被做出来的那一刻；两个仓库差一秒各做一次提交，不可能共享一个哈希。
+对拍遮两类：`  committed <hash>` / `  pushed <hash>`，以及远程解释里的
+`    <hash> <subject> (<author>)`。
+
+遮罩写错两回：第一版漏了远程那段；第二版按 `line[8] == ' '` 判哈希，而八位哈希占 4..11、
+第 12 位才是空格，于是把提示行 `    kite publish --push --rebase` 也遮成
+`<hash>lish --push --rebase`。**遮罩把不该遮的东西遮掉，是最难发现的一种测试通过**（铁律 #239）。
+
+#### 四、量出来的数字
+
+| | S69 | S70 |
+|---|---|---|
+| api-cover 作答 / 未搬 / 差异 | 66 / 0 / 0 | **66 / 0 / 0** |
+| `cargo test --workspace` | 573 | **574**（382 + 3 + 2 + 29 + 156 + 2） |
+| `kite-cli --bins` | 381 | **382** |
+| Rust 文件 / 行 / 测试属性 | 116 / 57,627 / 574+16 | **117 / 57,998 / 575+16** |
+| Go 测试文件 / 行 / `func Test` | 136 / 40,818 / 871 | **137 / 41,245 / 877** |
+| release `kite.exe` | 49,585,152 | **49,616,896** |
+| `go test ./internal/serve/ -run TestTheRustApi` | ok 462.228s | **ok 490.485s** |
+| `go test ./internal/cli/` | 除 D344 外全绿 | **除 D344 外全绿（98.885s）** |
+| 新对拍 | — | publish 7 条（**ok 60.553s**） |
+| clippy / fmt | 干净 | 干净 |
+
+#### 五、没做到的
+
+- CLI 还剩 8 条：`apps`、`auth`、`completion`、`github`、`help`、`import`、`openapi`、`ping`。
+- GPS 剥离（`internal/render/img`，1,605 行）仍未搬。
+- `TestTheRustApiIsServedByAChildProcess` 红着，等 `--impl` 退役（D344）。
+
+#### 六、验证
+
+```
+cd D:\aaa\git\github\kite\rust; $env:CARGO_TARGET_DIR='D:\aaa\tmp\s69-rust'
+$env:KITE_VERSION='0.1.7'
+cargo build -p kite-cli --release
+
+cd D:\aaa\git\github\kite
+$env:KITE_GO_BIN='D:\aaa\tmp\kite-go-s69.exe'
+$env:KITE_RUST_BIN='D:\aaa\tmp\s69-rust\release\kite.exe'
+go test ./internal/cli/ -run TestTheRustPublish     # ok 60.553s
+go test ./internal/cli/                            # 只剩 D344
+
+# serve 对拍要用两支 dev 二进制（stamped 的 version 不同）
+cd rust; Remove-Item Env:KITE_VERSION; $env:CARGO_TARGET_DIR='D:\aaa\tmp\s69-rust-dev'
+cargo build -p kite-cli --release
+cd ..; $env:KITE_RUST_BIN='D:\aaa\tmp\s69-rust-dev\release\kite.exe'
+$env:KITE_GO_BIN='D:\aaa\tmp\kite-go-s68b.exe'
+go test ./internal/serve/ -run TestTheRustApi -count=1    # ok 490.485s
+```
+
+**`cargo test` 会覆盖 stamped 二进制。** 用同一个 `CARGO_TARGET_DIR` 跑 `cargo test` 或
+不带 `KITE_VERSION` 的 `cargo build`，`release/kite.exe` 就变成 `dev`，而 Go 那一支仍是
+`0.1.7`——于是 `TestParity/version`、`wrapper`、`init` 那几条全红，看起来像回归。本机踩过一次，
+`init_pin_parity_test.go` 报"the report does not name the pinned release"就是这个。
+标了版本目录与测试目录要分开（`s69-rust` 与 `s69-rust-dev`）。
+
+---
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -6461,6 +6551,8 @@ serve 对拍要用 `D:\aaa\tmp\s69-rust-dev` 与 `kite-go-s68b.exe`（两支都�
 | D344 | 12-01 | **不给要拆的架子换梁** | `TestTheRustApiIsServedByAChildProcess` 的"尚未移植"见证已经被搬完，它现在断言一个不存在的事实。修它的两条路：换一条新的 501 见证（但没有 501 了），或删掉那个文件（但它测的 `--impl=rust` 还没退役）。**取第三条：让它红着、写进文档**——它红的原因正是它该消失的时刻（§7-174） |
 | D345 | 12-01 | **取不到不是不能做，取决于做完之后还能不能兑现承诺** | `kite wrapper` 的第三条结局看起来像失败：`checksums.txt` 取不到。但版本仍能钉、`kitew` 仍能跑（它用 release 自己服务的清单校验下载），所以这不是拒绝，是一次**更弱的成功**——照做，并把弱点说出来。写成拒绝会让一台没有网的机器写不出项目（铁律 #236） |
 | D346 | 12-01 | **同字节不等于什么都不做，模式是内容的一部分** | `kitew.Write` 的四种情形里第三条反直觉：字节对、模式错时要 `chmod` 并报告"这个文件变了"。`kitew` 以 `sh ./kitew` 跑，一次丢了可执行位的 checkout 就是一次坏的部署。Windows 上没有模式，于是"字节对"就是"什么都不做"（铁律 #237 是它旁边那条：搬走的规则要在原处删掉） |
+| D347 | 12-01 | **`--all` 与面板的按钮必须是同一份路径清单** | `kite publish --all` 的路径取自 `publish::repository`，也就是回答 `GET /publish` 的那个函数。命令自己实现一遍 `git status --porcelain` 会让"发布什么"有两个答案；对拍里 `--all` 不带 `notes.txt` 这条绿，正是因为那份共享是真的 |
+| D348 | 12-01 | **停下来的句子只写一次** | `Stop(String)` 而不是枚举：一次发布在印完计划之后停下的，**计划就是它的解释**，剩下那一句是给脚本读的。若枚举里再加一个"已说过了"的分支，同一个原因会被打印两次，而第二次永远不会与第一次一致 |
 
 ---
 
@@ -7217,6 +7309,24 @@ serve 对拍要用 `D:\aaa\tmp\s69-rust-dev` 与 `kite-go-s68b.exe`（两支都�
       三条模式测试也各自 `#[cfg]`。本机是 Windows，于是**只有 `#[cfg(not(unix))]` 那一份跑过**；
       unix 那一份的正确性本轮没有证人（CI 里 `cargo test` 那一步在 ubuntu 上会跑到它，
       但本轮没看那次输出）。"模式变了也算变了"这条规则因此是**按代码写进去的，不是按运行验过的**。
+
+181. **`apply` 的 push 失败不填 `Remote`（S70，已修，但同类缺口可能还有）**：`POST /api/v1/publish`
+      与 `kite publish --push` 走 `apply`，`GET /publish` 与 `kite publish --push`（无路径时）
+      走 `remote::push`。两条走同一个推，只有后者填 `Result.Remote`，所以前者的答案一直缺
+      "远程往前走了"那段（§5.65、铁律 #240）。已让 `apply` 在 `remote_moved` 时问
+      `remote_change`。**没有做的是把这个模块的每一条路都列一遍**：还有没有别的地方
+      两条门进一条路、只比过其中一条，没有查。
+182. **`--rebase` 的成功重放没有对拍（S70）**：本轮比的是"远程往前走但没碰这次发布文件"时
+      两侧都**拒绝**（并且不丢提交）。`--rebase` 真的把提交放到远程之上、且两侧结果一致，
+      这一半没有测试：造那样的用例要让两边分别 `git fetch` 到同一个上游状态，而上游提交
+      的哈希又因时间不同而不同，遮罩得比现在更深。Rust 侧的 `remote::replay` 自己有单测，
+      但没有 Go 对拍。
+183. **`publishcmd.rs` 的 JSON 只比了 dry-run（S70）**：`--dry-run --json` 与 Go 逐字节相同，
+      但 `--json` 用在真发布的路径上（`payload` 带 `at`/`commit`/`committed`）没有对拍——
+      那两个字段里的哈希与时刻都是本机自己的。要验它得先定下"哪些字段是形状、哪些是事实"，
+      这与 §7-179 的 note 句子是同一类问题。
+
+
 
 
 

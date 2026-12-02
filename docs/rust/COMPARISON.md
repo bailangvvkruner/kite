@@ -9,7 +9,7 @@ Go 二进制 `D:\aaa\tmp\kite-go-s68b.exe`，Rust `D:\aaa\tmp\s68-rust\release\k
 
 ## 一句话
 
-**能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 还少 9 条命令**，
+**能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 还少 8 条命令**，
 **API 的 66 条路由全部真的作答**（0 条 501）。studio 的两个可见列表页
 （`GET /themes`、`GET /plugins`）在 S59 答上了；“连 GitHub”在 S61 答上了（§5 的连 GitHub 一节），
 “导出站点”在 S62 答上了（§5 的导出一节），S63 答上的是**主题的装与删**，
@@ -17,6 +17,7 @@ S64 答上的是**插件的装、删、开关**与**门的第一次问“你从�
 S65 答上的是**词条的三条**（读一条词、改名、去掉；§5.60），S67 答上的是**钉子**（§5.62），
 S68 答上的是**改/删单个附件**与**那份会描述自己的文档**，以及命令行上的**`index` 与 `list`**；
 S69 答上的是命令行上的**`wrapper`**——`POST /site/pin` 终于有了作者能按的那一面（§5.65）。
+S70 答上的是命令行上的**`publish`**——`POST /publish` 有了作者能按的那一面（§5.66）。
 API 这一面已经没有"还差一条"了。
 
 S66 没有新增一条路由，它动的是**索引的写**：词条的 slug 规则原来写了四份，
@@ -33,15 +34,15 @@ S67 搬的是**唯一一条答案取决于别人怎么答的写**：`POST /site/
 
 ---
 
-## 1. 命令行：21 → 12
+## 1. 命令行：21 → 13
 
 | | Go | Rust |
 |---|---|---|
-| 顶层命令 | 21 | 12 |
+| 顶层命令 | 21 | 13 |
 | 子命令（theme） | 7 | 5 |
 | 子命令（plugin） | 8 | 5 |
 
-Go 有、Rust 没有的 9 条：
+Go 有、Rust 没有的 8 条：
 
 | 命令 | 做什么 | 卡点 |
 |---|---|---|
@@ -53,9 +54,8 @@ Go 有、Rust 没有的 9 条：
 | `import` | 从别的站（Hexo）导入内容 | `internal/importer` 848 行，未搬 |
 | `openapi` | 打印 API 描述 | Rust 侧路由表是数据，生成器未搬 |
 | `ping` | 向 ping 服务通告新内容 | `internal/latest` 251 行，未搬 |
-| `publish` | 提交指定路径，按需推送 | `publish/*` 已在 API 里跑，缺 CLI 面 |
 
-Go 有、Rust 也有的 10 条，**flag 面**：
+Go 有、Rust 也有的 11 条，**flag 面**：
 
 | 命令 | go | rust | 只在 Go |
 |---|---|---|---|
@@ -67,6 +67,7 @@ Go 有、Rust 也有的 10 条，**flag 面**：
 | `run` | 16 | 5 | 上列 + `admin` `drafts` `live-reload` `open` `quiet` `watch` `write`（Rust 用 `--no-open` 取反） |
 | `version` | 2 | 2 | — |
 | `wrapper` | 2 | 2 | — |
+| `publish` | 8 | 8 | — |
 | `theme new/pack/list/use/remove` | 2/3/2/2/2 | 同 | — |
 | `plugin new/pack/list/enable/disable` | 2/3/2/2/2 | 同 | — |
 
@@ -409,18 +410,18 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
 等 Go 下线时整个文件跟着消失，**不在此之前为它挑一条新的"未移植"证人**——那等于给一个
 要拆的架子换一根梁。
 
-| | S68 | S69 |
+| | S69 | S70 |
 |---|---|---|
 | api-cover 作答 / 未搬 / 差异 | 66 / 0 / 0 | **66 / 0 / 0** |
-| `cargo test --workspace` | 566 | **573** |
-| `kite-cli --bins` | 374 | **381** |
-| Rust 文件 / 行 | 114 / 57,192 | **116 / 57,627** |
-| Rust 测试属性 | 551+16 | **574+16** |
-| Go 测试文件 / 行 / `func Test` | 134 / 40,487 / 866 | **136 / 40,818 / 871** |
+| `cargo test --workspace` | 573 | **574** |
+| `kite-cli --bins` | 381 | **382** |
+| Rust 文件 / 行 | 116 / 57,627 | **117 / 57,998** |
+| Rust 测试属性 | 574+16 | **575+16** |
+| Go 测试文件 / 行 / `func Test` | 136 / 40,818 / 871 | **137 / 41,245 / 877** |
 | clippy / fmt | 干净 | 干净 |
-| `go test ./internal/serve/ -run TestTheRustApi` | ok 467.011s | **ok 462.228s** |
-| `go test ./internal/cli/` | ok 14.36s | **除 D344 那条外全绿** |
-| release 二进制 | 49,519,104 | **49,585,152** |
+| `go test ./internal/serve/ -run TestTheRustApi` | ok 462.228s | **ok 490.485s** |
+| `go test ./internal/cli/` | 除 D344 那条外全绿 | **除 D344 那条外全绿（98.885s）** |
+| release 二进制 | 49,585,152 | **49,616,896** |
 
 ### 5.63 `kite index` 与 `kite list`：两条命令，三种只有真跑才会发现的形状（S68）
 
@@ -523,6 +524,49 @@ Windows 上没有模式可比。第二条是唯一反直觉的：`kitew` 以 `sh
 不同，文件里的摘要也不同。这不是实现差异，而正好是"reason 是实现自己的"（D343）
 那条规则的又一次执行。`s69-init-probe.ps1`：遮掉目录名后 stdout 逐字节相同，两侧
 `kite.lock` 逐字节相同且都带 `sha256:9220081e…`。
+
+### 5.66 `kite publish`：命令面是新的，而"远程往前走了"那句话一直缺着（S70）
+
+`POST /api/v1/publish` 从 S28 起就在作答，`kite publish` 是剩下九条命令里的一条。它背后的
+模块早就在——`publish/{plan,apply,remote,state}.rs` 共 4,731 行——缺的只是一个作者能读的形状。
+
+**一、命令面什么都不决定。** `publishcmd.rs`（342 行）只做三件事：摆出 flag、把计划印成人
+读的样子、把哈希截到八位。计划与它所有的拒绝句子都来自 `publish::look`。`--all` 的路径取自
+`publish::repository`——**回答 `GET /publish` 的那个函数**——于是面板的按钮与命令行的 flag
+不可能意味着两次不同的发布（D347）。`Stop(String)` 取代枚举（D348）：一次发布在印完计划之后
+停下的，**计划就是它的解释**。
+
+**二、对拍翻出来的那一条不是新功能。** `kite publish content --push` 在一个远程已经往前走了的
+仓库上，Go 会印出远程有什么（`origin/main has 1 commit(s)…` 与"可以放到它上面"的提示），
+Rust 只印 `committed <hash>` 然后 `committed, but not pushed`。差别不在命令行，在 `apply`：
+Go 的 `Apply` 在 push 被拒后填了 `Result.Remote`，Rust 的 `apply` 只回了一个 `Problem`。
+
+它没在 API 那一轮被发现，原因值得写下来：**一个模块有两条门进同一条路，只有一条门后的东西
+被比过**。`POST /api/v1/publish` 走 `apply`（缺 `Remote`），`GET /publish` 与 `--push` 走
+`remote::push` 的 `send`（填 `Remote`），而面板读的是后者。修法是让 `apply` 在 `remote_moved`
+时问 `remote_change`，不是"在命令里补一段打印"（铁律 #240）。
+
+**三、两个哈希比不了。** 一个提交哈希命名的是它被做出来的那一刻；两个仓库差一秒各做一次提交，
+不可能共享一个哈希。所以对拍遮两类：`  committed <hash>` / `  pushed <hash>`，以及远程解释里
+`    <hash> <subject> (<author>)` 的那个。
+
+遮罩写错了两回：第一版漏了远程那段，第二版按 `line[8] == ' '` 判哈希——而八位哈希占的是
+4..11、第 12 位才是空格——于是把提示行 `    kite publish --push --rebase` 也遮成了
+`<hash>lish --push --rebase`。**一个遮罩把不该遮的东西遮掉，是最难发现的一种测试通过**
+（铁律 #239）。判据因此是"八位十六进制 + 一个空格"，不是缩进。
+
+**四、两条只有真跑才发现的形状。** `--all` 不带 `notes.txt`（因为 `repository()` 只列
+`WATCHED`；命令若自己实现一遍 `git status --porcelain`，这条才会红）；`--rebase` 在一个远程
+往前走了但没碰这次发布文件的仓库里，两侧都**拒绝推送并且不丢提交**——一条只比退出码的
+`--rebase` 测试，在两个都成功重放的世界里也会绿，这里断的是**没重放**这个状态。
+
+对拍 `internal/cli/publish_parity_test.go`（7 条测试 / 402 行 / **ok 60.553s**），每个用例都
+从同样的字节与同样的历史建两个仓库：计划、dry run、dry run 的 JSON、空请求的拒绝；提交、
+带消息的提交、提交并推送（比 stdout 遮哈希、比 log 的 `%s|%ae`、比之后的工作树、比远程有
+什么）；`--all`；远程往前走；推一个没有东西可推的。
+
+---
+
 
 ---
 
@@ -849,30 +893,30 @@ S59 还发现：`web/e2e/` 里**没有任何 spec 碰 `/themes` 或 `/plugins`**
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,133 | — |
-| Go 测试 | 136 | 40,818 | 871 个 `func Test*` |
-| Rust `kite-cli` | 87 | 43,936 | 369 + 16 |
+| Go 测试 | 137 | 41,245 | 877 个 `func Test*` |
+| Rust `kite-cli` | 88 | 44,307 | 370 + 16 |
 | Rust `kite-site` | 20 | 11,696 | 158 |
 | Rust `kite-index` | 7 | 1,834 | 29 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **116** | **57,627** | **574 个 `#[test]` + 16 个 `#[tokio::test]`** |
+| **Rust 合计** | **117** | **57,998** | **575 个 `#[test]` + 16 个 `#[tokio::test]`** |
 
-一次 `cargo test --workspace` 跑的是 **573 条**（381 + 3 + 2 + 29 + 156 + 2；属性一共 574 个，
+一次 `cargo test --workspace` 跑的是 **574 条**（382 + 3 + 2 + 29 + 156 + 2；属性一共 575 个，
 差的那 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
 
-（上一个提交（`62f0dd6`，S68 文档）的同一个量是 114 / 57,192 / 551+15、跑 566。
-本轮 +2 个源文件与 3 处改动：`kitew.rs` 208（新）、`wrapper.rs` 148（新）、
-`pin.rs` +82（`pinned_now` 与失败原因）、`init.rs` +26（取摘要与那行 report）、
-`main.rs` +8、`release.rs` −23（两份常量与两个读法搬进 `kitew`）。
-另有 +7 条单测，与两条共 5 条测试的 Go 对拍文件（不进这一表）。）
+（上一个提交（`ec9ea0f`，S69 文档）的同一个量是 116 / 57,627 / 574+16、跑 573。
+本轮 +1 个源文件与 4 处改动：`publishcmd.rs` 342（新）、`publish.rs` +5（四个门面导出）、
+`publish/apply.rs` +9（push 被拒时问 `remote_change`）、`publish/remote.rs` 1（
+`remote_change` 从 `fn` 变 `pub(super) fn`）、`publish/state.rs` +5（`repository` 公开）、
+`main.rs` +4。另有 +1 条单测，与七条测试的 Go 对拍文件（不进这一表）。）
 
-Go 侧本轮**只新增了对拍文件**（`wrapper_parity_test.go` 与 `init_pin_parity_test.go`），
-一行 handler 未动：**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
+Go 侧本轮**只新增了对拍文件**（`publish_parity_test.go`，402 行），一行 handler 未动：
+**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
 
-Rust 的单测数（574+16）是 Go（871）的 66%，但 Rust 有 Go 没有的对拍脚本
-（`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`、`export-probe`、
-`page-hdr-cmp`、`s69-wrapper-probe`…），补的是"两个引擎之间的差"这一类 Go 单测天生测不到的东西。
+Rust 的单测数（575+16）是 Go（877）的 67%，但 Rust 有 Go 没有的对拍脚本，补的是
+"两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-clippy ``-D warnings`` 干净；fmt 干净；release 二进制 **49,585,152** 字节（S68 同一个命令是 49,519,104）。
+clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,616,896** 字节（S69 是 49,585,152）。
+
 
 
 ---
@@ -881,7 +925,7 @@ clippy ``-D warnings`` 干净；fmt 干净；release 二进制 **49,585,152** �
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | 9 条 CLI | 自动化脚本、CI 里的 `kite publish` |
+| 1 | 8 条 CLI | 自动化脚本、CI 里的 `kite ping` |
 | 2 | `--cache`/`--pprof` | 只有性能调优时 |
 | 3 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
 | 4 | 照片的 GPS 剥离 | 上传的图片带着拍摄地（隐私） |
@@ -1012,6 +1056,10 @@ $env:KITE_GO_BIN = "D:\aaa\tmp\kite-go-s68b.exe"
 $env:KITE_RUST_BIN = "D:\aaa\tmp\s68-rust\release\kite.exe"
 go test ./internal/cli/ -run 'TestTheRustCommandWritesTheIndexTheGoOneWrites|TestTheRustListSaysWhatTheGoListSaysOfEachItem'
 ```
+
+
+
+
 
 
 
