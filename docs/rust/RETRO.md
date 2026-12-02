@@ -5248,6 +5248,111 @@ Go 的 `internal/cli/index_cmd.go` 两条命令、133 行，Rust 侧现在 395 �
 （`internal/render/img.WithoutLocation`，941 行，JPEG/PNG/WebP/HEIF/AVIF 五种容器），
 那条是"上传的图片里带着拍摄地"的唯一一道门。
 
+## S69（2026-12-01）：钉子有了命令行，而"建站时的钉子"少了半件事
+
+`kite wrapper` 是 S67 留下的那条（§7-172）：`POST /api/v1/site/pin` 已经答了大半年，
+而命令行上把它接到作者的手上这一步一直空着。搬它是这一轮的主干；搬的过程里发现了
+第二件事，那件事在 Rust 侧一直错着，只是没有人问过。
+
+### 一、三份答案，只有两份是拒绝
+
+Go 的 `newWrapperCmd` 一个 `RunE`，里面有三条不同的结局（D345）：
+
+- **`--version` 指的不是一个 release**（`latest`、`v0.1.6-3-gabc1234`）：在任何文件被读
+  之前拒绝，句子是 `--version "latest" names no release; give one such as 0.1.6`。
+- **这个 release 从未发布**：404，句子是 store 自己的
+  `no such release: Kite 9.9.9 was never released`。
+- **其余一切取不到 `checksums.txt` 的失败**（网络断、镜像 500、清单里没有本 release 的归档）：
+  **不是拒绝**。版本照钉，只是没有摘要；一句 note 说明这条承诺弱在哪里、为什么，
+  `kitew` 于是改用 release 自己服务的那份清单来校验下载。
+
+第三种是这一轮最容易写错的地方：它看起来像失败，而它是一个更弱的成功。
+把它写成拒绝会让一台没有网的机器写不出项目，而 Go 的行为是"照写，说清楚少做了什么"。
+
+note 的句子带 `: {reason}`——Go 的 `%v` 打印请求库自己的错误文本。这是语言自己的措辞
+（同 D343 的 malformed cursor），所以对拍比前缀不比整句。
+
+### 二、`--json` 是那个 map，不是这个 struct
+
+Go 写的是 `map[string]any{"version":…, "checksums":…, "written":…}`，
+而 `encoding/json` **按键排序** map，于是文档读起来是 `checksums`、`version`、`written`。
+Rust 第一次写成 struct（声明顺序 → `version`、`checksums`、`written`），对拍第一例就红。
+**键的顺序在一个脚本能读的文档里不是排版**，这一点 S68 已经在 `kite list -j` 上写过一次
+（铁律 #234），这里是它的第二次。
+
+### 三、`kite init` 的钉子少了摘要——一个从没过问过的缺口
+
+`kite init` 在建站时钉一个 release。Go 的 `pinNew` 会取 `checksums.txt`（10 秒的期限，
+失败也照建）。Rust 侧从 S49 起就只写 `version`，`checksums` 永远空着——因为那个函数
+当时是同步的，而取摘要要一段网络。
+
+这件事没有在任何一轮的测试里露出来，原因很干净：**`init` 的落盘字节只在一个地方比过**，
+而那个地方比的是"两份 init 的输出"，两边都不带摘要时是相等的。它一直没有证人
+（铁律 #229 的第八次执行）。
+
+这一轮补上：`pin::pinned_now` 是 `pinned` 去掉 runtime 的那一半（命令行不是服务器，
+不该为一个钉子起一个 runtime），`init` 用它，10 秒期限在调用点上。
+`init` 的输出也因此多了一行 `kite 0.1.7, which ./kitew runs`——Rust 从来没有打印过它。
+
+### 四、写脚本的那条规则：同字节 ≠ 什么都不做
+
+`kitew::write` 是 Go 的 `kitew.Write` 逐条对上的（D346）：
+
+- 字节已经对、模式也对：什么都不做（不移动 mtime，作者可能正在读它）。
+- 字节已经对、**模式错**：`chmod`，并报告这个文件变了。
+- 字节不同：写，然后设模式。
+- Windows 上没有模式可比，于是"字节对"就是"什么都不做"。
+
+第二条是唯一反直觉的一条：`kitew` 是以 `sh ./kitew` 跑的，一次丢了可执行位的 checkout
+就是一次坏的部署，所以**模式是内容的一部分**。三个平台分支各有测试。
+
+### 五、`release.rs` 少了自己的第二份副本
+
+`release.rs` 里原来有一份 `SCRIPTS`、一份 `WORKFLOW`、一份 `wrapper_installed`、
+一份 `deploy_of`，与新的 `kitew.rs` 是同一套规则写两遍。搬完立刻改成调 `kitew`，
+把两份常量删掉——这是 S66 立的规矩（一份规则只写一遍）在本轮的第一次执行。
+
+### 留下的规则
+
+- **铁律 #236**：一个"取不到"不是"不能做"。分辨它们的不是错误码，是**做完之后还能不能
+  兑现那份承诺**；能，就做，并把弱点说出来。
+- **铁律 #237**：一条规则搬到别处之后，原处的那一份要删掉，而不是留着当注释。
+  `release.rs` 的两份常量如果留下，"两个读法"就会在下一次改动时分叉。
+- **铁律 #238**：一份没有失败分支的落盘，不构成"它会写对"的证人。
+  `init` 的 pin 缺摘要这件事，正因为"两边都不带摘要"而永远相等。
+
+### 数字
+
+- Rust：**116 文件 / 57,627 行 / 574 个测试属性**（369+16 在 `kite-cli`，158 在
+  `kite-site`，29 在 `kite-index`，2 在 `kite-core`）。S68 是 114 / 57,192 / 551+16。
+- `cargo test --workspace`：**573** 通过（381 + 3 + 2 + 29 + 156 + 2；S68 是 566，本 轮 +7）。
+- `kite-cli --bins`：374 → **381**。
+- `kitew.rs` 6 条单测、`wrapper.rs` 2 条；Go 侧 `wrapper_parity_test.go` 3 条、
+  `init_pin_parity_test.go` 2 条。
+- clippy `-D warnings` 与 fmt：干净。
+- `go test ./internal/cli/`：除已知的 `TestTheRustApiIsServedByAChildProcess`（D344）外全绿；
+  两条 wrapper 对拍 **0.57s** 与 **0.24s**，`init` 两条 **0.15s** 与 **2.18s**。
+- `go test ./internal/serve/ -run TestTheRustApi`：**ok 462.228s**（dev 二进制对 dev）。
+- `api-cover.ps1`：**66 / 0 / 0**。
+- 探针 `s69-wrapper-probe.ps1`：7 例里 6 例逐字节相同。第七例是**同一条命令、两台机器
+  状态不同**：Go 那一刻取到了真实 GitHub 的摘要、Rust 超时——句子里的 reason 不同，
+  文件里的摘要也因此不同。这不是实现差异，也正好证明"reason 是实现自己的"这条规则。
+- `s69-init-probe.ps1`：遮掉目录名之后 stdout 逐字节相同；两侧 `kite.lock` 逐字节相同，
+  且都带 mirror 的摘要 `sha256:9220081e…`。
+
+### 还没做的
+
+- CLI 还剩 9 条：`apps`、`auth`、`completion`、`github`、`help`、`import`、`openapi`、
+  `ping`、`publish`。
+- GPS 剥离（`internal/render/img`，1,605 行，五种容器）仍未搬。
+- `TestTheRustApiIsServedByAChildProcess` 红着，等 `--impl` 退役（D344）。
+
+### 下一轮
+
+`kite publish`（把 S28/S29 的读与写接到命令行），然后 `kite ping`（`internal/latest`
+251 行），都是"已经有 API 半边、只缺命令面"的那一类；GPS 剥离是唯一一件不是这个形状的事。
+
 ---
+
 
 

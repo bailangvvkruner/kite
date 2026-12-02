@@ -9,13 +9,14 @@ Go 二进制 `D:\aaa\tmp\kite-go-s68b.exe`，Rust `D:\aaa\tmp\s68-rust\release\k
 
 ## 一句话
 
-**能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 还少 10 条命令**，
+**能跑同一个站、写同一份博客、出同一份字节**——但 **CLI 还少 9 条命令**，
 **API 的 66 条路由全部真的作答**（0 条 501）。studio 的两个可见列表页
 （`GET /themes`、`GET /plugins`）在 S59 答上了；“连 GitHub”在 S61 答上了（§5 的连 GitHub 一节），
 “导出站点”在 S62 答上了（§5 的导出一节），S63 答上的是**主题的装与删**，
 S64 答上的是**插件的装、删、开关**与**门的第一次问“你从哪来”**，
 S65 答上的是**词条的三条**（读一条词、改名、去掉；§5.60），S67 答上的是**钉子**（§5.62），
-S68 答上的是**改/删单个附件**与**那份会描述自己的文档**，以及命令行上的**`index` 与 `list`**。
+S68 答上的是**改/删单个附件**与**那份会描述自己的文档**，以及命令行上的**`index` 与 `list`**；
+S69 答上的是命令行上的**`wrapper`**——`POST /site/pin` 终于有了作者能按的那一面（§5.65）。
 API 这一面已经没有"还差一条"了。
 
 S66 没有新增一条路由，它动的是**索引的写**：词条的 slug 规则原来写了四份，
@@ -32,15 +33,15 @@ S67 搬的是**唯一一条答案取决于别人怎么答的写**：`POST /site/
 
 ---
 
-## 1. 命令行：21 → 11
+## 1. 命令行：21 → 12
 
 | | Go | Rust |
 |---|---|---|
-| 顶层命令 | 21 | 11 |
+| 顶层命令 | 21 | 12 |
 | 子命令（theme） | 7 | 5 |
 | 子命令（plugin） | 8 | 5 |
 
-Go 有、Rust 没有的 10 条：
+Go 有、Rust 没有的 9 条：
 
 | 命令 | 做什么 | 卡点 |
 |---|---|---|
@@ -53,9 +54,8 @@ Go 有、Rust 没有的 10 条：
 | `openapi` | 打印 API 描述 | Rust 侧路由表是数据，生成器未搬 |
 | `ping` | 向 ping 服务通告新内容 | `internal/latest` 251 行，未搬 |
 | `publish` | 提交指定路径，按需推送 | `publish/*` 已在 API 里跑，缺 CLI 面 |
-| `wrapper` | 钉住 release 并写 `kitew`/`kitew.ps1` | `release.rs`/`kitew` 知识已在，缺写脚本 |
 
-Go 有、Rust 也有的 9 条，**flag 面**：
+Go 有、Rust 也有的 10 条，**flag 面**：
 
 | 命令 | go | rust | 只在 Go |
 |---|---|---|---|
@@ -66,6 +66,7 @@ Go 有、Rust 也有的 9 条，**flag 面**：
 | `serve` | 16 | 11 | `cache` `cache-query` `impl` `pprof` `rust-bin` |
 | `run` | 16 | 5 | 上列 + `admin` `drafts` `live-reload` `open` `quiet` `watch` `write`（Rust 用 `--no-open` 取反） |
 | `version` | 2 | 2 | — |
+| `wrapper` | 2 | 2 | — |
 | `theme new/pack/list/use/remove` | 2/3/2/2/2 | 同 | — |
 | `plugin new/pack/list/enable/disable` | 2/3/2/2/2 | 同 | — |
 
@@ -408,16 +409,18 @@ Go 的 `theme.Load` 要求“清单声明的每个 layout 在 `layouts/` 下有�
 等 Go 下线时整个文件跟着消失，**不在此之前为它挑一条新的"未移植"证人**——那等于给一个
 要拆的架子换一根梁。
 
-| | S67 | S68 |
+| | S68 | S69 |
 |---|---|---|
-| api-cover 作答 / 未搬 / 差异 | 63 / 3 / 0 | **66 / 0 / 0** |
-| `cargo test --workspace` | 557 | **566** |
-| `kite-cli --bins` | 365 | **374** |
-| Rust 文件 / 行 | 111 / 56,098 | **114 / 57,192** |
+| api-cover 作答 / 未搬 / 差异 | 66 / 0 / 0 | **66 / 0 / 0** |
+| `cargo test --workspace` | 566 | **573** |
+| `kite-cli --bins` | 374 | **381** |
+| Rust 文件 / 行 | 114 / 57,192 | **116 / 57,627** |
+| Rust 测试属性 | 551+16 | **574+16** |
+| Go 测试文件 / 行 / `func Test` | 134 / 40,487 / 866 | **136 / 40,818 / 871** |
 | clippy / fmt | 干净 | 干净 |
-| `go test ./internal/serve/ -run TestTheRustApi` | ok 520.492s | **ok 467.011s** |
-| `go test ./internal/cli/`（index/list/version 对拍） | — | **ok 14.36s** |
-| release 二进制 | 49,131,008 | **49,519,104** |
+| `go test ./internal/serve/ -run TestTheRustApi` | ok 467.011s | **ok 462.228s** |
+| `go test ./internal/cli/` | ok 14.36s | **除 D344 那条外全绿** |
+| release 二进制 | 49,519,104 | **49,585,152** |
 
 ### 5.63 `kite index` 与 `kite list`：两条命令，三种只有真跑才会发现的形状（S68）
 
@@ -474,6 +477,55 @@ Rust 的 `cursor_clause` 原来返回 `None`（静默给第一页）。对拍把
 **这是这一轮最值钱的证据**：对拍证明两份后端说同一句话，e2e 才证明那句话摆在一个能用的
 界面上。`--workers=4` 在两台机器上都零星红（20 核 / 32 GB 的机器争用），`--workers=2`
 是那个确定性的绿；`github.spec.ts` 在 Rust 与 Go 上各 10/10。
+### 5.65 `kite wrapper`：钉子有了命令行，而"建站时的钉子"少了半件事（S69）
+
+`POST /api/v1/site/pin` 从 S67 起就答得对，命令行上把它接到作者手上这一步空到了 S69
+（§7-172 的那一格）。搬它的时候发现两件事，第二件不是它自己的。
+
+**一、三份答案，只有两份是拒绝**（D345）。`--version` 指的不是 release、release 从未发布，
+这两条是拒绝，且都在写第一个字节之前问完。第三条不是：**其余一切取不到 `checksums.txt`
+的失败**（网络断、镜像 500、清单里没有本 release 的归档）照样把版本钉上，只是不带摘要——
+`kitew` 于是改用 release 自己服务的那份清单校验下载。把它写成拒绝，会让一台没有网的机器
+写不出项目；而 Go 的行为是"照写，说清楚少做了什么"（铁律 #236）。
+
+**二、`--json` 是那个 map，不是这个 struct。** Go 写 `map[string]any`，`encoding/json`
+按键排序，所以文档是 `checksums`、`version`、`written`；Rust 写成 struct（声明顺序），
+第一例对拍就红。**键的顺序在一个脚本能读的文档里不是排版**（铁律 #234 的第二次执行）。
+
+**三、`kite init` 的钉子少了摘要，而且一直没露出来。** Go 的 `pinNew` 取 `checksums.txt`
+（10 秒期限，失败照建）；Rust 从 S49 起只写 `version`，`checksums` 永远空——那个函数当时
+是同步的，而取摘要要一段网络。它没被任何测试抓住的原因很干净：**`init` 的落盘字节只在一个
+地方比过，而那个地方比的是"两份 init 的输出"，两边都不带摘要时是相等的**
+（铁律 #238，铁律 #229 的第八次执行）。补法是 `pin::pinned_now`——`pinned` 去掉 runtime
+的那一半，命令行不是服务器，不该为一个钉子起 runtime。`init` 的输出也因此多了一行
+`kite 0.1.7, which ./kitew runs`，那是 Rust 从没打印过的。
+
+**四、写脚本的规则里，同字节不等于什么都不做**（D346）。字节对、模式对：什么都不做
+（不移动 mtime）；字节对、**模式错**：`chmod` 并报告；字节不同：写 + 设模式；
+Windows 上没有模式可比。第二条是唯一反直觉的：`kitew` 以 `sh ./kitew` 跑，
+一次丢了可执行位的 checkout 就是一次坏的部署，**模式是内容的一部分**。
+
+**五、`release.rs` 少了自己的第二份副本。** 那个文件里原有一份 `SCRIPTS`、一份 `WORKFLOW`、
+一份 `wrapper_installed`、一份 `deploy_of`，与新的 `kitew.rs` 是同一套规则写两遍。
+搬完立刻改成调 `kitew`、把两份常量删掉（铁律 #237，S66 立的规矩的第一次执行）。
+
+对拍（`internal/cli`）：
+
+- `wrapper_parity_test.go`（3 条）：一个 fake mirror 服务两个 release 的 `checksums.txt`；
+  四个钉法比 stdout/stderr/exit **与三个被写的文件**；两条拒绝比 exit + 脚本读的那句 +
+  "什么都没写"；第二次 wrapper 必须一个文件都不报（两个文件本来就是对的那份字节）。
+  摘要那条断言是必需的——**两份都没取到摘要的 pin 是相等的**。
+- `init_pin_parity_test.go`（2 条）：lock 逐字节且带 mirror 的摘要；报告里那行名字；
+  两个脚本；以及一个对着**关闭的端口**建出来的项目（照建，钉着没摘要的版本）。
+
+探针 `D:\aaa\tmp\s69-wrapper-probe.ps1`：7 例里 6 例逐字节相同。第七例是**同一条命令、
+两个时刻的网络状态不同**：Go 那一刻取到了真实 GitHub 的摘要，Rust 超时——句子里的 reason
+不同，文件里的摘要也不同。这不是实现差异，而正好是"reason 是实现自己的"（D343）
+那条规则的又一次执行。`s69-init-probe.ps1`：遮掉目录名后 stdout 逐字节相同，两侧
+`kite.lock` 逐字节相同且都带 `sha256:9220081e…`。
+
+---
+
 
 ---
 
@@ -797,29 +849,31 @@ S59 还发现：`web/e2e/` 里**没有任何 spec 碰 `/themes` 或 `/plugins`**
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,133 | — |
-| Go 测试 | 134 | 40,487 | 866 个 `func Test*` |
-| Rust `kite-cli` | 85 | 43,501 | 362 + 16 |
+| Go 测试 | 136 | 40,818 | 871 个 `func Test*` |
+| Rust `kite-cli` | 87 | 43,936 | 369 + 16 |
 | Rust `kite-site` | 20 | 11,696 | 158 |
 | Rust `kite-index` | 7 | 1,834 | 29 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **114** | **57,192** | **551 个 `#[test]` + 16 个 `#[tokio::test]`** |
+| **Rust 合计** | **116** | **57,627** | **574 个 `#[test]` + 16 个 `#[tokio::test]`** |
 
-一次 `cargo test --workspace` 跑的是 **566 条**（374 + 3 + 2 + 29 + 156 + 2；属性一共 567 个，
+一次 `cargo test --workspace` 跑的是 **573 条**（381 + 3 + 2 + 29 + 156 + 2；属性一共 574 个，
 差的那 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
 
-（上一个提交（`0266148` 的父，`1ccc511`，S67）的同一个量是 111 / 56,098 / 543+15。
-本轮 +2 个源文件与 3 处改动，共 **+700** 行：`kite-cli/src/indexcmd.rs` 396（新）、
-`meta.rs` 262（新）、`wire.rs` +19（旧的数字规则整段搬去 `meta`，所以净额很小）、
-`db.rs` +12、`main.rs` +11。另有 +8 条单测，与一条 413 行的 Go 对拍文件（不进这一表）。）
+（上一个提交（`62f0dd6`，S68 文档）的同一个量是 114 / 57,192 / 551+15、跑 566。
+本轮 +2 个源文件与 3 处改动：`kitew.rs` 208（新）、`wrapper.rs` 148（新）、
+`pin.rs` +82（`pinned_now` 与失败原因）、`init.rs` +26（取摘要与那行 report）、
+`main.rs` +8、`release.rs` −23（两份常量与两个读法搬进 `kitew`）。
+另有 +7 条单测，与两条共 5 条测试的 Go 对拍文件（不进这一表）。）
 
-Go 侧本轮**只新增了对拍文件**（`internal/cli/index_list_parity_test.go` 413 行），
+Go 侧本轮**只新增了对拍文件**（`wrapper_parity_test.go` 与 `init_pin_parity_test.go`），
 一行 handler 未动：**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
 
-Rust 的单测数（551+16）是 Go（866）的 63%，但 Rust 有 Go 没有的对拍脚本
+Rust 的单测数（574+16）是 Go（871）的 66%，但 Rust 有 Go 没有的对拍脚本
 （`inj-cmp`、`build-cmp`、`api-cover`、`cmd-cmp`、`theme-plugin-json-cmp`、`export-probe`、
-`page-hdr-cmp`…），补的是"两个引擎之间的差"这一类 Go 单测天生测不到的东西。
+`page-hdr-cmp`、`s69-wrapper-probe`…），补的是"两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,519,104** 字节（S67 同一个命令是 49,131,008）。
+clippy ``-D warnings`` 干净；fmt 干净；release 二进制 **49,585,152** 字节（S68 同一个命令是 49,519,104）。
+
 
 ---
 
@@ -827,13 +881,14 @@ clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,519,104** 字�
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | 10 条 CLI | 自动化脚本、CI 里的 `kite publish` |
+| 1 | 9 条 CLI | 自动化脚本、CI 里的 `kite publish` |
 | 2 | `--cache`/`--pprof` | 只有性能调优时 |
 | 3 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
+| 4 | 照片的 GPS 剥离 | 上传的图片带着拍摄地（隐私） |
 
 词条的三条在 S65 做完了，是 studio 复用域名的全部动作；它们的价值不在“三条路由”，
 而在**一个词是一个集合而不是一条记录**：指纹盖住整个集合，409 带回当前 ETag，
-而 400 的四种拒绝句子是 Go 的逐字。上面那五条现在剩 3 条 501。
+而 400 的四种拒绝句子是 Go 的逐字。**API 一侧已经没有 501 了**（S68 那 66 条作答里，`not_ported` 一个都不剩）。
 `GET /openapi.json` 不需要写：它是一份**运行时从路由表生成**的描述（Go 侧 943 行），
 其余两条是同一个 handler 的两个方法（改/删单个附件）。`PUT /github` 已经把 `ureq` 带进依赖树，
 后面的网络面（`ping`、`apps`）也跟着有了路；而钉子是第一个不只要发请求、还要读懂答复的路由。
@@ -957,4 +1012,11 @@ $env:KITE_GO_BIN = "D:\aaa\tmp\kite-go-s68b.exe"
 $env:KITE_RUST_BIN = "D:\aaa\tmp\s68-rust\release\kite.exe"
 go test ./internal/cli/ -run 'TestTheRustCommandWritesTheIndexTheGoOneWrites|TestTheRustListSaysWhatTheGoListSaysOfEachItem'
 ```
+
+
+
+
+
+
+
 
