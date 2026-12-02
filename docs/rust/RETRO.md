@@ -5463,6 +5463,265 @@ push 被拒后填了 `Result.Remote`，Rust 的 `apply` 只回了一个 `Problem
 
 ---
 
+## S71（2026-12-02）：补六条命令，而第一条就撞上一个“我以为是 8、其实是 15”
 
+S70 结尾记着的账是"CLI 还缺 8 条：apps、auth、completion、github、help、import、
+openapi、ping"。这一轮一条一条做，做到第五、六条时发现**账本身是错的**：
 
+```
+$ kite --help                    20 条（Go 21 条）
+$ kite theme --help   go: add list new pack remove use verify   rust: new pack list use remove
+$ kite plugin --help  go: add disable enable list new pack remove verify
+                      rust: new pack list enable disable
+$ kite serve --help   go: --addr --admin --cache --cache-query --drafts --impl
+                          --live-reload --open --pprof --rust-bin --watch --write
+                      rust: --addr --watch --live-reload --write --drafts --admin --open
+```
 
+**"8 条命令"是按顶层子命令数的，不是按能用的命令数的。** 真实的账是
+**1 条顶层 + 7 个子命令 + 3 个旗标**（`--impl`/`--rust-bin` 是 Go 专有的交接旗标，
+删 Go 时一起走，不搬）。
+
+这一轮的产出，每一个都有对拍测试作证：
+
+| 命令 | 落在 | Rust 行 | Rust 单测 | 对拍结果 |
+|---|---|---:|---:|---|
+| `ping` | `ping.rs` | 664 | 9 | 绿，请求体逐字节 |
+| `openapi` | `openapicmd.rs` | 177 | 5 | 绿，7,327 行逐字节 |
+| `auth` | `authcmd.rs` | 282 | 0（对拍覆盖） | 绿，账号文件双向 |
+| `github` | `githubcmd.rs` | 219 | 3 | 绿 |
+| `help` | `helpcmd.rs` | 70 | 0 | 绿（行为面，D349） |
+| `completion` | `completioncmd.rs` | 65 | 0 | 绿（行为面，D349） |
+| `apps search` / `outdated` | `appscmd.rs` | 359 | 4 | 绿 |
+
+`cargo test --workspace`：**574 → 595**（403+3+2+29+156+2）。
+`go test -run Parity ./internal/cli/`：**9 个测试、35 个 PASS 行、8.337s，全绿**。
+fmt 与 clippy 干净。
+
+---
+
+### 一、`ping`：一句话的 XML 要三个人对上
+
+`ping` 是这八条里最小的。它做两件事：把 XML-RPC 调用写出去，把答复读回来。
+难的不是这两件事，是**写出去的那句话有三个读者**——Go 的编码器、目标服务的
+解析器、和我这边读回来断言的单测。
+
+第一版我写成了每个 `param` 外面套一个 `<params>`：
+
+```
+我的：  <params><param>…</param></params><params><param>…</param></params>…
+Go：    <params><param>…</param><param>…</param><param>…</param></params>
+```
+
+**单测过了。** 因为我断言的是"`<string>` 出现 2 次"，而重复的 `<params>` 恰好
+也是 2 个字符串——**断言的是我想到的形状，不是线上的形状。**
+
+是监听器抓出来的：本地起一个 `HttpListener`，让 Go 和 Rust 各发一次，把两具
+请求体并排。修完之后除 `User-Agent` 里的版本号（dev 对 0.1.7），**逐字节相同**。
+
+**铁律 #241**：一个 XML 结构里"重复的容器"和"重复的内容"只差一个字节的位置，
+按自己写的形状断言的单测永远发现不了。要么用真实解析器读回来，要么让两个实现
+对着同一台监听器各发一次。
+
+读答复那半边同一次：第一版我没检查根元素名，于是 `<html>404</html>` 变成"答复里
+没有 result"。Go 的 `xml.Decode` 是**按根名匹配的**，名字不对就是 "not an XML-RPC
+response"。加上根名检查后，`an_answer_that_is_not_xml_is_refused_whole` 才绿。
+
+---
+
+### 二、`openapi`：同一个文档的两扇门，差的只是缩进，而缩进里有顺序
+
+`GET /api/v1/openapi.json` 答**紧凑** JSON（Go `json.Marshal`），`kite openapi`
+打**缩进** JSON（Go `json.MarshalIndent`）。Rust 这边只有前者（作为 asset 嵌在
+二进制里）。
+
+最省事的写法是 `serde_json::to_string_pretty(from_str(asset))`。**它会过测试，
+但它是错的**：`Value` 是 `BTreeMap`，往返一趟所有对象按 key 排序；Go 是**结构体
+按声明顺序、map 按排序**，同一份文档里两种顺序都有。排序后的文档对任何 JSON
+解析器**语义等价**，所以按"语义相等"写的测试会绿，逐字节对比会红。
+
+所以不往返，只加空白：Walk 一遍已经正确的字节，在 Go 加空白的位置加空白，
+令牌顺序原样保留。于是 `indent(marshal(x))` 等价于 Go 的
+`MarshalIndent(Marshal(x))`，不需要理解任何类型。
+
+第一版仍有差异，在 1322 行的 `}`：我用"前一个字符是不是 `{`"判断要不要换行，
+而正确的问题是"这个容器**开在当前行**吗"。改成 `opened_empty` 标志位之后，
+**7,327 行 / 336,826 字节逐字节相同**，只有版本那一行不同。
+
+**铁律 #242**："语义相等"是最容易过的测试，也是最容易骗人的。一份文档的字节
+里有声明顺序，那是作者的选择，往返一趟丢了，而丢掉的顺序不会让任何解析器报错。
+
+---
+
+### 三、`auth`：账号文件是两边的共同财产
+
+`auth.rs` 早就搬完了（argon2id、session 签发、`Source` 都在，`serve` 用的就是它）。
+这一轮加门面：`status`、`set-password`、`remove`。
+
+做完立刻验了一件比"输出对不对"更要紧的事——**同一个文件、两个实现，双向可读**：
+
+```
+rust 写 → go 读    user    admin / from .kite/secrets/account.json   ✓
+go 写 → rust 读    user    admin / from .kite/secrets/account.json   ✓
+```
+
+`remove` 这一处两边**不同，而不同是对的**：
+
+- `auth::remove`（服务器用的）**幂等**：文件不在 = 想要的状态已达成 = `Ok(())`。
+- `Remove`（命令行用的）**拒绝**：`ErrNoAccount` → "there is no stored account to remove"。
+
+脚本跑两次 `kite auth remove`，第二次该被告知"没有东西可删"，不是静默成功。
+所以命令行**没有改** `auth::remove`，而是在门面里先看文件在不在：
+**同一个函数，两个门，两种对"空"的看法，因为一个人和一个进程要的不是同一件事。**
+
+`set-password` 的交互式那条路写了 Windows 的 `GetConsoleMode`/`SetConsoleMode`/
+`ReadConsoleW`：`ENABLE_ECHO_INPUT` 关掉、`ReadConsoleW` 读、`Drop` 里无条件恢复。
+**用 `Drop` 而不是每条返回路径上手写恢复**，因为 panic 也会让 `Drop` 跑，而在
+panic 里留一个看不见的终端是这次改动能造成的最坏结果。
+
+**铁律 #243**：同一个函数、两个门（人和进程），可以对"空"有两种看法；幂等与
+拒绝的差别是调用者要什么，不是实现想什么。
+
+---
+
+### 四、JSON 里的 `&`：一个出口函数漏了一件事，八个命令一起错
+
+`kite github -j`：Go 输出 `\u0026`，Rust 输出 `&`。
+
+Go 的 `encoding/json` **默认把 `<`、`>`、`&` 转义**（为了能直接嵌进 HTML）；
+`serde_json` 不转义。Rust 侧早就有 `wire::go_escape` 知道这件事——但只用在
+HTTP 层。`indexcmd::write_json` 是所有命令行的 JSON 出口，它直接 `to_string_pretty`。
+于是**任何带 `&` 的 URL 都会错**，而 `github` 的 `new_token_url` 恰好带五个。
+
+修在出口，不是修在 `github`。
+
+**铁律 #244**：一个出口函数做过的事，第二个出口函数没做，就是全局的洞。
+这次是 `&`，下次可能是 `\u003c`，或者数字格式——`write_json` 是唯一出口，
+所以也必须是唯一的修补点。
+
+同一处第二个表现：`github disconnect -j`。我的实现自己拼了一个 state，而 Go 是
+**删完文件再调 `GitHub()` 读回来**。没有 token 时两者一样，有 token 时不一样。
+改成读回来之后逐字节相同——**和 S69 里"答案是锁的读回"是同一个道理。**
+
+---
+
+### 五、`help` 和 `completion`：框架的文案不是行为，但退出码是
+
+这一轮唯一**没有逐字节**的两条，原因和边界都写进 D349：
+
+- cobra 根帮助有 `Available Commands:` / `Use "kite [command] --help"`，
+  clap 是 `Commands:` / `Options:`；`-h` 与 `--help` 的说明文字也不同。
+- cobra 的 bash 补全 426 行，clap 736 行，两者能补全同样的命令。
+
+要逐字节就得在 clap 旁边**再写一个 cobra 模板渲染器**——一份代码两处维护，
+而它服务的是一个即将被删的参考实现。
+
+但"行为"是具体的：
+
+- `help build`：退出码 0，答案在 **stdout**，首行是那条命令的摘要。
+  `build` 和 `doctor` 的摘要已经是 Go 那句，所以进 `alignedHelp` 名单——
+  **一旦漂移就失败**。
+- `help nope`：**退出码 0，句子和帮助都打 stderr**。我第一版把句子写 stderr、
+  帮助写 stdout，测试立刻红了。Go 把两者写**同一条流**，因为脚本读 stdout
+  找答案时不该收到一份它没要的文档。
+- `completion` 无参数：退出码 0 + 列出四个 shell。
+- `completion bogus`：**退出码 0**，不是错误。我第一版用 clap 子命令，于是
+  `bogus` 是 `unrecognized subcommand` + 退出码 2。改成一个可选字符串参数 +
+  自己查表才对——**因为 Go 那边不是一个错误，是一个问题。**
+
+**铁律 #245**："框架的文案不一样"可以接受，"框架的退出码不一样"不可以。
+前者是人读的差异，后者是脚本的行为。
+
+---
+
+### 六、`apps`：索引的 JSON 由 Go 写、由 Rust 读，而两边对 `null` 的看法不同
+
+`apps search`/`outdated` 读网络上的一份签名 JSON。底层（`apps::Index`、`Client`、
+`sign`、`install`）早就搬完了，缺的是命令。
+
+写对拍的第一次，我在测试里手工造一份索引并签名——这是第一次**由 Go 的类型
+序列化出来、再由 Rust 的类型反序列化**的字节：
+
+```
+kite: the index of themes and plugins could not be read: … invalid type: null,
+      expected a sequence at line 1 column 324
+```
+
+Go 的 `Release.Loads []string` / `Hooks []string` / `Archive.URLs []string` /
+`App.Versions []*Release` **没有 `omitempty`**，所以没填这些字段的结构体
+marshal 出来是 `null`；Rust 的 `Vec<T>` 读 `null` 直接报错。
+
+**真实发布的索引永远填了这些字段**，线上从没出过问题——但"只有真实数据才满足的
+契约"是脆的。给四个字段加 `deserialize_with = "nulls_as_empty"`，`null` 当空列表。
+
+**铁律 #246**：Go 的 nil slice 是 `null` 不是 `[]`；一个机器生成、机器读取的
+文件格式，必须两边都能由空值生成。测试里手造数据不是作弊——它是唯一能把这条
+差异照出来的办法，真实索引太重，而且恰好绕开了它。
+
+同一轮还照出三处文案差异，**都是读 Go 源码发现的，不是猜的**：
+
+- 官方包不加备注，**社区包加 `community`**（我原来给官方加 `(official)`）。
+- 空结果句是 `nothing in the index matches`。
+- delisted 的包在 `search` 里**跳过**（它的版本还在索引里，是给 `outdated` 用的）。
+
+---
+
+### 七、还剩什么（每个数字都是 `--help` 数出来的）
+
+| 面 | Go | Rust | 缺 |
+|---|---:|---:|---|
+| 顶层命令 | 21 | 20 | `import` |
+| `theme` 子命令 | 7 | 5 | `add`、`verify` |
+| `plugin` 子命令 | 6 | 4 | `add`、`remove`、`verify` |
+| `serve` 旗标 | 12 | 7 | `--cache`、`--cache-query`、`--pprof`（`--impl`/`--rust-bin` 是 Go 专有交接，删 Go 时一起走） |
+
+`import` 要 `internal/importer/hexo` 整个搬（`front.go` 159 + `hexo.go` 623 =
+**782 行**），是一项独立的活。
+
+---
+
+### 八、这一轮的账本
+
+| 项 | 数 | 怎么得到的 |
+|---|---:|---|
+| Rust 单测 | **595** | `cargo test --workspace`，403+3+2+29+156+2 |
+| 上一轮 | 574 | S70 记录 |
+| 新增 Rust 行 | **1,836** | `ping` 664 + `apps` 359 + `auth` 282 + `github` 219 + `openapi` 177 + `help` 70 + `completion` 65 |
+| CLI 顶层 | **20/21** | `kite.exe --help` 数 |
+| parity 测试函数 | **9** | `-run Parity -v` |
+| parity PASS 行 | **35** | 同上 |
+| parity 耗时 | **8.337s** | 同上 |
+| `openapi` 行数 | **7,327** | 两边逐行相同，仅版本行不同 |
+| 新依赖 | **1** | `clap_complete 4.6.12` |
+
+本轮**没有碰**：`serve` 旗标、`import`、`theme`/`plugin` 那五个子命令。
+它们进了 §7。
+
+---
+
+### 九、铁律
+
+- **#241**：XML 里"重复的容器"和"重复的内容"只差一个字节的位置；按自己写的
+  形状断言的单测永远发现不了，要对着同一台监听器比字节。
+- **#242**："语义相等"是最容易过的测试，也是最容易骗人的；
+  `MarshalIndent(Marshal(x))` ≡ 只加空白 ≡ `indent(marshal(x))`。
+- **#243**：同一个函数、两个门（人和进程），可以对"空"有两种看法；
+  幂等与拒绝的差别是调用者要什么，不是实现想什么。
+- **#244**：一个出口函数做过的事，第二个出口没做，就是全局的洞。
+- **#245**：框架的**文案**不一样可以接受，框架的**退出码**不一样不可以。
+- **#246**：Go 的 nil slice 是 `null` 不是 `[]`；机器生成、机器读取的格式
+  必须两边都能由空值生成。
+
+---
+
+### 十、给下一轮的第一句话
+
+`import` 是最后一条顶层命令，也是**唯一一条会写内容文件的迁移器**：读一个别人的
+站，写进一个 Kite 站，并且保证旧地址仍然可用。这一轮所有命令都是"读+说"，它是
+"读+写"，所以它的对拍不能只比 stdout——要比**迁移之后的整个项目树**，就像 S66
+比 slug 那样做目录级字节对比（这里还可以多一层：把两个成品站各 build 一次，
+比 404 与 permalink）。
+
+`theme add`/`plugin add` 要的是 `apps::install` 那条写入路径的第二个门，和
+`auth remove` 同一类问题：**一个函数、两个门，而人那个门要的话更多**
+（`--force`、`--yes`、变更确认）。

@@ -893,29 +893,29 @@ S59 还发现：`web/e2e/` 里**没有任何 spec 碰 `/themes` 或 `/plugins`**
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,133 | — |
-| Go 测试 | 137 | 41,245 | 877 个 `func Test*` |
-| Rust `kite-cli` | 88 | 44,307 | 370 + 16 |
+| Go 测试 | 143 | 42,172 | 891 个 `func Test*` |
+| Rust `kite-cli` | 95 | 46,448 | 391 + 16 |
 | Rust `kite-site` | 20 | 11,696 | 158 |
 | Rust `kite-index` | 7 | 1,834 | 29 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **117** | **57,998** | **575 个 `#[test]` + 16 个 `#[tokio::test]`** |
+| **Rust 合计** | **124** | **60,139** | **580 个 `#[test]` + 16 个 `#[tokio::test]`** |
 
-一次 `cargo test --workspace` 跑的是 **574 条**（382 + 3 + 2 + 29 + 156 + 2；属性一共 575 个，
-差的那 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
+一次 `cargo test --workspace` 跑的是 **595 条**（403 + 3 + 2 + 29 + 156 + 2；属性一共 580+16，
+差的 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
 
-（上一个提交（`ec9ea0f`，S69 文档）的同一个量是 116 / 57,627 / 574+16、跑 573。
-本轮 +1 个源文件与 4 处改动：`publishcmd.rs` 342（新）、`publish.rs` +5（四个门面导出）、
-`publish/apply.rs` +9（push 被拒时问 `remote_change`）、`publish/remote.rs` 1（
-`remote_change` 从 `fn` 变 `pub(super) fn`）、`publish/state.rs` +5（`repository` 公开）、
-`main.rs` +4。另有 +1 条单测，与七条测试的 Go 对拍文件（不进这一表）。）
+（上一个提交（`3d1f781`，S70 文档）的同一个量是 117 / 57,998 / 575+16、跑 574。
+本轮 +7 个源文件与 1,836 行：`ping.rs` 664、`appscmd.rs` 359、`authcmd.rs` 282、
+`githubcmd.rs` 219、`openapicmd.rs` 177、`helpcmd.rs` 70、`completioncmd.rs` 65。
+另有 +5 条单测，与六个 Go 对拍文件（不进这一表）。）
 
-Go 侧本轮**只新增了对拍文件**（`publish_parity_test.go`，402 行），一行 handler 未动：
-**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
+Go 侧本轮**只新增了对拍文件**（`apps_parity_test.go` 等六个，合计 927 行），
+一行 handler 未动：**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
 
-Rust 的单测数（575+16）是 Go（877）的 67%，但 Rust 有 Go 没有的对拍脚本，补的是
+Rust 的单测数（580+16）是 Go（891）的 67%，但 Rust 有 Go 没有的对拍脚本，补的是
 "两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,616,896** 字节（S69 是 49,585,152）。
+clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,945,088** 字节（S70 是 49,616,896，
++328,192 来自七条新命令与 `clap_complete`）。
 
 
 
@@ -925,10 +925,25 @@ clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,616,896** 字�
 
 | 排序 | 缺的东西 | 撞到的场景 |
 |---|---|---|
-| 1 | 8 条 CLI | 自动化脚本、CI 里的 `kite ping` |
-| 2 | `--cache`/`--pprof` | 只有性能调优时 |
-| 3 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
-| 4 | 照片的 GPS 剥离 | 上传的图片带着拍摄地（隐私） |
+| 1 | `kite import hexo` | 从 Hexo 搬过来的人 |
+| 2 | `theme add`/`verify`、`plugin add`/`remove`/`verify` | 在命令行装主题与插件 |
+| 3 | `--cache`/`--pprof` | 只有性能调优时 |
+| 4 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
+| 5 | 照片的 GPS 剥离 | 上传的图片带着拍摄地（隐私） |
+
+S71 把这张表的第一行从「8 条 CLI」换成了「1 条 + 5 个子命令 + 3 个旗标」，
+因为**"8 条"是按顶层子命令数的，不是按能用的命令数的**：
+
+| 面 | Go | Rust | 缺 |
+|---|---:|---:|---|
+| 顶层命令 | 21 | 20 | `import` |
+| `theme` 子命令 | 7 | 5 | `add`、`verify` |
+| `plugin` 子命令 | 6 | 4 | `add`、`remove`、`verify` |
+| `serve` 旗标 | 12 | 7 | `--cache`、`--cache-query`、`--pprof`（`--impl`/`--rust-bin` 不搬） |
+
+S71 做掉的六条（`ping`、`openapi`、`auth`、`github`、`help`、`completion`、`apps`）
+里，两条是**逐字节**的（`ping` 的请求体、`openapi` 的 7,327 行），四条是行为面，
+而行为面的两条（`help`、`completion`）破例的理由写在 D349。
 
 词条的三条在 S65 做完了，是 studio 复用域名的全部动作；它们的价值不在“三条路由”，
 而在**一个词是一个集合而不是一条记录**：指纹盖住整个集合，409 带回当前 ETag，

@@ -6203,6 +6203,246 @@ go test ./internal/serve/ -run TestTheRustApi -count=1    # ok 490.485s
 标了版本目录与测试目录要分开（`s69-rust` 与 `s69-rust-dev`）。
 
 ---
+### 5.66 S71：六条命令补上，而"还缺 8 条"这个账本身是错的
+
+S70 收尾时记下的是"CLI 还缺 8 条：`apps`、`auth`、`completion`、`github`、
+`help`、`import`、`openapi`、`ping`"。这一轮把其中七条做完了（`apps` 算一条，
+它有两个子命令），而在做的过程中发现**这个账记错了**。
+
+错的地方不是数字，是**数的东西**：
+
+```
+$ kite --help                      go 21 / rust 20
+$ kite theme --help   go: add list new pack remove use verify   rust: new pack list use remove
+$ kite plugin --help  go: add disable enable list new pack remove verify
+                      rust: new pack list enable disable
+$ kite serve --help   go: --addr --admin --cache --cache-query --drafts --impl --live-reload
+                          --open --pprof --rust-bin --watch --write
+                      rust: --addr --watch --live-reload --write --drafts --admin --open
+```
+
+**"8 条"是顶层子命令的数，不是能用的命令的数。** 真实的缺口是：
+
+| 面 | Go | Rust | 缺 |
+|---|---:|---:|---|
+| 顶层命令 | 21 | 20 | `import` |
+| `theme` 子命令 | 7 | 5 | `add`、`verify` |
+| `plugin` 子命令 | 6 | 4 | `add`、`remove`、`verify` |
+| `serve` 旗标 | 12 | 7 | `--cache`、`--cache-query`、`--pprof` |
+
+（`--impl`/`--rust-bin` 是 Go 专有的交接旗标，方向是 Go→Rust，删 Go 时一起走。）
+
+这一轮的七条命令，落在七个新文件里：
+
+| 命令 | 文件 | 行 | 新依赖 |
+|---|---|---:|---|
+| `ping` | `ping.rs` | 664 | —（`ureq` 已有） |
+| `openapi` | `openapicmd.rs` | 177 | — |
+| `auth` | `authcmd.rs` | 282 | — |
+| `github` | `githubcmd.rs` | 219 | — |
+| `help` | `helpcmd.rs` | 70 | — |
+| `completion` | `completioncmd.rs` | 65 | `clap_complete 4.6.12` |
+| `apps search`/`outdated` | `appscmd.rs` | 359 | — |
+
+`cargo test --workspace`：**574 → 595**。`go test -run Parity ./internal/cli/`：
+3 个测试 → **9 个，35 个 PASS 行，8.337s，全绿**。
+
+---
+
+#### 一、`ping`：XML-RPC 的请求体，三个读者
+
+`internal/publish/ping` 169 行 + `ping_cmd.go` 83 行。两件事：写一个 XML-RPC
+调用、读它的答复。
+
+**第一版的 bug 是单测抓不到的那一类。** 我把每个 `<param>` 各套了一个
+`<params>`：
+
+```
+我的  <params><param>…</param></params><params><param>…</param></params>…
+Go    <params><param>…</param><param>…</param><param>…</param></params>
+```
+
+单测绿了——我断言的是"`<string>` 出现两次"，而重复的 `<params>` 恰好也是两个
+字符串。**断言的是我想到的形状，不是线上的形状。**
+
+抓到它的是本地一台 `HttpListener`：让 Go 和 Rust 各发一次，两具请求体并排看。
+修完之后，除 `User-Agent` 里的版本号（dev 对 0.1.7），**逐字节相同**。
+
+读答复那半边同样：第一版没查根元素名，于是 `<html>404</html>` 变成"答复里没有
+result"。Go 的 `xml.Decode` 按根名匹配，名字不对就是 "not an XML-RPC response"。
+补上根名检查之后 `an_answer_that_is_not_xml_is_refused_whole` 才绿。
+
+**铁律 #241**：XML 里"重复的容器"和"重复的内容"只差一个字节的位置。按自己写的
+形状断言的单测永远发现不了；要么用真实解析器读回来，要么让两个实现对着同一台
+监听器各发一次。
+
+---
+
+#### 二、`openapi`：`MarshalIndent` 不是"美观打印"，是"只加空白"
+
+`GET /api/v1/openapi.json` 答**紧凑** JSON（`json.Marshal`），`kite openapi` 打
+**缩进** JSON（`json.MarshalIndent`）。Rust 侧只有前者（asset 嵌在二进制里，
+`openapi.rs::body()` 与 HTTP 共用）。
+
+省事的写法是 `to_string_pretty(from_str(asset))`。**它会过测试，但它是错的**：
+`serde_json::Value` 是 `BTreeMap`，往返一趟所有对象按 key 排序；Go 是**结构体按
+声明顺序、map 按排序**，同一份文档里两种顺序都有。排序后的文档对任何 JSON 解析器
+**语义等价**——所以"语义相等"的测试会绿，逐字节的会红。
+
+所以不往返，**只加空白**：Walk 一遍已经正确的字节，在 Go 加空白的位置加空白，
+令牌顺序原样保留。这样 `indent(marshal(x))` ≡ `MarshalIndent(Marshal(x))`，
+不需要理解任何类型。
+
+第一版还有差，在 `}` 的处理上：我用"前一个字符是不是 `{`"判断该不该换行，而正确
+的问题是"这个容器**开在当前行**吗"。改成 `opened_empty` 标志位后，**7,327 行 /
+336,826 字节逐字节相同**，只有版本那一行不同（dev 对 0.1.7）。
+
+**铁律 #242**："语义相等"是最容易过的测试，也是最容易骗人的。文档的字节里有
+声明顺序，那是作者的选择；往返一趟丢了，而丢掉的顺序不会让任何解析器报错。
+
+---
+
+#### 三、`auth`：账号文件是两边的共同财产
+
+`auth.rs` 早就搬完了（argon2id、session、`Source`），这一轮只加命令行门面：
+`status`、`set-password`、`remove`。
+
+做完第一件事不是比对输出，是**双向可读**——同一个文件，两个实现：
+
+```
+rust 写 → go 读    ✓ user admin / from .kite/secrets/account.json
+go 写 → rust 读    ✓ user admin / from .kite/secrets/account.json
+```
+
+`remove` 这一处两边**不一样，而不一样是对的**：`auth::remove`（服务器用）是幂等的
+（文件不在 = 已经是想要的状态）；命令行的 `Remove` 是**拒绝**的（"there is no
+stored account to remove"）。所以没有改 `auth::remove`，而是在门面里先看文件在不在。
+
+**铁律 #243**：同一个函数、两个门（人和进程），可以对"空"有两种看法。幂等与拒绝
+的差别是调用者要什么，不是实现想什么。
+
+`set-password` 的交互式那一条写了 Windows 的 `GetConsoleMode`/`SetConsoleMode`/
+`ReadConsoleW`：`ENABLE_ECHO_INPUT` 关掉、`ReadConsoleW` 读、`Drop` 里无条件恢复。
+**`Drop` 而不是每条返回路径上手写恢复**——panic 也会让 `Drop` 跑，而一次 panic 里
+留一个看不见的终端，是这次改动能造成的最坏结果。
+
+---
+
+#### 四、JSON 里的 `&`：一个出口漏了一件事，所有命令一起错
+
+`kite github -j`：Go 写 `\u0026`，Rust 写 `&`。Go 的 `encoding/json` **默认转义
+`<`、`>`、`&`**（为了能直接嵌进 HTML），`serde_json` 不转义。Rust 侧早就有
+`wire::go_escape` 知道这件事——但只用在 HTTP 层，而 `indexcmd::write_json` 是所有
+命令行 JSON 的出口。
+
+于是**任何带 `&` 的 URL 都会错**，`github` 的 `new_token_url` 恰好带五个。修在出口：
+
+```rust
+text = String::from_utf8(crate::wire::go_escape(text.as_bytes())?)?;
+```
+
+**铁律 #244**：一个出口函数做过的事，第二个出口函数没做，就是全局的洞。这次是
+`&`；下次可能是 `\u003c`，或者数字格式。`write_json` 是唯一出口，所以也必须是
+唯一的修补点。
+
+同一处的第二个表现：`github disconnect -j`。我的实现自己拼了一个 state，而 Go 是
+**删完文件再调 `GitHub()` 读回来**。没有 token 时两者一样，有 token 时不一样。
+改成读回来之后逐字节相同——**和 S69 的"答案是锁的读回"是同一个道理。**
+
+---
+
+#### 五、`help` 与 `completion`：文案可以不一样，退出码不可以
+
+这一轮唯一没有做到逐字节的两条。原因具体：
+
+- cobra 的根帮助有 `Available Commands:` / `Use "kite [command] --help"`；
+  clap 是 `Commands:` / `Options:`，且 `-h` 与 `--help` 的说明文字不同。
+- cobra 的 bash 补全 426 行，clap 736 行，两者补全同样的命令。
+
+要逐字节，就得在 clap 旁边**再写一个 cobra 模板渲染器**——一份代码两处维护，
+服务的是一个即将被删掉的参考实现。D349 因此记下：**帮助与补全比"行为"，不比"文案"。**
+
+但"行为"是具体的：
+
+- `help build`：退出码 0，答案在 **stdout**，首行是那条命令的摘要。`build` 与
+  `doctor` 的摘要已经是 Go 那句，所以进 `alignedHelp` 名单——**一旦漂移就失败**。
+- `help nope`：**退出码 0，句子和帮助都写 stderr**。第一版我把句子写 stderr、
+  帮助写 stdout，测试立刻红。Go 把两者写**同一条流**：脚本读 stdout 找答案时
+  不该收到一份它没要的文档。
+- `completion` 无参：退出码 0 + 列出四个 shell。
+- `completion bogus`：**退出码 0**，不是错误。第一版用 clap 子命令，于是它是
+  `unrecognized subcommand` + 退出码 2。改成"可选字符串参数 + 自己查表"才对——
+  因为 Go 那边不是一个错误，是一个问题。
+
+**铁律 #245**：框架的**文案**不一样可以接受，框架的**退出码**不一样不可以。
+前者是人读的差异，后者是脚本的行为。
+
+---
+
+#### 六、`apps`：Go 的 nil slice 是 `null`，而 Rust 的 `Vec` 不认
+
+`apps search`/`outdated` 读网络上一份签名 JSON。底层（`Index`、`Client`、`sign`、
+`install`）早就搬完，缺的是命令。
+
+第一次对拍，测试里手工造了一份索引并签名——这是第一次**由 Go 的类型序列化出来、
+再由 Rust 的类型反序列化**的字节：
+
+```
+kite: the index … could not be read: … invalid type: null, expected a sequence
+      at line 1 column 324
+```
+
+Go 的 `Release.Loads []string`、`Hooks []string`、`Archive.URLs []string`、
+`App.Versions []*Release` **都没有 `omitempty`**，所以没填这些字段的结构体 marshal
+出来是 `null`；Rust 的 `Vec<T>` 读 `null` 直接报错。
+
+**真实发布的索引永远填了这些字段**，线上从没出过问题——但"只有真实数据才满足的
+契约"是脆的。给四个字段加 `deserialize_with = "nulls_as_empty"`。
+
+**铁律 #246**：Go 的 nil slice 是 `null` 不是 `[]`。一个机器生成、机器读取的格式，
+必须两边都能由空值生成。测试里手造数据不是作弊——真实索引太重，而且恰好绕开了
+这条差异。
+
+同一轮还照出三处**读源码才发现的**文案差异（不是猜的）：
+
+- 官方包**不加**备注，社区包加 `community`（我原来给官方加 `(official)`）。
+- 空结果句是 `nothing in the index matches`。
+- delisted 的包在 `search` 里**跳过**（它的版本还在索引里，是给 `outdated` 用的）。
+
+---
+
+#### 七、留下的账
+
+1. **`import`**：最后一条顶层命令，也是**唯一一条会写内容文件的迁移器**。要
+   `internal/importer/hexo` 整个搬（`front.go` 159 + `hexo.go` 623 = **782 行**：
+   front matter、permalink 映射、资源目录、别名、无时区日期的读法）。它的对拍
+   不能只比 stdout，要比**迁移之后的整个项目树**（S66 是目录级字节对比）。
+2. **`theme add`/`verify`、`plugin add`/`remove`/`verify`**：要的是 `apps::install`
+   那条写入路径的第二个门，和 `auth remove` 同类——**一个函数、两个门，而人那个门
+   要的话更多**（`--force`、`--yes`、变更确认）。
+3. **`serve --cache`/`--cache-query`/`--pprof`**：`--cache` 是 S71 那个 QPS 对比
+   里 Go 侧公平比较的前提（Go 默认每请求重渲染），所以它不只是一个旗标。
+
+---
+
+#### 八、本轮的数字
+
+| 项 | 数 | 怎么得到的 |
+|---|---:|---|
+| Rust 单测 | **595** | `cargo test --workspace`（403+3+2+29+156+2） |
+| 上一轮 | 574 | S70 |
+| Rust 源文件 | **124** | `kite-cli` 95 + `kite-site` 20 + `kite-index` 7 + `kite-core` 2 |
+| Rust 行 | **60,139** | 46,448 + 11,696 + 1,834 + 161 |
+| Rust 测试属性 | **580 + 16** | `#[test]` 391+158+29+2，`#[tokio::test]` 16 |
+| Go 非测试 | **152 / 41,133** | `internal/` + `cmd/` |
+| Go 测试 | **143 / 42,172 / 891** | 文件 / 行 / `func Test` |
+| parity 测试 | **9 个 / 35 PASS 行 / 8.337s** | `go test -run Parity -v ./internal/cli/` |
+| release 二进制 | **49,945,088** | `kite.exe`（S70 是 49,616,896） |
+| 新增对拍代码 | **927 行** | 六个新 `*_parity_test.go` |
+
+`clippy -D warnings` 干净，`fmt --check` 干净。
+
+---
 
 ## 6. 决策日志
 
@@ -6553,6 +6793,7 @@ go test ./internal/serve/ -run TestTheRustApi -count=1    # ok 490.485s
 | D346 | 12-01 | **同字节不等于什么都不做，模式是内容的一部分** | `kitew.Write` 的四种情形里第三条反直觉：字节对、模式错时要 `chmod` 并报告"这个文件变了"。`kitew` 以 `sh ./kitew` 跑，一次丢了可执行位的 checkout 就是一次坏的部署。Windows 上没有模式，于是"字节对"就是"什么都不做"（铁律 #237 是它旁边那条：搬走的规则要在原处删掉） |
 | D347 | 12-01 | **`--all` 与面板的按钮必须是同一份路径清单** | `kite publish --all` 的路径取自 `publish::repository`，也就是回答 `GET /publish` 的那个函数。命令自己实现一遍 `git status --porcelain` 会让"发布什么"有两个答案；对拍里 `--all` 不带 `notes.txt` 这条绿，正是因为那份共享是真的 |
 | D348 | 12-01 | **停下来的句子只写一次** | `Stop(String)` 而不是枚举：一次发布在印完计划之后停下的，**计划就是它的解释**，剩下那一句是给脚本读的。若枚举里再加一个"已说过了"的分支，同一个原因会被打印两次，而第二次永远不会与第一次一致 |
+| D349 | 12-02 | **帮助与补全比"行为"，不比"文案"** | cobra 与 clap 的模板不同（`Available Commands:` 对 `Commands:`、`Use "kite [command] --help"` 对 `Options:`），补全脚本 426 行对 736 行。要逐字节就得在 clap 旁边再写一个 cobra 渲染器，服务的是一个即将删掉的参考实现。所以比的是：退出码、答案在哪条流、未知题材的处理、`completion` 无参时列出四个 shell。`build` 与 `doctor` 的摘要为 Go 那句，进 `alignedHelp` 名单，漂移即失败 |
 
 ---
 
@@ -7327,9 +7568,24 @@ go test ./internal/serve/ -run TestTheRustApi -count=1    # ok 490.485s
       这与 §7-179 的 note 句子是同一类问题。
 
 
+233. **`import hexo` 还没搬（S71）**：`internal/importer/hexo` 782 行（`front.go` 159 +
+     `hexo.go` 623）：front matter、permalink 映射、资源目录、别名、无时区日期的读法。
+     它是唯一一条**会写内容文件**的命令，所以对拍要比**迁移之后的整个项目树**，
+     不能只比 stdout（S66 的做法是目录级字节对比，这里还可以多一层：两边各 build
+     一次，比 404 与 permalink）。
 
+234. **`theme add`/`verify`、`plugin add`/`remove`/`verify` 还没搬（S71）**：要的是
+     `apps::install` 那条写入路径的第二个门。和 `auth remove` 同类（D343、
+     铁律 #243）：一个函数、两个门，人和进程对“空”与“冲突”要的话不一样
+     （`--force`、`--yes`、变更确认）。
 
+235. **`serve --cache`/`--cache-query` 还没搬（S71）**：`--cache` 是 S71 那个 QPS
+     对比里 Go 侧公平比较的前提（Go 默认每请求重渲染，比出来 233× 是功能差不是
+     速度差）。搬它不只是搬一个旗标：它要的是“预渲染进内存池”那条路。
 
+236. **`serve --pprof` 还没搬（S71）**：只有性能调优才撞到；本机也没有可用的采样器
+     （S71 之外那段：`samply` 的 ETL 处理失败、`xperf` 拒绝、`wpr` 要提权）。
 
-
-
+237. **`write_json` 的转义是全局修补（S71）**：`go_escape` 现在在出口做，但
+     `wire::go_escape` 只覆盖 `<`/`>`/`&`。若哪天发现 Go 还转义了别的
+     （比如 `U+2028`/`U+2029`），要改的是同一个地方（铁律 #244）。
