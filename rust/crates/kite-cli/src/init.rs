@@ -381,17 +381,22 @@ pub(crate) fn workflows(root: &Path, branch: &str) -> anyhow::Result<Vec<String>
 
 /// Pins a release in `kite.lock`, with the checksums it is downloaded against.
 ///
-/// The pin is written before the list is fetched, and the list is fetched here
-/// only when a release version is in hand -- which a build from source never
-/// has. A pin with a version and no checksums is a promise the wrapper can keep
-/// less strictly, not one it cannot keep: it downloads the release and runs it
-/// without the second check, and says so.
+/// The list is fetched for a moment only, and a failure is not a refusal: a
+/// project made with no network is still made, pinned without the digest, and
+/// `kite wrapper` adds it later where GitHub can be reached. That is the Go
+/// side's `pinNew`, whose ten seconds are this one's too.
 fn pin(root: &Path, version: &str) -> anyhow::Result<()> {
+    let checksums = match crate::pin::pinned_now(version, std::time::Duration::from_secs(10)) {
+        Ok(pin) => pin.checksums,
+        // A release that was never published, or a fetch that failed: both
+        // leave the version pinned alone.
+        Err(_) => String::new(),
+    };
     let file = crate::lock::File {
         lockfile_version: crate::lock::VERSION,
         kite: Some(crate::lock::Pin {
             version: version.to_owned(),
-            checksums: String::new(),
+            checksums,
         }),
         ..Default::default()
     };
@@ -524,6 +529,15 @@ fn report(plan: &Plan, created: &[String]) {
     println!("  language  {}", plan.language);
     if !plan.author.is_empty() {
         println!("  author    {}", plan.author);
+    }
+    // The release the deploy builds with, which is the point of the pin: a
+    // project that sizes its own Kite and one that pins another look the same
+    // in a terminal until this line says which it is.
+    if created.iter().any(|path| path == crate::lock::NAME)
+        && let Ok(file) = crate::lock::read(&plan.root)
+        && let Some(pin) = file.kite
+    {
+        println!("  kite      {}, which ./kitew runs", pin.version);
     }
 
     println!("\nNext:");

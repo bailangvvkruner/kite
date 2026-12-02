@@ -14,15 +14,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// The files `kite init` puts at the root, and `kitew.Installed` looks for.
-const SCRIPTS: [&str; 2] = ["kitew", "kitew.ps1"];
-
-/// The deploy workflow `kite init` writes.
-const WORKFLOW: [&str; 3] = [".github", "workflows", "deploy.yml"];
-
 /// The lock file, at the root of a project.
 const LOCK: &str = "kite.lock";
-
 /// The release information of an answer about the site.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct KiteRelease {
@@ -116,21 +109,13 @@ pub(crate) fn names_release(version: &str) -> Option<String> {
 
 /// Whether both wrapper scripts are at the root of the project.
 pub(crate) fn wrapper_installed(root: &Path) -> bool {
-    // A name that exists is enough, as `os.Stat` is on the Go side: the point
-    // is that the project has the wrapper, not that it is a regular file.
-    SCRIPTS.iter().all(|name| root.join(name).exists())
+    crate::kitew::installed(root)
 }
 
 /// How the project's deploy workflow gets Kite.
 pub(crate) fn deploy_of(root: &Path) -> Option<String> {
-    let workflow = WORKFLOW
-        .iter()
-        .fold(root.to_path_buf(), |at, part| at.join(part));
-    let data = std::fs::read(workflow).ok()?;
-    // A workflow that mentions kitew calls it; one that does not installs a
-    // Kite of its own, as those written before kitew did.
-    let wrapper = data.windows(5).any(|window| window == b"kitew");
-    Some(if wrapper { "kitew" } else { "self" }.to_owned())
+    let how = crate::kitew::deploy(root);
+    (!how.is_empty()).then_some(how)
 }
 
 /// The pin `kite.lock` records, if it records one this binary can read.
@@ -242,7 +227,7 @@ mod tests {
     fn a_wrapper_and_a_workflow_are_read_from_the_project() {
         let root = std::env::temp_dir().join("kite-release-test-wrapper");
         let _ = std::fs::remove_dir_all(&root);
-        for name in SCRIPTS {
+        for name in crate::kitew::SCRIPTS {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(root.join(name), "#!/bin/sh\n").unwrap();
         }

@@ -357,7 +357,7 @@ fn cli_summary(row: &crate::db::Row, terms: Option<&BTreeMap<String, Vec<String>
     }
 }
 
-fn write_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
+pub(crate) fn write_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     // One trailing newline, as Go's `json.Encoder` writes: it ends the document
     // rather than starting a new one, so there is no `println!` here.

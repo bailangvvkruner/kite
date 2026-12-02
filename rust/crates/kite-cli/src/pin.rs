@@ -48,6 +48,14 @@ const RELEASES: &str = "https://github.com/kite-plus/kite/releases/download";
 pub struct Pin {
     pub version: String,
     pub checksums: String,
+    /// Why the digest could not be fetched, when it could not be. Empty when a
+    /// digest is recorded, or when the attempt never said why.
+    ///
+    /// This is not part of the file: `kite.lock` records a version and a
+    /// digest, and nothing else. It is here because the note an author reads
+    /// says *why* the promise is weaker, which is the difference between a
+    /// message that can be acted on and one that cannot.
+    pub failure: Option<String>,
 }
 
 /// Why the release a request names is not one the site can be pinned to.
@@ -103,11 +111,33 @@ pub async fn post(state: &State) -> Response {
 
 /// The pin of a release: its version, and the digest of the list it is
 /// downloaded against when that could be fetched.
-pub async fn pinned(version: &str) -> Result<Pin, Refusal> {
-    let mut pin = Pin {
-        version: version.to_owned(),
-        checksums: String::new(),
+/// The address a release's `checksums.txt` is served at, and the digest of it.
+///
+/// This is the whole of [`pinned`] without the runtime: a caller that is already
+/// inside one awaits the version above, and one that is not (a command line that
+/// writes a pin before it ever starts a server) asks here.
+pub fn pinned_now(version: &str, timeout: Duration) -> Result<Pin, Refusal> {
+    let base = match std::env::var("KITE_DOWNLOAD_URL") {
+        Ok(base) if !base.is_empty() => base.trim_end_matches('/').to_owned(),
+        _ => RELEASES.to_owned(),
     };
+    let addr = format!("{base}/v{version}/checksums.txt");
+    match checksums(&addr, version, timeout) {
+        Answer::List(list) => Ok(Pin {
+            version: version.to_owned(),
+            checksums: list,
+            failure: None,
+        }),
+        Answer::Missing => Err(Refusal::NeverReleased(version.to_owned())),
+        Answer::Other(why) => Ok(Pin {
+            version: version.to_owned(),
+            checksums: String::new(),
+            failure: Some(why),
+        }),
+    }
+}
+
+pub async fn pinned(version: &str) -> Result<Pin, Refusal> {
     let base = match std::env::var("KITE_DOWNLOAD_URL") {
         Ok(base) if !base.is_empty() => base.trim_end_matches('/').to_owned(),
         _ => RELEASES.to_owned(),
@@ -117,22 +147,31 @@ pub async fn pinned(version: &str) -> Result<Pin, Refusal> {
     // The fetch runs on a blocking thread: `ureq` owns its own stack, and a
     // server that is answering a person is not the place to hold one of an
     // async runtime's threads for the length of a round trip.
-    let asked = tokio::task::spawn_blocking(move || checksums(&addr, &named)).await;
+    let asked = tokio::task::spawn_blocking(move || checksums(&addr, &named, TIMEOUT)).await;
     let Ok(outcome) = asked else {
         // The thread went away, which is no answer at all: the pin is recorded
         // without a digest rather than the request failing.
-        return Ok(pin);
+        return Ok(Pin {
+            version: version.to_owned(),
+            checksums: String::new(),
+            failure: None,
+        });
     };
     match outcome {
-        Answer::List(list) => {
-            pin.checksums = list;
-            Ok(pin)
-        }
+        Answer::List(list) => Ok(Pin {
+            version: version.to_owned(),
+            checksums: list,
+            failure: None,
+        }),
         Answer::Missing => Err(Refusal::NeverReleased(version.to_owned())),
         // Any other failure -- a mirror that answers 500, a network that is
         // down, a body that is not the list -- leaves the version pinned
         // alone, which is what `kitew` can still run with.
-        Answer::Other => Ok(pin),
+        Answer::Other(why) => Ok(Pin {
+            version: version.to_owned(),
+            checksums: String::new(),
+            failure: Some(why),
+        }),
     }
 }
 
@@ -142,21 +181,26 @@ enum Answer {
     List(String),
     /// A 404: the release was never published.
     Missing,
-    Other,
+    /// Anything else, with what went wrong. The version is pinned without a
+    /// digest, and the note that says so repeats this reason.
+    Other(String),
 }
 
 /// `kitew` checks the list against the pin's digest before it trusts it, and
 /// the digest is over the bytes as they are served.
-fn checksums(addr: &str, version: &str) -> Answer {
+fn checksums(addr: &str, version: &str, timeout: Duration) -> Answer {
     let agent = format!("kite/{}", kite_core::VERSION);
     let asked = match ureq::get(addr)
         .set("User-Agent", &agent)
-        .timeout(TIMEOUT)
+        .timeout(timeout)
         .call()
     {
         Ok(response) => response,
         Err(ureq::Error::Status(404, _)) => return Answer::Missing,
-        Err(_) => return Answer::Other,
+        // Go's `%v` prints the URL request error's own text, which begins with
+        // the method and the address; `ureq` says the same kind of thing in
+        // its own words. The note is read by a person, not parsed.
+        Err(err) => return Answer::Other(err.to_string()),
     };
     let mut data = Vec::new();
     // One megabyte, which is the Go side's bound: the list is a line per
@@ -171,14 +215,14 @@ fn checksums(addr: &str, version: &str) -> Answer {
             .read_to_end(&mut data)
             .is_err()
         {
-            return Answer::Other;
+            return Answer::Other("the list could not be read".to_owned());
         }
     }
     // A list that does not mention an archive of this release is not its list,
     // however it was answered.
     match digest_of_list(&data, version) {
         Some(digest) => Answer::List(digest),
-        None => Answer::Other,
+        None => Answer::Other(format!("{addr} lists no archive of Kite {version}")),
     }
 }
 
@@ -217,7 +261,7 @@ fn hex(bytes: &[u8]) -> String {
 /// it wrote would lose whatever a later Kite recorded; the same sentence the
 /// store uses says so. Either failure is this server's rather than the
 /// caller's, and its detail goes to the log rather than to the client.
-fn record(root: &std::path::Path, pin: &Pin) -> anyhow::Result<()> {
+pub(crate) fn record(root: &std::path::Path, pin: &Pin) -> anyhow::Result<()> {
     let mut file = lock::read(root).map_err(|err| {
         anyhow::anyhow!(
             "file store: {err}; fix the file, or delete it to forget where packages came from"
@@ -274,6 +318,7 @@ mod tests {
         let pin = Pin {
             version: "0.1.6".to_owned(),
             checksums: "sha256:ab".to_owned(),
+            failure: None,
         };
         record(&root, &pin).expect("the pin is recorded");
         let text = std::fs::read_to_string(root.join(lock::NAME)).unwrap();
@@ -296,6 +341,7 @@ mod tests {
         let pin = Pin {
             version: "0.1.6".to_owned(),
             checksums: String::new(),
+            failure: None,
         };
         record(&root, &pin).expect("the pin is recorded");
         let text = std::fs::read_to_string(root.join(lock::NAME)).unwrap();

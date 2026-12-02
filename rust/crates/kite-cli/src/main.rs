@@ -27,6 +27,8 @@ mod db;
 mod draft;
 // A theme or a plugin: the two kinds of package an index lists.
 mod kind;
+// The wrapper scripts a project carries, which run the release `kite.lock` pins.
+mod kitew;
 // `kite.lock`: what a site has installed, and where each package came from.
 mod lock;
 // The first run of a folder with no site in it: `kite init` asked in a browser.
@@ -99,6 +101,8 @@ mod version;
 mod web;
 mod wire;
 mod wordcount;
+// `kite wrapper`: the pin a deploy builds with, and the scripts that run it.
+mod wrapper;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -158,6 +162,9 @@ enum Cmd {
 
     /// List content from the index
     List(indexcmd::List),
+
+    /// Pin the Kite release the site builds with, and write kitew
+    Wrapper(wrapper::Wrapper),
 }
 
 fn main() -> std::process::ExitCode {
@@ -223,5 +230,6 @@ fn main() -> std::process::ExitCode {
         Cmd::Plugin { cmd } => packcmd::run_plugin(cmd, cli.json),
         Cmd::Index(cmd) => indexcmd::run(cmd, cli.json),
         Cmd::List(cmd) => indexcmd::run_list(cmd, cli.json),
+        Cmd::Wrapper(cmd) => wrapper::run(cmd, cli.json),
     }
 }
