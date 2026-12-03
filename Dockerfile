@@ -149,6 +149,23 @@ WORKDIR /git
 # otherwise pull in. zlib stays, because git cannot do without it, and it is the
 # static archive that `zlib-static` provides.
 #
+# NO_REGEX=NeedsStartEnd because musl's regex does not implement REG_STARTEND
+# and git refuses to build without it:
+#
+#   git-compat-util.h:1386:2: error: #error "Git requires REG_STARTEND support.
+#   Compile with NO_REGEX=NeedsStartEnd"
+#
+# -std=gnu17 because Alpine 15 is gcc 15, whose default is C23
+# (`__STDC_VERSION__ 202311L`) and in C23 `thread_local` is a keyword -- so
+# git 2.47.1's `struct thread_local { ... }` in builtin/index-pack.c stops
+# being a struct declaration and becomes a syntax error:
+#
+#   builtin/index-pack.c:97:8: error: expected '{' before 'thread_local'
+#
+# Both were found by running this recipe in alpine:latest on a real machine
+# rather than guessing: thirteen compiler errors, of which these two causes
+# explain all of them.
+#
 # No `| tail` here. In /bin/sh the exit status of a pipeline is the status of
 # its last command, so `make ... | tail -n 20` reports whatever `tail` thought
 # and a failed build reads as a successful one -- the failure then arrives from
@@ -156,15 +173,18 @@ WORKDIR /git
 # log is long and that is fine; a build log that lies about its result is not.
 RUN set -eu; \
     make -j"$(nproc)" \
+        NO_REGEX=NeedsStartEnd \
         NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
         NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
         prefix="/usr/local" \
-        CFLAGS="-Os" LDFLAGS="-static" \
+        CFLAGS="-Os -std=gnu17" LDFLAGS="-static" \
         all; \
     make \
+        NO_REGEX=NeedsStartEnd \
         NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
         NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
         prefix="/usr/local" \
+        CFLAGS="-Os -std=gnu17" LDFLAGS="-static" \
         install; \
     ls -l /usr/local/bin/git
 
