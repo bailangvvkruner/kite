@@ -5834,6 +5834,9 @@ kite: serve: invalid --addr "127.0.0.1:http": a colon with no port after it;
 - **不能验证的**：镜像 build 本身、`busybox:musl` 这个 tag 是否存在（Docker Hub
   不可达，按用户指定使用）、arm64 在 QEMU 下的实际耗时。
 
+镜像**只发 GitHub 制品库**（`ghcr.io/<owner>/kite`），没有第二个仓库：`GITHUB_TOKEN`
+本来就能推，Packages 页签直接就有，不需要任何 secret，也没有一处需要保持同步。
+
 最终验证只能靠 GitHub Actions。工作流在 `pull_request` 上**不推送**，改为
 `load: true` 单平台 + 两个冒烟步骤（`version` 和 `git --version`），把"能编"和
 "能跑"分开断言；`push`/`workflow_dispatch` 才双平台推送。
@@ -5891,7 +5894,7 @@ v2rayN、AweSun、两个 Pi Desktop，每个 e2e 站点都要 `rebuilt 46 file(s
 3. `--addr` 的 Rust 侧现在比 Go 宽（Go 拒绝裸 host，Rust 接受）。这是超集，
    方向对（没有一条 Go 命令行会被 Rust 拒绝），测试里三种情况分开断言，没有
    伪装成 parity。
-4. 旧的 `Dockerfile`（Go 版）已删除，`docker.yml` 已改成 Rust + `rust` 分支，
+4. 旧的 `Dockerfile`（Go 版）已删除，`docker.yml` 已改成 Rust + `rust` 分支、只推 ghcr，
    `rust-image.yml` 已删除——按"只要 Rust 版本"的要求，一个 Dockerfile、一个
    镜像工作流。
 5. `docs/reference.md` 的 `--addr 0.0.0.0:1717` 现在对 Rust 也成立，不需要改文档。

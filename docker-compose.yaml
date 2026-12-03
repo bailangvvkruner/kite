@@ -10,7 +10,11 @@
 
 services:
   kite:
-    image: ghcr.io/kite-plus/kite:latest
+    # The image the workflow in this repository publishes to GitHub's own
+    # registry. It is the fork's name, not upstream's: an image is published
+    # under the repository that built it, and a compose file pointing at
+    # somebody else's packages would pull a tag nobody here ever wrote.
+    image: ghcr.io/bailangvvkruner/kite:latest
     # To run a local change instead of the published image, comment the line
     # above and uncomment this one.
     # build: .

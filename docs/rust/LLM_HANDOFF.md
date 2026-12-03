@@ -6538,6 +6538,10 @@ kite: serve: invalid --addr "127.0.0.1:http": a colon with no port after it;
 - **不能验证的**：镜像 build 本身、`busybox:musl` tag 是否存在（Docker Hub 不可达，
   按用户指定使用）、arm64 在 QEMU 下的耗时。
 
+镜像**只发 GitHub 制品库**（`ghcr.io/<owner>/kite`），没有第二个仓库：
+`GITHUB_TOKEN` 本来就能推，Packages 页签直接就有，不需要任何 secret，
+也没有一处需要保持同步。
+
 最终验证只能靠 GitHub Actions。`pull_request` 上**不推送**，改为 `load: true` 单平台 +
 两个冒烟步骤（`version` 和 `git --version`），把"能编"和"能跑"分开断言；
 `push`/`workflow_dispatch` 才双平台推送。
@@ -6595,7 +6599,7 @@ $ KITE_BIN=s73-stamped playwright test --workers=1 -> 21 passed (3.2m)
    `FROM` 就失败，报错很直接。
 3. `--addr` 的 Rust 侧现在是**单向超集**（Go 拒绝裸 host，Rust 接受）。方向对：
    没有一条 Go 命令行会被 Rust 拒绝。测试里三种情况分开断言，没有伪装成 parity。
-4. 旧 `Dockerfile`（Go 版）已删除，`docker.yml` 改成 Rust + `rust` 分支，
+4. 旧 `Dockerfile`（Go 版）已删除，`docker.yml` 改成 Rust + `rust` 分支、只推 ghcr，
    删掉了并存的 `rust-image.yml` —— 按"只要 Rust 版本"，一个 Dockerfile、一个镜像工作流。
 5. `docs/reference.md` 的 `--addr 0.0.0.0:1717` 现在对 Rust 也成立，文档不用改。
 
@@ -6970,7 +6974,7 @@ $ KITE_BIN=s73-stamped playwright test --workers=1 -> 21 passed (3.2m)
 | D352 | 12-03 | **构建阶段不用 `--platform=$BUILDPLATFORM`** | musl 交叉编译需要 `aarch64-linux-musl-gcc`，Alpine 的 `build-base` 没有。为绕开 QEMU 而拉一整套交叉工具链是更差的交易。让目标平台自己的 rustc 在 buildx 模拟下原生编译，`zstd-sys`/`turso_core` 的 C 代码就和链接它的是同一个 `cc`，也就不需要 `--target` |
 | D353 | 12-03 | **PR 上的镜像只编不推，并且真的跑一次** | 一个 fork 的 PR 不能写本仓库的 Packages，所以 `push` 在 PR 上是 false。但"能编"不等于"能跑"：PR 上改为 `load: true` 单平台 + 两个冒烟步骤（`version` 与 `git --version`），把两件事分开断言。`push`/`workflow_dispatch` 才双平台推送 |
 | D354 | 12-03 | **e2e 并行红时不改并发配置** | 本机并行 9 红、`--workers=4` 8 红、串行 0 红；用上一轮那个已知绿的旧二进制并行跑同样 7 红，所以不是本轮改动。`fullyParallel: true` 是仓库的决定，CI 的 runner 不是这台同时跑 OBS/v2rayN/AweSun 的桌面。改 `--workers=1` 会让本机变绿而 CI 变慢，是用配置掩盖环境（铁律 #251） |
-
+| D355 | 12-03 | **镜像只发 GitHub 制品库，不推 Docker Hub** | 一个仓库、一处可看、零 secret：`GITHUB_TOKEN` 本来就能写 `ghcr.io`，镜像直接出现在本仓库 Packages 页签。推第二个仓库要两套凭据并让两处的 `:latest` 各自漂移，没有换回来任何东西 |
 ---
 
 ## 7. 未决问题
@@ -7792,3 +7796,11 @@ $ KITE_BIN=s73-stamped playwright test --workers=1 -> 21 passed (3.2m)
     `turso_core`/`tantivy` 在这种模式下可能要很久。`cache-from: type=gha` 会缓解
     第二次，但第一次是未知的。如果它超过 runner 的 6 小时，改法是给 arm64 一份
     单独的 `CARGO_TARGET_DIR` 缓存，而不是回到交叉编译。
+
+
+244. **`release.yml` 的 verify 还在验 Go，而它 gate 的 image 已经编 Rust（S73）**：那个 job
+    跑 `go test -race ./...` 并 `go build ./cmd/kite` 后再 `build --verify`，而 `image`
+    job 构建的是 `Dockerfile`——现在是 Rust 的。**gate 验的不是它 gate 的东西。** 只要
+    Go 还在树里，这条不算致命（Rust 有自己的 CI job），但 `--impl` 一退役就必须一起改：
+    verify 换成 `cargo test --workspace` + `cargo build --release -p kite-cli` + 对 Rust
+    二进制跑 `build --verify`。S73 只修了 registry（只推 ghcr），没有碰这条。

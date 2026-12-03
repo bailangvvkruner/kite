@@ -94,7 +94,7 @@ A downloaded program is held back the first time it runs; `xattr -d com.apple.qu
 
 ```bash
 docker run -d --name kite --restart unless-stopped \
-  -p 127.0.0.1:1717:1717 -v kite-data:/data ghcr.io/kite-plus/kite:latest
+  -p 127.0.0.1:1717:1717 -v kite-data:/data ghcr.io/bailangvvkruner/kite:latest
 ```
 
 Open the [studio](http://localhost:1717/admin/) and follow the setup steps to name the site and create its account; the site itself is at [localhost:1717](http://localhost:1717). Content and the account live in the `kite-data` volume. Put it behind HTTPS before it is reachable from other machines; the [deployment guide](docs/reference.md#deploying) shows how.

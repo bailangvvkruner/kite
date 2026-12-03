@@ -1141,7 +1141,9 @@ project's deploy hook on a schedule to build it then.
 ### With Docker
 
 ```bash
-docker build -t ghcr.io/kite-plus/kite:latest .
+# The image is published to this repository's own registry, so this pull
+# needs no account.
+docker pull ghcr.io/bailangvvkruner/kite:latest
 docker compose up -d
 docker compose logs kite      # it prints where to finish installing
 ```
@@ -1150,7 +1152,7 @@ Then open `http://localhost:1717/admin/` and finish the installation in the
 browser. [`docker-compose.yaml`](../docker-compose.yaml) is the whole of the
 configuration.
 
-The image is `ghcr.io/kite-plus/kite`, built for amd64 and arm64. It holds the
+The image is `ghcr.io/bailangvvkruner/kite`, built for amd64 and arm64. It holds the
 binary, the admin and git, runs as an unprivileged user, and keeps nothing of
 its own: the site lives in a volume at `/data`, and an empty one becomes a new
 project on the first start. Everything else is an ordinary `kite` command:

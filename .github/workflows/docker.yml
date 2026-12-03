@@ -1,23 +1,21 @@
 name: docker
 
-# The Rust server as a container: built here, published twice over -- to Docker
-# Hub from the repository's DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets, and
-# to GitHub's own registry, which GITHUB_TOKEN already reaches, so the Packages
-# tab of this repository holds the image even before any secret is set.
+# The Rust server as a container, published to GitHub's own registry so that
 #
-# This is the only image workflow. It replaced the one that built the Go binary
-# at the same time the Go Dockerfile was replaced, because there is one
-# implementation to ship now and two image pipelines would be two answers to
-# "what is :latest".
+#   docker pull ghcr.io/<owner>/kite:latest
 #
-# Both stages are musl: Alpine builds, busybox:musl runs. See Dockerfile for why
-# git is compiled from source into the runtime stage -- busybox carries no
-# package manager and no git, and `kite publish` commits.
+# needs no secret and no second account. GITHUB_TOKEN already reaches it, and the
+# image appears under this repository's Packages tab. Nowhere else is published:
+# one registry, one place to look, and nothing to keep in sync.
+#
+# This builds an image for the branches. Release tags are release.yml's: it
+# already publishes a multi-arch image with the semver tag set, and two workflows
+# both writing ghcr.io/<repo>:latest on the same tag push is two answers to one
+# name. So there is no `tags:` trigger here -- a branch is what this is for.
 
 on:
   push:
     branches: [rust, main]
-    tags: ["v*", "rust-v*"]
   pull_request:
     paths:
       - Dockerfile
@@ -34,6 +32,8 @@ on:
 
 permissions:
   contents: read
+  # Writing the package is the whole point; without this the GITHUB_TOKEN
+  # cannot push a layer.
   packages: write
 
 jobs:
@@ -67,16 +67,6 @@ jobs:
             echo "value=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Log in to Docker Hub
-        env:
-          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: ${{ env.USERNAME != '' && env.TOKEN != '' && steps.publish.outputs.value == 'true' }}
-        uses: docker/login-action@v4
-        with:
-          username: ${{ env.USERNAME }}
-          password: ${{ env.TOKEN }}
-
       - name: Log in to GitHub's registry
         if: steps.publish.outputs.value == 'true'
         uses: docker/login-action@v4
@@ -85,29 +75,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: The images this build is
-        id: images
-        env:
-          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-        run: |
-          echo "list<<EOF" >> "$GITHUB_OUTPUT"
-          echo "ghcr.io/${{ github.repository }}" >> "$GITHUB_OUTPUT"
-          if [ -n "$USERNAME" ]; then
-            echo "$USERNAME/kite" >> "$GITHUB_OUTPUT"
-          fi
-          echo "EOF" >> "$GITHUB_OUTPUT"
-
       # `latest` only from a branch that ships, so that a release tag does not
       # move the floating tag a compose file points at.
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ steps.images.outputs.list }}
+          images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/rust' || github.ref == 'refs/heads/main' }}
             type=sha,prefix=git-
-            type=semver,pattern={{version}}
-            type=match,pattern=rust-v(.*),group=1
+            type=ref,event=branch
 
       - uses: docker/build-push-action@v7
         id: build

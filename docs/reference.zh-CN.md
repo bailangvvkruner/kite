@@ -943,7 +943,8 @@ Cloudflare Pages 在一个没有 Kite 的容器里构建站点，`kitew` 正是�
 ### 用 Docker
 
 ```bash
-docker build -t ghcr.io/kite-plus/kite:latest .
+# 镜像发布在本仓库自己的制品库里，拉取不需要账号。
+docker pull ghcr.io/bailangvvkruner/kite:latest
 docker compose up -d
 docker compose logs kite      # 它会打印去哪里把安装走完
 ```
@@ -951,7 +952,7 @@ docker compose logs kite      # 它会打印去哪里把安装走完
 然后打开 `http://localhost:1717/admin/`，在浏览器里把安装走完。配置就只有
 [`docker-compose.yaml`](../docker-compose.yaml) 这一份。
 
-镜像是 `ghcr.io/kite-plus/kite`，提供 amd64 和 arm64 两个架构。里面只有二进制、后台
+镜像是 `ghcr.io/bailangvvkruner/kite`，提供 amd64 和 arm64 两个架构。里面只有二进制、后台
 和 git，以非 root 用户运行，自己不存任何东西：站点住在 `/data` 卷里，空卷会在第一次
 启动时变成一个新项目。其余都是普通的 `kite` 命令：
 

@@ -94,7 +94,7 @@ kite run
 
 ```bash
 docker run -d --name kite --restart unless-stopped \
-  -p 127.0.0.1:1717:1717 -v kite-data:/data ghcr.io/kite-plus/kite:latest
+  -p 127.0.0.1:1717:1717 -v kite-data:/data ghcr.io/bailangvvkruner/kite:latest
 ```
 
 打开[写作后台](http://localhost:1717/admin/)，按提示设置站点和账号；站点本身在 [localhost:1717](http://localhost:1717)。内容和账号保存在 `kite-data` 数据卷里。让别的机器访问之前，先放到 HTTPS 后面，做法见[部署说明](docs/reference.zh-CN.md#部署)。
