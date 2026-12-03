@@ -132,7 +132,13 @@ RUN set -eu; \
 # costs a wrong binary in half the published images.
 FROM alpine:${ALPINE_VERSION} AS gitsrc
 ARG GIT_VERSION
-RUN apk add --no-cache build-base curl tar && \
+# zlib-static, deliberately. git links zlib unconditionally (`EXTLIBS += -lz`,
+# and there is no NO_ZLIB), and `build-base` brings only the shared libz, so
+# `LDFLAGS=-static` cannot resolve it and the link fails with exit code 2 --
+# which is what happened: the first real image build got this far and stopped
+# here, forty-two seconds in, and the error read `make ... did not complete
+# successfully` with no line of the compiler's own.
+RUN apk add --no-cache build-base curl tar zlib-static && \
     curl -sSfL "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" | \
         tar -xz -C / && \
     mv "/git-${GIT_VERSION}" /git
@@ -140,7 +146,8 @@ WORKDIR /git
 # The link flags are how a musl build becomes one file: -static on the link, and
 # -Os for size. NO_OPENSSL and NO_CURL keep libssl and libcurl out of a binary
 # that must stand alone; NO_EXPAT drops the other shared dependency git would
-# otherwise pull in.
+# otherwise pull in. zlib stays, because git cannot do without it, and it is the
+# static archive that `zlib-static` provides.
 #
 # No `| tail` here. In /bin/sh the exit status of a pipeline is the status of
 # its last command, so `make ... | tail -n 20` reports whatever `tail` thought
