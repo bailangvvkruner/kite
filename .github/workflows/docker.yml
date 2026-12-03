@@ -1,17 +1,36 @@
 name: docker
 
-# The image this fork exists for: kite with serve --cache, published
-# twice over — to Docker Hub, from the repository's DOCKERHUB_USERNAME
-# and DOCKERHUB_TOKEN secrets, and to GitHub's own registry, which the
-# GITHUB_TOKEN already reaches, so the Packages tab of this repository
-# holds the image even before any secret is set. The build is the
-# upstream's own recipe: the image compiles its own binary, stamped with
-# this commit, for both architectures.
+# The Rust server as a container: built here, published twice over -- to Docker
+# Hub from the repository's DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets, and
+# to GitHub's own registry, which GITHUB_TOKEN already reaches, so the Packages
+# tab of this repository holds the image even before any secret is set.
+#
+# This is the only image workflow. It replaced the one that built the Go binary
+# at the same time the Go Dockerfile was replaced, because there is one
+# implementation to ship now and two image pipelines would be two answers to
+# "what is :latest".
+#
+# Both stages are musl: Alpine builds, busybox:musl runs. See Dockerfile for why
+# git is compiled from source into the runtime stage -- busybox carries no
+# package manager and no git, and `kite publish` commits.
+
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [rust, main]
+    tags: ["v*", "rust-v*"]
+  pull_request:
+    paths:
+      - Dockerfile
+      - .github/workflows/docker.yml
+      - rust/**
+      - web/**
+      - docker/**
   workflow_dispatch:
+    inputs:
+      push:
+        description: "Publish the image"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -29,22 +48,37 @@ jobs:
           echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "DATE=$(git log -1 --format=%cI)" >> "$GITHUB_ENV"
 
-      # arm64 is not a nice-to-have here: a small server and a Raspberry Pi
-      # are exactly what a site like this runs on.
+      # arm64 is not a nice-to-have here: a small server and a Raspberry Pi are
+      # exactly what a site like this runs on. QEMU is also what makes building
+      # a musl Rust binary for arm64 possible on this runner at all.
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
+
+      # Pushing is off for pull requests: a fork's PR must not write to this
+      # repository's packages.
+      - name: Whether this build publishes
+        id: publish
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "value=false" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.push }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Log in to Docker Hub
         env:
           USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        if: ${{ env.USERNAME != '' && env.TOKEN != '' }}
+        if: ${{ env.USERNAME != '' && env.TOKEN != '' && steps.publish.outputs.value == 'true' }}
         uses: docker/login-action@v4
         with:
           username: ${{ env.USERNAME }}
           password: ${{ env.TOKEN }}
 
       - name: Log in to GitHub's registry
+        if: steps.publish.outputs.value == 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -63,20 +97,27 @@ jobs:
           fi
           echo "EOF" >> "$GITHUB_OUTPUT"
 
+      # `latest` only from a branch that ships, so that a release tag does not
+      # move the floating tag a compose file points at.
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ steps.images.outputs.list }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/rust' || github.ref == 'refs/heads/main' }}
             type=sha,prefix=git-
             type=semver,pattern={{version}}
+            type=match,pattern=rust-v(.*),group=1
 
       - uses: docker/build-push-action@v7
+        id: build
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
+          # A pull request builds one platform and loads it locally, so the
+          # smoke tests below can run it. A push builds both and publishes.
+          platforms: ${{ steps.publish.outputs.value == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          load: ${{ steps.publish.outputs.value != 'true' }}
+          push: ${{ steps.publish.outputs.value == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -85,3 +126,15 @@ jobs:
             DATE=${{ env.DATE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # The image is only useful if it runs, and "it builds" is not that. This
+      # asks the binary inside the built image for its version, which forces the
+      # loader, the musl link and the entrypoint's shell to all be real.
+      - name: The image runs
+        if: steps.publish.outputs.value != 'true'
+        run: docker run --rm "${{ steps.build.outputs.imageid }}" version
+
+      # And that git really arrived: `publish` is half a kite without it.
+      - name: git came with it
+        if: steps.publish.outputs.value != 'true'
+        run: docker run --rm --entrypoint git "${{ steps.build.outputs.imageid }}" --version

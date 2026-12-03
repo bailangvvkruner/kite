@@ -113,7 +113,8 @@ jobs:
         run: make parity-web
 
   tidy:
-    name: Modules tidy    runs-on: ubuntu-24.04
+    name: Modules tidy
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

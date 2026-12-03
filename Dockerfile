@@ -1,81 +1,186 @@
 # A self-contained Kite server.
 #
-# The binary is compiled here rather than copied out of a release archive, so
-# that `docker build .` works from any checkout and a contributor can try a
-# change in a container without publishing anything first. The versions below
-# are pinned for the same reason they are pinned everywhere else in this
-# repository: the same commit should produce the same image next year.
+# This is the only Dockerfile: it builds the Rust binary from rust/, because
+# that is the implementation the repository ships now. The Go one it replaced
+# compiled cmd/kite; both were multi-stage with the admin built first, so the
+# shape is the same and the reasons are recorded in place.
+#
+# Build stage: alpine:latest. Runtime stage: busybox:musl. Both are musl, so the
+# binary is linked against the same libc it runs on -- there is no second
+# toolchain between compiling and running.
+#
+# What busybox costs, said here rather than discovered later: it carries no
+# package manager and no git, and `kite` shells out to git in three places that
+# matter in a container -- `build` records the head, `init` makes the first
+# commit, `publish` commits content. So this image builds git from source in its
+# own stage and copies the one binary in. Everything else kite runs is the
+# kernel, plus `xdg-open` only when `serve --open` is asked for, which a
+# container never does.
+#
+# Both versions below are pinned for the reason they are pinned everywhere else
+# in this repository: the same commit should produce the same image next year.
+# RUST_VERSION must match rust-toolchain.toml if one is added; NODE_VERSION
+# must match web/.nvmrc, which is 22.19.0.
 
-# Must match the toolchain directive in go.mod.
-ARG GO_VERSION=1.26.8
-# Must match web/.nvmrc.
+ARG ALPINE_VERSION=latest
+ARG BUSYBOX_VERSION=musl
 ARG NODE_VERSION=22.19.0
-ARG ALPINE_VERSION=3.22
+ARG RUST_VERSION=1.90.0
+ARG GIT_VERSION=2.47.1
 
-# The admin is embedded in the binary, so it has to exist before the binary is
-# built. Its own stage keeps Node out of the image that ships. It is the same
-# bytes for every platform, so it is built once, on the machine running the
-# build: under emulation, for another platform, pnpm install can hang.
+# The admin is compiled into the binary, so it has to exist first. Its own stage
+# keeps Node out of the other two. It is the same bytes for every platform, so
+# it is built once, on the machine running the build: under emulation pnpm
+# install can hang.
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS admin
 WORKDIR /src/web
-
-# The manifest and the lockfile alone first: dependencies change far less
-# often than the code does, and this layer is then reused across builds.
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --frozen-lockfile
-
 COPY web/ ./
 RUN pnpm build
 
-# Go cross-compiles, so the binary is built on that machine too, for the
-# platform the image is for.
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
-ARG TARGETOS TARGETARCH TARGETVARIANT
+# The Rust build. This stage deliberately does NOT pin --platform=$BUILDPLATFORM:
+# a musl cross-compile needs an aarch64-linux-musl-gcc that Alpine's build-base
+# does not carry, and pulling a whole cross toolchain in to avoid QEMU is a worse
+# trade than paying for QEMU. Running the rustc of the *target* platform natively
+# under buildx emulation means the C dependencies (zstd-sys, turso_core) compile
+# with the same cc that links them.
+FROM alpine:${ALPINE_VERSION} AS build
+ARG TARGETPLATFORM
+
+# build-base is musl-gcc, make and the musl headers: exactly what zstd-sys and
+# turso_core need, since both compile C. cmake is for the crates that probe for
+# it. pkgconf, openssl-dev and zlib-dev are for the -sys crates that look for
+# headers -- without them a build fails late with a message about a header
+# instead of about a missing package.
+#
+# tzdata and ca-certificates are not for the build: they are copied into the
+# runtime stage, which has no package manager to install them with.
+RUN apk add --no-cache \
+        build-base \
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        perl \
+        pkgconf \
+        openssl-dev \
+        tzdata \
+        zlib-dev
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+ARG RUST_VERSION
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+    sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+
 WORKDIR /src
+# The manifests alone first: dependencies change far less often than the code
+# does, and this layer is then reused across builds. The empty stubs exist only
+# so `cargo fetch` has something to resolve against.
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates/kite-core/Cargo.toml crates/kite-core/
+COPY rust/crates/kite-site/Cargo.toml crates/kite-site/
+COPY rust/crates/kite-index/Cargo.toml crates/kite-index/
+COPY rust/crates/kite-cli/Cargo.toml crates/kite-cli/
+RUN mkdir -p crates/kite-core/src crates/kite-site/src \
+             crates/kite-index/src crates/kite-cli/src && \
+    : > crates/kite-core/src/lib.rs && \
+    : > crates/kite-site/src/lib.rs && \
+    : > crates/kite-index/src/lib.rs && \
+    printf 'fn main() {}\n' > crates/kite-cli/src/main.rs && \
+    cargo fetch --locked
 
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY . .
+COPY rust/ ./
+# build.rs generates the embedded studio from ../../../web/dist relative to
+# crates/kite-cli, which is /src/web/dist here -- the admin stage's output.
 COPY --from=admin /src/web/dist ./web/dist
 
-# Stamped rather than read from the repository, because .git is not in the
-# build context: an image should know what it is without carrying history.
+# Stamped rather than read from the repository: .git is not in the build
+# context, and an image should know what it is without carrying history.
 ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
 
-# No cgo, for the same reason the released binaries have none: one
-# self-contained executable, and a dependency that quietly needs a C
-# toolchain fails here rather than at run time.
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} \
-    go build -trimpath -buildvcs=false \
-    -ldflags "-s -w \
-      -X github.com/kite-plus/kite/internal/buildinfo.Version=${VERSION} \
-      -X github.com/kite-plus/kite/internal/buildinfo.Commit=${COMMIT} \
-      -X github.com/kite-plus/kite/internal/buildinfo.Date=${DATE}" \
-    -o /out/kite ./cmd/kite
+# The release profile in rust/Cargo.toml sets strip = "symbols" and debug =
+# false. The image keeps them: a stripped binary is 3 MB smaller and this one is
+# copied into a runtime stage that has no debugger in it anyway.
+# No --target: this stage runs the target platform's own rustc, so the host
+# triple it was bootstrapped for is already the musl one the runtime stage
+# needs. Passing --target would only add a path to a second std.
+RUN set -eu; \
+    echo "building on $(rustc -vV | grep host)"; \
+    KITE_VERSION="$VERSION" KITE_COMMIT="$COMMIT" KITE_DATE="$DATE" \
+    cargo build --release --locked -p kite-cli; \
+    mkdir -p /out; \
+    cp target/release/kite /out/kite; \
+    ls -l /out/kite
 
-FROM alpine:${ALPINE_VERSION}
+# git, built statically so the runtime stage needs no package manager. Alpine's
+# own git is dynamically linked against musl and the libraries it pulls in; the
+# entire point of this stage is one file that busybox can run.
+#
+# --platform=$BUILDPLATFORM is right here: git does not depend on Kite's target
+# architecture, the same bytes serve amd64 and arm64, and building it under
+# emulation would cost minutes for nothing.
+FROM --platform=$BUILDPLATFORM alpine:${ALPINE_VERSION} AS gitsrc
+ARG GIT_VERSION
+RUN apk add --no-cache build-base curl tar && \
+    curl -sSfL "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" |
+        tar -xz -C / && \
+    mv "/git-${GIT_VERSION}" /git
+WORKDIR /git
+# The link flags are how a musl build becomes one file: -static on the link, and
+# -Os for size. NO_OPENSSL and NO_CURL keep libssl and libcurl out of a binary
+# that must stand alone; NO_EXPAT drops the other shared dependency git would
+# otherwise pull in.
+RUN make -j"$(nproc)" \
+        NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
+        NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
+        prefix="/usr/local" \
+        CFLAGS="-Os" LDFLAGS="-static" \
+        all 2>&1 | tail -n 20 && \
+    make NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
+        NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
+        prefix="/usr/local" \
+        install 2>&1 | tail -n 10 && \
+    ls -l /usr/local/bin/git
 
-# git is not optional: publishing commits the content, and a container that
-# cannot do that is a Kite with half its job missing. ca-certificates is for
-# pushing over https, tzdata so that dates render in the site's own zone.
-RUN apk add --no-cache ca-certificates git tzdata && \
-    adduser -D -u 1717 -h /data kite
+FROM busybox:${BUSYBOX_VERSION}
 
+# busybox:musl has no passwd file and no apk, so the user is made by writing
+# /etc/passwd directly rather than by adduser -- busybox's adduser would itself
+# need the file to exist first.
+COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=build /out/kite /usr/local/bin/kite
+COPY --from=gitsrc /usr/local/bin/git /usr/local/bin/git
+COPY --from=gitsrc /usr/local/libexec/git-core /usr/local/libexec/git-core
 COPY docker/entrypoint.sh /usr/local/bin/kite-entrypoint
+# ca-certificates, so `publish` can push over https. Copied from the build stage
+# because busybox has no package manager to install them with.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-# The project lives in a volume, not in the image. An image holding a site
-# would have to be rebuilt to publish a post.
+# busybox:musl has no /etc/passwd entry for an unprivileged user and no apk to
+# make one with, so the file is written directly. The numeric USER below is what
+# matters at run time; these lines make `id` and `whoami` agree with it inside a
+# shell.
+RUN set -eu; \
+    mkdir -p /data; \
+    grep -q '^kite:' /etc/passwd || printf 'kite:x:1717:1717:kite:/data:/bin/sh\n' >> /etc/passwd; \
+    grep -q '^kite:' /etc/group  || printf 'kite:x:1717:\n' >> /etc/group; \
+    chmod +x /usr/local/bin/kite /usr/local/bin/kite-entrypoint /usr/local/bin/git
+
 WORKDIR /data
 VOLUME /data
-USER kite
+# Numeric, so a runtime the passwd file does not describe still resolves it.
+USER 1717:1717
 EXPOSE 1717
 
-# The site itself, not the API: it answers whether or not the studio is
-# mounted, and whether or not this server has been set up yet.
+# busybox's own wget, so the healthcheck needs nothing installed. It asks for the
+# site, which answers whether or not the studio is mounted and whether this
+# server has been claimed.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:1717/ || exit 1
 

@@ -15,6 +15,13 @@ public/
 web/dist/
 web/openapi.json
 
+# The Rust build's own output. Excluded for the same reason as bin/: a checkout
+# with a target/ directory in it would otherwise send several gigabytes of
+# object files to the daemon, and a stale one could shadow what the image
+# builds.
+rust/target/
+target/
+
 # Derived state and dependencies.
 .kite/
 node_modules/

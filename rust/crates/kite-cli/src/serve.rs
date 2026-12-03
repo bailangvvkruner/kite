@@ -162,6 +162,47 @@ pub struct Serve {
 }
 
 impl Serve {
+    /// Where to listen, as a host and a port.
+    ///
+    /// `--addr` arrives spelled two ways and this takes both. The Go side's
+    /// spelling is `host:port`, one flag holding both, and `--port` is then not
+    /// read at all -- that is the form `docs/reference.md` documents
+    /// (`--addr 0.0.0.0:1717`) and the form the container entrypoint uses. The
+    /// Rust spelling is a bare host with `--port` beside it. A server that took
+    /// only one of them would be a server whose own documented command line
+    /// does not start it.
+    ///
+    /// A bare `--addr` is *not* an error, which is the one place this is more
+    /// forgiving than Go: Go refuses `--addr 127.0.0.1` because `SplitHostPort`
+    /// fails, but the Rust flag has meant a bare host for long enough that
+    /// scripts exist that pass one. Taking both is a superset; refusing the
+    /// second spelling would break those, and taking it costs one branch.
+    ///
+    /// A port in `--addr` wins over `--port` because that is what Go does: it
+    /// returns the whole `--addr` unchanged and never looks at `--port`. Two
+    /// numbers in one command line cannot both be the answer, and the one
+    /// carrying the interface to bind is the one nearest the address.
+    ///
+    /// What is refused is a string that has a colon in it and no port after the
+    /// colon: `--addr 127.0.0.1:http`, `--addr 127.0.0.1:99999`. Those look like
+    /// an address and a port, and reading them as a bare host instead is how a
+    /// server ends up asking the resolver for a host called `127.0.0.1:http`
+    /// and hanging there -- which is what this binary used to do, and what the
+    /// parity test that shares this file's name caught. Go refuses them too, so
+    /// refusing is both correct and the same answer.
+    fn listen(&self) -> anyhow::Result<(String, u16)> {
+        match spelled_addr(&self.addr) {
+            Spelled::Both { host, port } => Ok((host, port)),
+            Spelled::Host => Ok((self.addr.clone(), self.port)),
+            Spelled::Broken => anyhow::bail!(
+                "serve: invalid --addr {:?}: a colon with no port after it; write `--addr \
+                 host:port`, or `--addr host --port {}",
+                self.addr,
+                self.port
+            ),
+        }
+    }
+
     /// Whether this process is the one that keeps the project's index current.
     ///
     /// The index has one writer, because SQLite allows one. Two of them is not
@@ -218,7 +259,8 @@ impl Serve {
         // The browser is already on the studio it created the site in, so it
         // is not sent a second one.
         let open = self.open && !made_here;
-        let elsewhere = reachable_from_elsewhere(&self.addr);
+        let (host, port) = self.listen()?;
+        let elsewhere = reachable_from_elsewhere(&host);
         let claimed = crate::auth::open(&root)?.is_some();
         let waiting = elsewhere && !claimed;
         if waiting && !self.write {
@@ -227,13 +269,13 @@ impl Serve {
                  account, so the studio would be open to anyone;\n       set one with `kite \
                  auth set-password`, with KITE_ADMIN_USER and KITE_ADMIN_PASSWORD,\n       or add \
                  --write to be guided through setup in a browser",
-                addr = told_address(&self.addr, self.port),
+                addr = told_address(&host, port),
             );
         }
         if self.exit_with_stdin {
             watch_owner();
         }
-        let listener = tokio::net::TcpListener::bind((self.addr.as_str(), self.port)).await?;
+        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
         let local = listener.local_addr()?;
         // The project is read before the handshake, not after: a parent that
         // was told "serving" should not then discover this binary cannot open
@@ -304,7 +346,7 @@ impl Serve {
         // to be able to find the port that was picked. The address in it is one
         // that can be dialled, not just the one that was asked to listen: an
         // unspecified host is a direction to listen in, not a place to go.
-        println!("serving http://{}", told_where(&self.addr, local.port()));
+        println!("serving http://{}", told_where(&host, local.port()));
         if !crate::web::built() {
             eprintln!("  this build has no admin: (cd web && pnpm build) and rebuild");
         }
@@ -314,7 +356,7 @@ impl Serve {
             // machine with no browser (a container, a headless box) still
             // serves: the warning says what did not happen and the server
             // carries on.
-            open_browser(&told_where(&self.addr, local.port()));
+            open_browser(&told_where(&host, local.port()));
         }
         // The reload hub's other half: what a request is answered by. The same
         // hub the rebuild loop broadcasts on, so a page that loads now is
@@ -529,14 +571,15 @@ async fn made_a_site(here: &std::path::Path, serve: &Serve) -> anyhow::Result<bo
             kite_site::config::NAME
         );
     }
-    if reachable_from_elsewhere(&serve.addr) {
+    if reachable_from_elsewhere(&serve.listen()?.0) {
         anyhow::bail!(
             "project: no {} found in this directory or any parent\n\nrun kite init here, or create \
              the site on localhost first",
             kite_site::config::NAME
         );
     }
-    crate::first_site::run(here, &serve.addr, serve.port, serve.open).await
+    let (host, port) = serve.listen()?;
+    crate::first_site::run(here, &host, port, serve.open).await
 }
 
 /// Opens the site in the browser a person is already looking at.
@@ -576,6 +619,74 @@ fn told_address(addr: &str, port: u16) -> String {
         format!("[{addr}]:{port}")
     } else {
         format!("{addr}:{port}")
+    }
+}
+
+/// How a `--addr` string is spelled.
+///
+/// The two spellings are the two facts this has to tell apart; `Broken` is the
+/// one that is neither, and exists so that it is refused rather than mistaken
+/// for the other spelling.
+#[derive(Debug, PartialEq, Eq)]
+enum Spelled {
+    /// `host:port` in one string, Go's spelling and the documented one.
+    Both { host: String, port: u16 },
+    /// A bare host: the port comes from `--port`.
+    Host,
+    /// A colon with something after it that is not a port.
+    Broken,
+}
+
+/// Which of the two spellings a `--addr` string is, or neither.
+///
+/// Everything about the *ports* matches Go's `net.SplitHostPort`: a colon inside
+/// an IPv6 host has to be bracketed (`[::1]:1717`), an unbracketed address and
+/// port cannot be told apart from an IPv6 literal, and a port has to be a
+/// number. The one deliberate difference is what a string with *no* port is: Go
+/// calls that an error (`missing port in address`), while a bare host is the
+/// other spelling of the same flag here and has to keep working.
+///
+/// The discriminator is `IpAddr::parse`, which is what makes `::1` a host rather
+/// than a badly spelled `:` and `:1`. Reading it any other way means asking the
+/// resolver for a hostname that is not one, and waiting for an answer.
+fn spelled_addr(addr: &str) -> Spelled {
+    // An address literal is a host on its own, brackets or not.
+    if addr.parse::<std::net::IpAddr>().is_ok() {
+        return Spelled::Host;
+    }
+
+    // A bracketed host is the only way a colon inside a host can be told from
+    // the one before the port, so it is taken apart before any counting.
+    if let Some(rest) = addr.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            // No closing bracket: not an address in any spelling.
+            return Spelled::Broken;
+        };
+        let Some(port) = tail.strip_prefix(':') else {
+            // `[::1]` alone. Neither spelling: a bare host does not carry
+            // brackets, and the brackets say a port was meant to follow.
+            return Spelled::Broken;
+        };
+        return match port.parse::<u16>() {
+            Ok(port) => Spelled::Both {
+                host: host.to_owned(),
+                port,
+            },
+            Err(_) => Spelled::Broken,
+        };
+    }
+
+    match addr.split_once(':') {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) if !host.is_empty() => Spelled::Both {
+                host: host.to_owned(),
+                port,
+            },
+            // A port with no host in front of it is `:1717`, which is a
+            // listening address Go's flag also refuses.
+            _ => Spelled::Broken,
+        },
+        None => Spelled::Host,
     }
 }
 
@@ -631,7 +742,54 @@ fn watch_owner() {
 
 #[cfg(test)]
 mod tests {
-    use super::{reachable_from_elsewhere, told_address, told_where};
+    use super::{Spelled, reachable_from_elsewhere, spelled_addr, told_address, told_where};
+
+    fn both(host: &str, port: u16) -> Spelled {
+        Spelled::Both {
+            host: host.to_owned(),
+            port,
+        }
+    }
+
+    // Go's spelling of the flag, and the one `docs/reference.md` documents:
+    // one string holding both halves. Every one of these is a command line
+    // that worked against the Go binary and has to keep working.
+    #[test]
+    fn an_address_may_carry_its_port() {
+        assert_eq!(spelled_addr("0.0.0.0:1717"), both("0.0.0.0", 1717));
+        assert_eq!(spelled_addr("127.0.0.1:1717"), both("127.0.0.1", 1717));
+        assert_eq!(spelled_addr("127.0.0.1:0"), both("127.0.0.1", 0));
+        assert_eq!(spelled_addr("[::1]:1717"), both("::1", 1717));
+        assert_eq!(spelled_addr("[::]:1717"), both("::", 1717));
+        assert_eq!(spelled_addr("example.com:1717"), both("example.com", 1717));
+    }
+
+    // The other spelling: a bare host, with the port in `--port`. An address
+    // literal is a host on its own, which is the case that tells `::1` from a
+    // `:` followed by `1`.
+    #[test]
+    fn a_bare_host_is_a_host() {
+        assert_eq!(spelled_addr("127.0.0.1"), Spelled::Host);
+        assert_eq!(spelled_addr("localhost"), Spelled::Host);
+        assert_eq!(spelled_addr("0.0.0.0"), Spelled::Host);
+        assert_eq!(spelled_addr("::1"), Spelled::Host);
+        assert_eq!(spelled_addr("::"), Spelled::Host);
+        assert_eq!(spelled_addr("example.com"), Spelled::Host);
+    }
+
+    // A colon with nothing port-like after it is neither spelling, and is
+    // refused rather than read as a hostname. The hostname reading is the bug:
+    // `127.0.0.1:http` goes to the resolver, which waits for an answer that
+    // never comes, and the server hangs instead of saying what is wrong.
+    #[test]
+    fn a_colon_with_no_port_is_neither() {
+        assert_eq!(spelled_addr("127.0.0.1:http"), Spelled::Broken);
+        assert_eq!(spelled_addr("127.0.0.1:99999"), Spelled::Broken);
+        assert_eq!(spelled_addr("127.0.0.1:"), Spelled::Broken);
+        assert_eq!(spelled_addr(":1717"), Spelled::Broken);
+        assert_eq!(spelled_addr("[::1]"), Spelled::Broken);
+        assert_eq!(spelled_addr("[::1"), Spelled::Broken);
+    }
 
     #[test]
     fn an_address_is_spelled_the_way_it_can_be_read_back() {

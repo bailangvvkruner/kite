@@ -13,3 +13,11 @@ rust/crates/kite-cli/src/starter/kitew text eol=lf
 rust/crates/kite-cli/src/starter/kitew.ps1 text eol=lf
 rust/crates/kite-cli/src/starter/deploy.yml text eol=lf
 rust/crates/kite-cli/src/starter/scheduled.yml text eol=lf
+
+# The container's entrypoint runs under busybox's sh, which fails on a shebang
+# with a carriage return in it: `#!/bin/sh^M: bad interpreter`. It was the one
+# shell script in the tree with no rule, so a checkout with core.autocrlf=true
+# wrote CRLF into the image build and the container never started. `git ls-files
+# --eol` is what showed it (i/lf, w/crlf, attr/).
+docker/entrypoint.sh text eol=lf
+
