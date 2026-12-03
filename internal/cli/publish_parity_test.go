@@ -103,7 +103,8 @@ func isCommitLine(line string) bool {
 // sentence, because two commits made a moment apart are two different commits.
 // The indent is part of the pattern: `report` prints a hash after two spaces and
 // `describeRemote` prints the remote's own after four.
-func maskedHash(out string) string {	var b strings.Builder
+func maskedHash(out string) string {
+	var b strings.Builder
 	for _, line := range strings.Split(out, "\n") {
 		switch {
 		case strings.HasPrefix(line, "  committed "):

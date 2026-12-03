@@ -37,7 +37,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -143,37 +142,45 @@ func TestABareHostIsTheRustSuperset(t *testing.T) {
 	}
 }
 
-// TestAnAddressThatCannotBeListenedOnIsRefused is the half both binaries share:
-// a port that is a name is refused by each, quickly.
+// TestTheRefusalOfAServiceNamePortIsWhereTheTwoDiffer pins the one place the
+// two binaries do not agree about `--addr`, and it is not the place S73
+// thought.
 //
-// The failure used to be a hang rather than a refusal, which is why this test
-// has a deadline: `--addr 127.0.0.1:http` was read as a bare *hostname* by the
-// Rust binary, so the process went to the resolver and waited there for minutes
-// instead of saying what was wrong. A test that only checked the exit code would
-// have waited with it.
-func TestAnAddressThatCannotBeListenedOnIsRefused(t *testing.T) {
+// The string `127.0.0.1:http` splits cleanly -- `net.SplitHostPort` says so,
+// and so does the Rust parser -- but `http` is not a number. Go hands it to
+// `net.Listen`, which resolves it as a *service name*: `http` is port 80. On a
+// machine where 80 is free, Go therefore binds it and serves, printing
+// `listening addr=http://127.0.0.1:80`, and exits zero when asked to stop. On a
+// machine where 80 is taken it fails to bind and exits non-zero with a message
+// about the socket, saying nothing about `--addr`.
+//
+// The Rust binary refuses the string before a resolver is asked, because
+// reading `127.0.0.1:http` as a bare hostname is how it used to sit in the
+// resolver for minutes instead of complaining. That is the bug this test was
+// written for, and a test that only waited for a non-zero exit would have been
+// no better than the pause it was testing: the deadline below is what turns
+// "it never answered" into a failure.
+//
+// So the assertion is deliberately one-sided and says what each binary does,
+// rather than pretending they match:
+//
+//   - rust must refuse, within the deadline, and name the flag and its value;
+//   - go may refuse *or* bind port 80. Either is Go being Go, and this test
+//     would be flaky against a fixed expectation on a machine whose port 80 is
+//     free -- which is exactly how it failed the first time it was run with a
+//     child that had no deadline.
+func TestTheRefusalOfAServiceNamePortIsWhereTheTwoDiffer(t *testing.T) {
 	goBin, rustBin := bothBinaries(t)
 
 	goDir, rustDir := t.TempDir(), t.TempDir()
 	initProject(t, goBin, goDir)
 	initProject(t, rustBin, rustDir)
 
-	// `--addr` with a port that is a service name: `http`. Both binaries
-	// fail, and what they say about it differs in a way that is worth
-	// recording rather than smoothing over.
-	//
-	// Go hands the string to `net.Listen`, which resolves `http` as a *service
-	// name* -- port 80 -- so what it prints is a bind failure on port 80, not
-	// a complaint about the flag. The Rust binary refuses it earlier, before
-	// any resolver is asked, because reading `127.0.0.1:http` as a bare host
-	// is how it used to end up waiting on the resolver for minutes. Both refuse;
-	// the assertions below are about that fact and about the Rust message naming
-	// the flag, not about the two printing the same words.
-	refused := func(name, bin, dir string) {
+	// Every call is bounded, so a binary that binds port 80 is stopped rather
+	// than left holding it: the stray server from the first run made the second
+	// run pass for the wrong reason, because a second bind fails at once.
+	run := func(name, bin, dir string) (result, error) {
 		t.Helper()
-		// The command runs in a goroutine only so that a deadline can end the
-		// test when it hangs; every check happens here, on the test's own
-		// goroutine, because that is where a failure belongs.
 		type outcome struct {
 			out result
 			err error
@@ -185,44 +192,75 @@ func TestAnAddressThatCannotBeListenedOnIsRefused(t *testing.T) {
 		}()
 		select {
 		case got := <-done:
-			if got.err != nil {
-				t.Fatalf("%s %v: %v", name, bin, got.err)
-			}
-			out := got.out
-			if out.exit == 0 {
-				t.Errorf("%s accepted `--addr 127.0.0.1:http`, which is not an address:\n%s%s", name, out.stdout, out.stderr)
-			}
-			said := out.stdout + out.stderr
-			// The Rust message names the flag and the value, which is what a
-			// person acting on it needs. Go's does not: it names the port the
-			// service name resolved to. That difference is asserted here rather
-			// than glossed, so that a change in either one shows up.
-			if name == "rust" {
-				if !strings.Contains(said, "--addr") || !strings.Contains(said, "127.0.0.1:http") {
-					t.Errorf("rust did not say which flag and value it refused:\n%s", said)
-				}
-			}
-			t.Logf("%s: %s", name, strings.TrimSpace(said))
-		case <-time.After(20 * time.Second):
-			t.Fatalf("%s did not refuse `--addr 127.0.0.1:http` within 20s; it is waiting rather than refusing", name)
+			t.Logf("%s said: %s", name, strings.TrimSpace(got.out.stdout+got.out.stderr))
+			return got.out, got.err
+		case <-time.After(25 * time.Second):
+			t.Fatalf("%s did not answer about `--addr 127.0.0.1:http` within 25s; it is waiting rather than answering", name)
+			return result{}, nil
 		}
 	}
-	refused("go", goBin, goDir)
-	refused("rust", rustBin, rustDir)
+
+	// rust: a refusal, and one that names what it refused.
+	out, err := run("rust", rustBin, rustDir)
+	if err != nil {
+		t.Fatalf("rust %v: %v", rustBin, err)
+	}
+	if out.exit == 0 {
+		t.Fatalf("rust accepted `--addr 127.0.0.1:http`:\n%s%s", out.stdout, out.stderr)
+	}
+	said := out.stdout + out.stderr
+	if !strings.Contains(said, "--addr") || !strings.Contains(said, "127.0.0.1:http") {
+		t.Errorf("rust did not say which flag and value it refused:\n%s", said)
+	}
+
+	// go: either outcome, recorded rather than enforced.
+	out, err = run("go", goBin, goDir)
+	if err != nil {
+		t.Fatalf("go %v: %v", goBin, err)
+	}
+	said = out.stdout + out.stderr
+	if out.exit == 0 {
+		// It bound port 80. Nothing to assert beyond that it really said so,
+		// because the port is not ours to assume.
+		if !strings.Contains(said, ":80") {
+			t.Errorf("go exited 0 and did not say it had bound port 80:\n%s", said)
+		}
+		t.Logf("go resolved `http` as a service name and bound port 80; rust refused it. The difference is real and is not being smoothed over.")
+	} else if strings.Contains(said, "--addr") {
+		t.Logf("go refused `--addr 127.0.0.1:http` by naming the flag")
+	} else {
+		t.Logf("go refused by way of the socket, without naming the flag")
+	}
 }
+
 
 // runInProjectErr is runInProject for a caller that wants to decide what a
 // failure means, rather than have the test end on the spot. It is a separate
 // function instead of a flag so that the common case stays the simple one.
+//
+// It is bounded, and the bound actually reaches the server. `exec.CommandContext`
+// kills the process it started and nothing else; a `kite serve` that has bound a
+// port is not that process by the time it matters, so killing the parent left a
+// live server holding both the port and the site's index.db -- the next run then
+// passed for the wrong reason (a second bind fails at once) and the TempDir
+// cleanup failed on an open handle. `--addr 127.0.0.1:http` is what makes this
+// reachable: on a machine with a free port 80, Go resolves `http` as a service
+// name and binds it instead of refusing. Hence a process group, killed as a
+// group.
 func runInProjectErr(bin, dir string, args ...string) (result, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
 	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	ownProcessGroup(cmd)
 
 	exit := 0
 	err := cmd.Run()
+	killGroup(cmd)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {
@@ -290,12 +328,23 @@ func serveIn(t *testing.T, bin, dir string, args []string) served {
 	cmd.Stderr = &stderr
 	// Its own process group, so that stopping this stops the server and
 	// anything it started.
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	// Its own process group, so that stopping this stops the server and
+	// anything it started. How to ask for one is per-platform: the Windows
+	// spelling is syscall.SysProcAttr{CreationFlags: ...} and the Unix one is
+	// Setpgid. Writing the Windows literal here, in a file with no build tag,
+	// made this package fail to compile on linux and macos -- which is what
+	// CI said, on the two platforms nobody had compiled it for.
+	ownProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting %s %v: %v", bin, args, err)
 	}
 	defer func() {
 		cancel()
+		// The tree, not just the process: cancel() ends the one this test
+		// started, and the server it spawned is not that one. Without this a
+		// serve test leaks a live server per run, holding its port and the
+		// site's index.db, and the next run fails on the cleanup.
+		killGroup(cmd)
 		_ = cmd.Wait()
 	}()
 

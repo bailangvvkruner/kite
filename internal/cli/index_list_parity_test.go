@@ -23,7 +23,8 @@ import (
 	"strings"
 	"testing"
 
-	_ "modernc.org/sqlite")
+	_ "modernc.org/sqlite"
+)
 
 // indexDuration matches the one field of an index report that two runs cannot
 // share: how long the pass took.

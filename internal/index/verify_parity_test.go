@@ -54,9 +54,9 @@ func TestTheRustReaderAgreesAboutWhatIsStale(t *testing.T) {
 	// Each step leaves the index settled, so the next one starts from a state
 	// where "nothing changed" really means nothing changed.
 	steps := []struct {
-		name      string
-		wantNoOp  bool
-		mutate    func(t *testing.T)
+		name     string
+		wantNoOp bool
+		mutate   func(t *testing.T)
 	}{
 		{"nothing changed", true, func(*testing.T) {}},
 

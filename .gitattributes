@@ -21,3 +21,16 @@ rust/crates/kite-cli/src/starter/scheduled.yml text eol=lf
 # --eol` is what showed it (i/lf, w/crlf, attr/).
 docker/entrypoint.sh text eol=lf
 
+
+# Everything else: normalized to LF in the repository, and checked out as LF
+# everywhere. `git ls-files --eol` on this tree says i/lf 936, i/crlf 0,
+# i/-text 20 -- the index was already LF everywhere it mattered, so this line
+# changes nothing about what is stored. What it changes is a checkout on a
+# machine with core.autocrlf=true, which is what this repository is developed
+# on: there `gofmt -l .` lists every .go file in the tree, and that is the
+# reading that makes a formatting failure look like 299 broken files when the
+# real answer, from a checkout without autocrlf, is four.
+#
+# `text=auto` also means git decides for itself that a .webp or a .png is not
+# text, so the screenshots and the test fixtures are left alone.
+* text=auto eol=lf

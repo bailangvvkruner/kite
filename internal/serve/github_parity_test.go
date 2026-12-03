@@ -282,8 +282,7 @@ func TestTheRustApiWillNotForgetATokenOnAReadOnlyServer(t *testing.T) {
 
 	// Both say the same thing, and it says something: a project that publishes
 	// with git, read by a server that cannot write to it, has no link here.
-	if body := call(t, fromRust, http.MethodDelete, "/api/v1/github", nil).Body.String();
-		!strings.Contains(body, "this project does not publish with git") {
+	if body := call(t, fromRust, http.MethodDelete, "/api/v1/github", nil).Body.String(); !strings.Contains(body, "this project does not publish with git") {
 		t.Fatalf("a disconnect on a read-only server is not refused: %s", body)
 	}
 	if kept := string(readFile(t, filepath.Join(root, filepath.FromSlash(tokenFile)))); kept != savedToken {

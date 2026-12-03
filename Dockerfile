@@ -122,10 +122,15 @@ RUN set -eu; \
 # own git is dynamically linked against musl and the libraries it pulls in; the
 # entire point of this stage is one file that busybox can run.
 #
-# --platform=$BUILDPLATFORM is right here: git does not depend on Kite's target
-# architecture, the same bytes serve amd64 and arm64, and building it under
-# emulation would cost minutes for nothing.
-FROM --platform=$BUILDPLATFORM alpine:${ALPINE_VERSION} AS gitsrc
+# Deliberately NOT --platform=$BUILDPLATFORM. That flag was a real mistake:
+# git was compiled once for the runner's own architecture and then
+# COPY'd into a runtime stage built for TARGETPLATFORM, so the arm64 image
+# would have carried an amd64 (or the reverse) executable. A stage whose output
+# is copied into the final image has to be built for that image's platform; the
+# only stage that may be pinned to BUILDPLATFORM is one whose output never
+# leaves the builder. Under QEMU this costs a few minutes, and the alternative
+# costs a wrong binary in half the published images.
+FROM alpine:${ALPINE_VERSION} AS gitsrc
 ARG GIT_VERSION
 RUN apk add --no-cache build-base curl tar && \
     curl -sSfL "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" | \
@@ -136,16 +141,24 @@ WORKDIR /git
 # -Os for size. NO_OPENSSL and NO_CURL keep libssl and libcurl out of a binary
 # that must stand alone; NO_EXPAT drops the other shared dependency git would
 # otherwise pull in.
-RUN make -j"$(nproc)" \
+#
+# No `| tail` here. In /bin/sh the exit status of a pipeline is the status of
+# its last command, so `make ... | tail -n 20` reports whatever `tail` thought
+# and a failed build reads as a successful one -- the failure then arrives from
+# `make install`, twenty lines of the real error having been thrown away. The
+# log is long and that is fine; a build log that lies about its result is not.
+RUN set -eu; \
+    make -j"$(nproc)" \
         NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
         NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
         prefix="/usr/local" \
         CFLAGS="-Os" LDFLAGS="-static" \
-        all 2>&1 | tail -n 20 && \
-    make NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
+        all; \
+    make \
+        NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
         NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
         prefix="/usr/local" \
-        install 2>&1 | tail -n 10 && \
+        install; \
     ls -l /usr/local/bin/git
 
 FROM busybox:${BUSYBOX_VERSION}

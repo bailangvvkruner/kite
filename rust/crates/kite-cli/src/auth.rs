@@ -594,10 +594,15 @@ fn write_narrowed(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// permissions that would express who may read a file, so it says nothing and
 /// the file is left with the one it was created with.
 fn narrow(path: &Path, mode: u32) -> std::io::Result<()> {
+    // No `return` here. On unix the `not(unix)` block below is removed before
+    // the lint runs, so the return is the last expression of the function and
+    // clippy calls it needless -- a warning that exists only on the platform
+    // this was never compiled on. Both branches are the tail expression; the
+    // exclusive cfgs mean exactly one survives.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
     }
     #[cfg(not(unix))]
     {
