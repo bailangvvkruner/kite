@@ -77,7 +77,7 @@ func TestTheRustApiCountsWordsAsTheGoSideDoes(t *testing.T) {
 	fromGo := newServer(t, root, serve.Options{Admin: true}).Handler()
 	fromRust := newServer(t, root, serve.Options{Admin: true, APIUpstream: rust}).Handler()
 
-	for _, case_ := range []struct {
+	for _, c := range []struct {
 		body  string
 		words int
 	}{
@@ -97,8 +97,8 @@ func TestTheRustApiCountsWordsAsTheGoSideDoes(t *testing.T) {
 		{"A line\nand another.", 4},
 		{"`<b>literal</b>` is code.", 3},
 	} {
-		wantsWords(t, fromGo, draftBody(case_.body), case_.words)
-		sameCount(t, fromGo, fromRust, draftBody(case_.body))
+		wantsWords(t, fromGo, draftBody(c.body), c.words)
+		sameCount(t, fromGo, fromRust, draftBody(c.body))
 	}
 }
 

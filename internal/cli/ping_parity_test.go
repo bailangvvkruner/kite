@@ -21,16 +21,6 @@ import (
 	"testing"
 )
 
-// pingerProject is a site with one update service and a feed to name.
-func pingerProject(t *testing.T, endpoint string) string {
-	t.Helper()
-	root := t.TempDir()
-	putFile(t, root, "kite.yaml",
-		"site:\n  title: Vane & Co\n  baseURL: https://example.com\nbuild:\n  feed: true\n"+
-			"publish:\n  ping:\n    - "+endpoint+"\n")
-	return root
-}
-
 // heard runs one binary against a listening service and returns what the
 // service was sent, and what the binary printed.
 func heard(t *testing.T, bin, root, answer string, args ...string) (request, result) {

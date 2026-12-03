@@ -98,8 +98,8 @@ func TestTheRustPreviewAnswersAHeadAsItAnswersAGet(t *testing.T) {
 			t.Fatalf("%s: HEAD answered %d bytes", one.name, len(head))
 		}
 		for _, name := range []string{"Content-Type", "Cache-Control", "Content-Length"} {
-			if gave, gave_ := header.Get(name), whole.Get(name); gave != gave_ {
-				t.Fatalf("%s: HEAD says %s is %q, its own GET says %q", one.name, name, gave, gave_)
+			if head, get := header.Get(name), whole.Get(name); head != get {
+				t.Fatalf("%s: HEAD says %s is %q, its own GET says %q", one.name, name, head, get)
 			}
 		}
 	}
