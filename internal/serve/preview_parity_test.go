@@ -21,7 +21,7 @@ import (
 //
 // Three things decide what a preview looks like, and all three are here: the
 // markdown body (through the renderer a build uses), the kind and layout that
-// choose a template, and the neighbours a saved item keeps. The clock is the
+// choose a template, and the neighbors a saved item keeps. The clock is the
 // fourth, and the only one the two sides cannot share -- each dates an undated
 // draft with its own now -- so bodies drawn from now are compared with the date
 // set aside.
@@ -217,9 +217,9 @@ func TestTheRustApiDrawsEveryTemplateAPreviewCanAskFor(t *testing.T) {
 	}
 }
 
-// A saved item keeps the neighbours its place among the others gave it, which
+// A saved item keeps the neighbors its place among the others gave it, which
 // is the half of a preview that depends on the project and not on the draft.
-func TestTheRustApiKeepsASavedItemsNeighboursInAPreview(t *testing.T) {
+func TestTheRustApiKeepsASavedItemsneighborsInAPreview(t *testing.T) {
 	root := newProject(t, 4)
 	rust := rustImpl(t, root)
 

@@ -272,7 +272,7 @@ build:
 // A theme setting that goes back to its default is removed from the file,
 // so that the theme's default applies again, including a default the theme
 // changes later. The keys and comments around it stay as they were.
-func TestDeletingANestedKeyLeavesItsNeighbours(t *testing.T) {
+func TestDeletingANestedKeyLeavesItsneighbors(t *testing.T) {
 	const src = `theme:
   name: default   # the one built in
   settings:

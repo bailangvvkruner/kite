@@ -20,7 +20,7 @@ import (
 // comes before one that gives none, smallest first, and two pages that tie are
 // ordered by title and then by id so that a site builds the same bytes twice.
 // The three parts that can be got wrong are compared here -- the listing, the
-// neighbours, and the case where a kind says neither.
+// neighbors, and the case where a kind says neither.
 func TestTheRustServerReadsAWeightedKindAsTheGoSideDoes(t *testing.T) {
 	root := weightedProject(t)
 	rust := rustImpl(t, root)
@@ -43,9 +43,9 @@ func TestTheRustServerReadsAWeightedKindAsTheGoSideDoes(t *testing.T) {
 		t.Fatalf("the rust side lists %v, want %v, and answered %s", got, weightedOrder, head(listed))
 	}
 
-	// Each page's neighbours: previous is the smaller weight, next the larger,
+	// Each page's neighbors: previous is the smaller weight, next the larger,
 	// and the ends have one each.
-	for _, c := range weightedNeighbours {
+	for _, c := range weightedneighbors {
 		page := getPage(t, origin+"/docs/"+c.slug+"/")
 		for _, direction := range []struct{ rel, slug string }{
 			{"prev", c.prev},
@@ -90,8 +90,8 @@ func TestAKindWithoutAnOrderStaysABlog(t *testing.T) {
 // gives no weight after all of them.
 var weightedOrder = []string{"bravo", "delta", "alpha", "charlie"}
 
-// Where each page sits between its neighbours.
-var weightedNeighbours = []struct {
+// Where each page sits between its neighbors.
+var weightedneighbors = []struct {
 	slug, prev, next string
 }{
 	{"bravo", "", "delta"},

@@ -144,7 +144,7 @@ func TestTheRustApiAnswersEveryRouteItHasANameFor(t *testing.T) {
 }
 
 // The door moves with the route: once an implementation stands behind the
-// proxy, the sessions it signs are the sessions the whole server honours, so a
+// proxy, the sessions it signs are the sessions the whole server honors, so a
 // request is stopped by the side that holds the account rather than by the frame
 // in front of it, which would only be guessing at a copy that has moved on.
 //

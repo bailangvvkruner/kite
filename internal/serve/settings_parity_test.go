@@ -169,7 +169,7 @@ settings:
 		// The theme's own page sizes, with the site's answer over the theme's
 		// for the one listing it has an opinion about.
 		`"build":{"page_size":3,"feed_limit":20,"pagination":{"home":3,"list":5}}`,
-		// A stored colour is read as the colour it is, a stored "false" is read
+		// A stored color is read as the color it is, a stored "false" is read
 		// as the boolean it means, a boolean that cannot be read falls back to
 		// its default, a number the schema never declared survives, and a list
 		// written as one "About | /about/" line reads as the list it describes.

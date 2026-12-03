@@ -457,7 +457,7 @@ type span struct{ start, end int }
 
 // keySpans maps each top level key to the lines it owns. Trailing blank lines
 // and column-zero comments are excluded: those belong to the following key as
-// its head comment, and rewriting one key must not disturb its neighbour's.
+// its head comment, and rewriting one key must not disturb its neighbor's.
 func (d *Document) keySpans() map[string]span {
 	pairs := d.pairs()
 	spans := make(map[string]span, len(pairs))

@@ -251,7 +251,7 @@ func TestTheRustApiRefusesASettingItCannotStore(t *testing.T) {
 		why    string
 		values map[string]any
 	}{
-		{"a path the API does not carry", map[string]any{"site.colour": "red"}},
+		{"a path the API does not carry", map[string]any{"site.tint": "red"}},
 		{"no address", map[string]any{"site.baseURL": ""}},
 		{"an address within the site", map[string]any{"site.baseURL": "/blog/"}},
 		{"an address with no host", map[string]any{"site.baseURL": "https://"}},
