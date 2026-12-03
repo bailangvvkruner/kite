@@ -34,49 +34,46 @@ S67 搬的是**唯一一条答案取决于别人怎么答的写**：`POST /site/
 
 ---
 
-## 1. 命令行：21 → 13
+## 1. 命令行：21 → 20
 
 | | Go | Rust |
 |---|---|---|
-| 顶层命令 | 21 | 13 |
-| 子命令（theme） | 7 | 5 |
-| 子命令（plugin） | 8 | 5 |
+| 顶层命令 | 21 | 20 |
+| 子命令（`theme`） | 7 | 5 |
+| 子命令（`plugin`） | 8 | 5 |
 
-Go 有、Rust 没有的 8 条：
+（都是 `--help` 里数出来的，`kite` 那行是标题不是命令。）
+
+Go 有、Rust 没有的**一条**顶层命令：
 
 | 命令 | 做什么 | 卡点 |
 |---|---|---|
-| `apps` | 查索引里的主题/插件，列出可升级的，升级 | 索引客户端已在 `apps/client.rs`，只差 CLI 面 |
-| `auth` | 设置/删除 studio 密码，报告是否需要密码 | `auth.rs` 有整套账号存储，缺 cobra 的八字命令 |
-| `completion` | 生成 shell 补全脚本 | clap 有自己的（`clap_complete`），要不要逐字节对齐要定 |
-| `github` | 显示/连接/断开 GitHub 仓库 | 读（GET）与写（PUT）都已搬；只差 cobra 的八字命令 |
-| `help` | 打印帮助（`kite help` 在 Go 是**真命令**，exit 0；Rust 报 `unrecognized subcommand`、exit 2） | clap 只给 `--help`，不给 `help` 子命令（§7-145） |
-| `import` | 从别的站（Hexo）导入内容 | `internal/importer` 848 行，未搬 |
-| `openapi` | 打印 API 描述 | Rust 侧路由表是数据，生成器未搬 |
-| `ping` | 向 ping 服务通告新内容 | `internal/latest` 251 行，未搬 |
+| `import` | 从别的站（Hexo）导入内容 | `internal/importer` 848 行，未搬（§9 第一行） |
 
-Go 有、Rust 也有的 11 条，**flag 面**：
+`theme` 缺 `add`、`verify`；`plugin` 缺 `add`、`remove`、`verify`。
+这五条都是 `apps::install` 那条写入路径的第二个门（§9 第二行）。
 
-| 命令 | go | rust | 只在 Go |
-|---|---|---|---|
-| `new` | 3 | 3 | — |
-| `init` | 10 | 10 | — |
-| `doctor` | 3 | 3 | — |
-| `build` | 5 | 5 | — |
+**flag 面**（`--help` 里数出来的，含 `-h/--help`）：
+
+| 命令 | Go | Rust | 只在 Go |
+|---|---:|---:|---|
 | `serve` | 16 | 11 | `cache` `cache-query` `impl` `pprof` `rust-bin` |
 | `run` | 16 | 5 | 上列 + `admin` `drafts` `live-reload` `open` `quiet` `watch` `write`（Rust 用 `--no-open` 取反） |
-| `version` | 2 | 2 | — |
-| `wrapper` | 2 | 2 | — |
-| `publish` | 8 | 8 | — |
-| `theme new/pack/list/use/remove` | 2/3/2/2/2 | 同 | — |
-| `plugin new/pack/list/enable/disable` | 2/3/2/2/2 | 同 | — |
+| `new` `init` `doctor` `build` `version` `wrapper` `publish` + `theme`/`plugin` 五条 | — | — | 无差异 |
 
-`serve` 那 5 条：`--impl`/`--rust-bin` 是迁移期开关，**迁移完成后应当消失**；
-`--cache`/`--cache-query`/`--pprof` 是待定项（§7-128）。
+`serve` 那 5 条：`--impl`/`--rust-bin` 是迁移期开关，**迁移完成后应当消失**
+（它们就是"由谁作答"这件事本身）；`--cache`/`--cache-query`/`--pprof` 是待定项
+（§7-128）。
 
 `run` 的 11 条差异要分开看：Rust 的 `run` 是"serve 的固定预设 + `--no-open`"，
-Go 的 `run` 是把 serve 的全部 flag 都摊开再给默认值。**行为等价**（都开 drafts/admin/watch/live-reload/write），
-但**命令面不等**：Go 可以 `kite run --no-open=false`，Rust 只能 `kite run`。这是可以补的，不是设计分歧。
+Go 的 `run` 是把 serve 的全部 flag 都摊开再给默认值。**行为等价**（都开
+drafts/admin/watch/live-reload/write），但**命令面不等**：Go 可以
+`kite run --no-open=false`，Rust 只能 `kite run`。这是可以补的，不是设计分歧。
+
+**`--addr` 的两种拼法**（S73）：Go 是 `host:port` 一个字符串，Rust 历史上是
+裸主机名 + `--port`。S73 起 Rust **两种都收**，`host:port` 里的端口压过 `--port`
+（与 Go 的 `resolveAddr` 一致）。Go 拒绝裸主机（`missing port in address`），
+所以这是一个**单向超集**：没有一条 Go 命令行会被 Rust 拒绝，反过来有一条。
 
 ---
 
@@ -893,30 +890,28 @@ S59 还发现：`web/e2e/` 里**没有任何 spec 碰 `/themes` 或 `/plugins`**
 | | 文件 | 行 | 测试 |
 |---|---|---|---|
 | Go 非测试（`internal/` + `cmd/`） | 152 | 41,133 | — |
-| Go 测试 | 143 | 42,172 | 891 个 `func Test*` |
-| Rust `kite-cli` | 95 | 46,448 | 391 + 16 |
+| Go 测试 | 144 | 42,510 | 894 个 `func Test*` |
+| Rust `kite-cli` | 95 | 46,606 | 397 + 16 |
 | Rust `kite-site` | 20 | 11,696 | 158 |
 | Rust `kite-index` | 7 | 1,834 | 29 |
 | Rust `kite-core` | 2 | 161 | 2 |
-| **Rust 合计** | **124** | **60,139** | **580 个 `#[test]` + 16 个 `#[tokio::test]`** |
+| **Rust 合计** | **124** | **60,297** | **583 个 `#[test]` + 16 个 `#[tokio::test]`** |
 
-一次 `cargo test --workspace` 跑的是 **595 条**（403 + 3 + 2 + 29 + 156 + 2；属性一共 580+16，
+一次 `cargo test --workspace` 跑的是 **598 条**（406 + 3 + 2 + 29 + 156 + 2；属性一共 583+16，
 差的 1 条是 `package.rs` 里只在 unix 上编译的那一个）。
 
-（上一个提交（`3d1f781`，S70 文档）的同一个量是 117 / 57,998 / 575+16、跑 574。
-本轮 +7 个源文件与 1,836 行：`ping.rs` 664、`appscmd.rs` 359、`authcmd.rs` 282、
-`githubcmd.rs` 219、`openapicmd.rs` 177、`helpcmd.rs` 70、`completioncmd.rs` 65。
-另有 +5 条单测，与六个 Go 对拍文件（不进这一表）。）
+（S71 结束时是 124 / 60,139 / 580+16、跑 595。本轮 Rust 侧只动了 `serve.rs`（801 → 826 行，
+`--addr` 的两种拼法）与 5 条单测，**+158 行不是新功能，是一个既有 flag 的语义缺口**。）
 
-Go 侧本轮**只新增了对拍文件**（`apps_parity_test.go` 等六个，合计 927 行），
-一行 handler 未动：**对拍代码也是代码，它的行数进 Go 那一列，不进 Rust。**
+Go 侧本轮**只新增了一个对拍文件**（`serve_address_parity_test.go`，338 行 / 3 个测试），
+一行 handler 未动。它比前几轮的对拍都长，因为**它必须真的把服务器启起来**：
+解析器的单测抓不住这个 bug，那个解析器当时是自洽地错的。
 
-Rust 的单测数（580+16）是 Go（891）的 67%，但 Rust 有 Go 没有的对拍脚本，补的是
+Rust 的单测数（583+16）是 Go（894）的 67%，但 Rust 有 Go 没有的对拍脚本，补的是
 "两个引擎之间的差"这一类 Go 单测天生测不到的东西。
 
-clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,945,088** 字节（S70 是 49,616,896，
-+328,192 来自七条新命令与 `clap_complete`）。
-
+clippy `-D warnings` 干净；fmt 干净；stamped release 二进制 **49,957,888** 字节
+（S71 是 49,945,088，+12,800 来自 `--addr` 的三态解析）。
 
 
 ---
@@ -930,6 +925,14 @@ clippy `-D warnings` 干净；fmt 干净；release 二进制 **49,945,088** 字�
 | 3 | `--cache`/`--pprof` | 只有性能调优时 |
 | 4 | `run` 的 11 个 flag | 只有要 `kite run --watch=false` 这种组合时 |
 | 5 | 照片的 GPS 剥离 | 上传的图片带着拍摄地（隐私） |
+| 6 | `serve --cache` 的公平对拍 | 只有做性能对比时（Go 默认每个请求重绘，没有 `--cache` 的 Rust 数字不能和它比） |
+
+S73 补了第六行，同时把 `--addr` 的一个**会让镜像启动即死的语义缺口**修掉了：
+`docker/entrypoint.sh` 和 `docs/reference.md` 用的都是 Go 拼法 `--addr 0.0.0.0:1717`，
+而 Rust 的 `--addr` 一直是裸主机名 —— 拿那个拼法启 Rust 会得到
+`不知道这样的主机 (os error 11001)` 然后退出。现在两种拼法都收，`host:port` 里的
+端口压过 `--port`（与 Go 的 `resolveAddr` 同）。**这一条不是新功能，是一个早就存在、
+只是没有镜像去踩它的缺口。**
 
 S71 把这张表的第一行从「8 条 CLI」换成了「1 条 + 5 个子命令 + 3 个旗标」，
 因为**"8 条"是按顶层子命令数的，不是按能用的命令数的**：
@@ -1070,16 +1073,22 @@ cd D:\aaa\git\github\kite
 $env:KITE_GO_BIN = "D:\aaa\tmp\kite-go-s68b.exe"
 $env:KITE_RUST_BIN = "D:\aaa\tmp\s68-rust\release\kite.exe"
 go test ./internal/cli/ -run 'TestTheRustCommandWritesTheIndexTheGoOneWrites|TestTheRustListSaysWhatTheGoListSaysOfEachItem'
+cd D:\aaa\git\github\kite
+$env:KITE_GO_BIN = "D:\aaa\tmp\kite-go-s72.exe"
+$env:KITE_RUST_BIN = "D:\aaa\tmp\s73-stamped\release\kite.exe"
+go test ./internal/cli/ -run "TestTheSameAddressStartsBothServers|TestABareHostIsTheRustSuperset|TestAnAddressThatCannotBeListenedOnIsRefused" -v
+
+# 手工复现那个会让镜像启动即死的差异（修复前 rust 退出，go 200）
+$b = "D:\aaa\tmp\s73-stamped\release\kite.exe"
+SET: $b serve --admin --write --addr "0.0.0.0:1893"
+
+# S73：e2e 串行（本机并行会因 CPU 争用超时，见 §10）
+cd D:\aaa\git\github\kite\web
+$env:PATH = "D:\nodejs\node-v26.13.1-win-x64;" + $env:PATH
+$env:KITE_BIN = "D:\aaa\tmp\s73-stamped\release\kite.exe"
+node node_modules\@playwright\test\cli.js test --workers=1
+
+# S73：镜像（本机没有 Docker，只能在 CI 里跑；见 Dockerfile 与 .github/workflows/docker.yml）
+# docker build -t kite .
+
 ```
-
-
-
-
-
-
-
-
-
-
-
-

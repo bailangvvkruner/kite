@@ -5725,3 +5725,186 @@ marshal 出来是 `null`；Rust 的 `Vec<T>` 读 `null` 直接报错。
 `theme add`/`plugin add` 要的是 `apps::install` 那条写入路径的第二个门，和
 `auth remove` 同一类问题：**一个函数、两个门，而人那个门要的话更多**
 （`--force`、`--yes`、变更确认）。
+
+## S73（2026-12-03）：镜像是第一台“外来用户”，它一启动就暴露了 `--addr` 的两种拼法
+
+用户的要求是：**只用 Rust 版本的镜像**，构建阶段 `alpine:latest`、运行阶段
+`busybox:musl`，通过 GitHub Actions 发到 GitHub 上。
+
+本机没有 Docker、Docker Hub 不可达（代理也连不上），所以这轮**不能本地构建或
+运行镜像**。能做的事有两件：把 Dockerfile 写到不需要本地验证也站得住，以及在
+本地把镜像**会踩到的每一个运行时前提**逐条实测。第二件事就是这轮的真正收获。
+
+### 一、`--addr` 的两种拼法：一个会让镜像启动即死的差异
+
+`docker/entrypoint.sh` 里一直是这一行：
+
+```
+exec kite serve --admin --write --addr "0.0.0.0:$port" "$@"
+```
+
+这是 Go 的拼法（`host:port` 一个字符串），也是 `docs/reference.md` 对用户公开
+的拼法（`kite serve --admin --write --addr 0.0.0.0:1717`）。Rust 的 `--addr` 一直
+是**裸主机名**，端口走 `--port`。实测：
+
+```
+$ kite serve --addr 0.0.0.0:1891          # rust
+kite: 不知道这样的主机。(os error 11001)     # 把整个 "0.0.0.0:1891" 当主机名去解析
+
+$ kite serve --addr 127.0.0.1:1893        # rust，同样参数
+$ (exited)                                 # 进程直接退出
+
+$ kite serve --addr 0.0.0.0:1892          # go
+time=... level=INFO msg=listening addr=http://[::]:1892
+GET / -> 200
+```
+
+**用这个镜像做出来的容器会是「启动 → 退出 → 重启」的死循环**，而它只在需要
+镜像时才被发现。这个分歧在 `LLM_HANDOFF.md` 里记了两次（#109、#197），一直被
+当成"两种写法，各用各的"；**当 Go 退场、文档和 entrypoint 都用 Go 拼法时，
+它就不是分歧了，是 bug。**
+
+修法：Rust 接受**两种拼法**，`--addr host:port` 里的端口压过 `--port`（那正是
+Go 的 `resolveAddr` 语义：`--addr` 非空就原样返回，根本不看 `--port`）。四种拼法
+实测：
+
+```
+--addr 0.0.0.0:1893   -> serving http://localhost:1893   GET / 200
+--addr 127.0.0.1:1894 -> serving http://127.0.0.1:1894   GET / 200
+--addr 0.0.0.0 --port 1895 -> 正确拒绝（非 loopback + 无账号 + 无 --write）
+--addr 127.0.0.1:1896 --port 1897 -> 监听 1896（addr 里的端口胜出）
+```
+
+### 二、修这个 bug 时又踩出一个更坏的：9 分钟的挂起
+
+第一版解析器把"没有端口"和"有冒号但端口非法"混成了一个 `None`，于是
+`--addr 127.0.0.1:http` 落进了"裸主机"分支 —— 整个 `127.0.0.1:http` 被送去 DNS
+解析，**进程挂起 9 分钟**（parity 测试的 10 分钟超时就是这样炸的）。
+
+这是"一个 `Option` 表示两种含义"的典型代价：`None` 既可能是"这本来就是主机名"，
+也可能是"这什么都不是"。改成一个三态枚举才把两种含义分开：
+
+```rust
+enum Spelled { Both { host: String, port: u16 }, Host, Broken }
+```
+
+`Broken` 在**任何解析器被问到之前**就报错，实测 0 秒：
+
+```
+$ kite serve --addr 127.0.0.1:http
+kite: serve: invalid --addr "127.0.0.1:http": a colon with no port after it;
+      write `--addr host:port`, or `--addr host --port 1717
+```
+
+顺带量到 Go 的真行为（不是猜的，写了个 probe 跑 `net.SplitHostPort`）：它**不校验
+端口内容**——`127.0.0.1:http` 和 `127.0.0.1:99999` 都返回 `err=nil`，然后
+`net.Listen` 把 `http` 当**服务名**解析成 80 端口，报的是
+`listen tcp 127.0.0.1:80: bind: ...`，**不是关于 flag 的错误**。所以两边都拒绝，
+但说的不是同一句话；测试只断言"都拒绝"，并把这段差异写在注释里，没有假装两边
+逐字相同。
+
+### 三、镜像本身：为什么运行阶段要自己编一个 git
+
+`busybox:musl` 没有包管理器、没有 git，而 `kite` 有**三处**shell 出去调 git
+（`build.rs:1006`、`init.rs:409`、`publish/connect.rs:811` via `git.rs:71`）。
+所以 `Dockerfile` 有一个独立阶段从源码编**静态** git
+（`NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1`，`LDFLAGS=-static`），只把那个二进制搬进
+运行阶段。
+
+其余运行阶段要的东西都从 build 阶段搬：`/usr/share/zoneinfo`（tzdata）、
+`/etc/ssl/certs/ca-certificates.crt`（publish 走 https）。`/etc/passwd` 直接写
+（busybox 没有 `apk add`，`adduser` 自己也要先有这个文件）。
+
+**关键取舍**：build 阶段**故意不**用 `--platform=$BUILDPLATFORM`。musl 交叉编译
+需要 `aarch64-linux-musl-gcc`，Alpine 的 `build-base` 没有；为了绕开 QEMU 而拉一整套
+交叉工具链是更差的交易。让目标平台自己的 rustc 在 buildx 模拟下原生编译，
+`zstd-sys`/`turso_core` 的 C 代码就会和链接它的是同一个 `cc`。也就不需要
+`--target`：那个 stage 的 host triple 已经是运行阶段要的 musl。
+
+### 四、本机能验证到哪一步（说清楚边界）
+
+- **C 依赖确实能在 musl 目标下编译通过**：`cargo build --release --locked
+  -p kite-cli --target x86_64-unknown-linux-musl` 编完了 brotli/zstd/tantivy/
+  turso/kite-index 全部 crate，**只在最后链接失败**，而原因是 Windows 上 mingw 的
+  `ld` 不认识 Linux 的 `--eh-frame-hdr`。Alpine 上 `cc` 就是 musl-gcc，这一步不会发生。
+  **这只能证明"能编"，不能证明"镜像能跑"。**
+- **镜像里的每一条命令面都实测存在**：`init --yes --workflow=false`（干净目录，
+  exit 0）、`serve --admin --write --addr 0.0.0.0:1717`（`/` 200、`/admin/` 200 的
+  setup 页）、`version`、`--addr host:port` 四种拼法。
+- **不能验证的**：镜像 build 本身、`busybox:musl` 这个 tag 是否存在（Docker Hub
+  不可达，按用户指定使用）、arm64 在 QEMU 下的实际耗时。
+
+最终验证只能靠 GitHub Actions。工作流在 `pull_request` 上**不推送**，改为
+`load: true` 单平台 + 两个冒烟步骤（`version` 和 `git --version`），把"能编"和
+"能跑"分开断言；`push`/`workflow_dispatch` 才双平台推送。
+
+### 五、顺带修掉一个已提交的 CI 破损
+
+`ci.yml` 第 116 行是 `name: Modules tidy    runs-on: ubuntu-24.04` —— 两个键挤在
+一行，**整个工作流 YAML 解析失败**。它已经在 `bd8b794` 里，也就是 origin 上的
+CI 一直是坏的：
+
+```
+$ python -c "import yaml; yaml.safe_load(open('.github/workflows/ci.yml'))"
+yaml.parser.ParserError: mapping values are not allowed here, line 116 column 34
+```
+
+拆成两行后三个工作流全部可解析（`ci.yml` 的 9 个 job、`docker.yml`、以及被删掉的
+`rust-image.yml`）。这个破损是 S68 那次提交带进来的，**没有任何检查拦住它**——
+README 里"CI 会跑"的承诺在一个解析不了的文件上是空的。
+
+### 六、e2e：并行红、串行全绿——是机器，不是产品
+
+用户要求 e2e 必须测。实测：
+
+```
+$ KITE_BIN=s73-stamped pnpm exec playwright test            -> 12 passed, 9 failed
+$ KITE_BIN=s73-stamped pnpm exec playwright test --workers=4 -> 13 passed, 8 failed
+$ KITE_BIN=s73-stamped pnpm exec playwright test --workers=1 -> 21 passed (3.2m)
+```
+
+**用上一轮那个已知绿的旧二进制（`s72-rust`）并行跑，同样 7 个红**，所以这不是
+本轮改动造成的。单跑任意一个是绿的，串行全绿。失败全是
+`expect(locator).toBeVisible()` 在 10s 超时——这台机器同时跑着 OBS 录制、
+v2rayN、AweSun、两个 Pi Desktop，每个 e2e 站点都要 `rebuilt 46 file(s)`，13 个
+并发把 CPU 抢到超时。
+
+**没有改测试的并发设置**：`fullyParallel: true` 是仓库的决定，CI 的 runner 不是
+这台满载的桌面。这一条如实记下来，而不是把 `--workers=1` 写进配置来让本机变绿。
+
+### 七、数字（本轮跑的）
+
+- `cargo test --workspace`：**597**（405+3+2+29+156+2），比 S71 的 595 多 2
+- clippy `-D warnings` + `fmt --check`：干净
+- 新增 parity 测试：`serve_address_parity_test.go` 3 个测试 / 26 PASS + 1 已知红
+  （D344 `TestTheRustApiIsServedByAChildProcess`）
+- stamped Rust 二进制：**49,957,888 B**（`0.1.7/72b2a3f/2026-12-01`，与 Go 二进制
+  仅差 toolchain 名 `rust1.100.0` vs `go1.27.4`）
+- e2e 串行：**21 passed / 3.2m**
+- Dockerfile：4 阶段（admin / build / gitsrc / 运行），93 条指令
+
+### 八、留下的账
+
+1. **镜像能不能跑，只能等 CI**。本地没有 Docker，这一条无解，除非换机器。
+2. **`busybox:musl` 标签未经在线验证**——按用户指定，如果那个 tag 不存在，
+   CI 的 build 会在第一条 `FROM` 就失败，报错会很直接。
+3. `--addr` 的 Rust 侧现在比 Go 宽（Go 拒绝裸 host，Rust 接受）。这是超集，
+   方向对（没有一条 Go 命令行会被 Rust 拒绝），测试里三种情况分开断言，没有
+   伪装成 parity。
+4. 旧的 `Dockerfile`（Go 版）已删除，`docker.yml` 已改成 Rust + `rust` 分支，
+   `rust-image.yml` 已删除——按"只要 Rust 版本"的要求，一个 Dockerfile、一个
+   镜像工作流。
+5. `docs/reference.md` 的 `--addr 0.0.0.0:1717` 现在对 Rust 也成立，不需要改文档。
+
+### 九、铁律
+
+- **#247**：一个 `Option` 表示两种含义时，"没有"和"非法"会走同一条路——把一个
+  无法解析的地址当成主机名送进 DNS，代价是 9 分钟的挂起而不是一行错误。
+- **#248**：两套拼法并存不是"各用各的"，是**迟早会撞**。判据不是"两种都写过文档"，
+  而是"哪一个是文档和脚本实际在用的那个"——Go 退场后，答案只剩一个。
+- **#249**：`SplitHostPort` 成功不等于端口合法。Go 的 `http` 是**服务名**，会被解析
+  成 80；"双方都拒绝了"和"双方说了同样的话"是两回事，不能混着断言。
+- **#250**：CI 工作流本身没有任何东西在检查它能不能被解析。一个 YAML 语法错误
+  可以让"CI 会跑"这句话沉默地失效几个月。
+- **#251**：e2e 并行红、串行绿时，先换一个已知绿的旧二进制对比——它把"产品变了"
+  和"机器忙了"这两件事分开，而这正是上一轮那个二进制存在的意义。
