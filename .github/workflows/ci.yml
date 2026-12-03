@@ -2,7 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # This list said only `main`, which was harmless for exactly as long as the
+    # file could not be parsed at all. Run 46843526728 and 46876621735 are
+    # pushes to `rust` that GitHub recorded as failures with *zero* jobs: the
+    # YAML was invalid, so the filters were never read. The moment S73 split
+    # two keys that shared a line and made the file valid, `branches: [main]`
+    # started doing its job -- and run 47096174209 is the proof, because that
+    # push to `rust` produced a docker run and no CI run at all. Fixing the
+    # syntax turned a noisy red into a silent green-that-never-ran.
+    branches: [main, rust]
   pull_request:
   workflow_dispatch:
 

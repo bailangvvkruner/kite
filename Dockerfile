@@ -73,7 +73,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 
 ARG RUST_VERSION
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
     sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
 
 WORKDIR /src
@@ -128,7 +128,7 @@ RUN set -eu; \
 FROM --platform=$BUILDPLATFORM alpine:${ALPINE_VERSION} AS gitsrc
 ARG GIT_VERSION
 RUN apk add --no-cache build-base curl tar && \
-    curl -sSfL "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" |
+    curl -sSfL "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" | \
         tar -xz -C / && \
     mv "/git-${GIT_VERSION}" /git
 WORKDIR /git
