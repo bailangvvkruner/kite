@@ -1,6 +1,6 @@
 package cli
 
-// `kite help` is behaviour, not prose. What a script can act on is compared
+// `kite help` is behavior, not prose. What a script can act on is compared
 // here: which topic was answered, which stream the answer went to, and the
 // exit code. The prose itself is clap's rather than cobra's -- the two
 // renderers word the flag list differently -- and the `Long` descriptions were

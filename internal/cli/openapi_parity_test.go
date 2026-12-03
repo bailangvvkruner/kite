@@ -44,7 +44,7 @@ func TestOpenAPIParity(t *testing.T) {
 }
 
 // withoutVersion blanks the one line that names the running build's version,
-// and its neighbour `info`, so that a dev stamp is not a difference.
+// and its neighbor `info`, so that a dev stamp is not a difference.
 func withoutVersion(text, prefix string) string {
 	var out []string
 	for _, line := range strings.Split(text, "\n") {

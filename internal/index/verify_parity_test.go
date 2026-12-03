@@ -3,6 +3,7 @@ package index_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,7 +173,11 @@ func rustVerdicts(t *testing.T, bin, root string) map[string]string {
 	out, err := exec.Command(bin, "verify", root).Output()
 	if err != nil {
 		var stderr string
-		if exit, ok := err.(*exec.ExitError); ok {
+		// errors.As, not a type assertion: an *exec.ExitError that comes
+		// wrapped still carries the stderr, and a type assertion would quietly
+		// drop it -- errorlint says so, and it is right.
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
 			stderr = string(exit.Stderr)
 		}
 		t.Fatalf("%s verify %s: %v\n%s", filepath.Base(bin), root, err, stderr)

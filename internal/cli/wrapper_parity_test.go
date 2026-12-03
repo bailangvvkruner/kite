@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -86,7 +87,25 @@ func names(m map[string][]byte) []string {
 // JSON. Each writes three files, and each file is compared.
 func TestTheRustWrapperPinsAndWritesWhatTheGoOneDoes(t *testing.T) {
 	goBin, rustBin := bothBinaries(t)
-	url, digests := mirror(t, "0.1.6", "0.1.7")
+	// The running release is whatever this binary was stamped with, not a
+	// constant. Hardcoding 0.1.7 here worked for exactly as long as HEAD was
+	// described as v0.1.7; `make parity` stamps `git describe`, so on this branch
+	// both binaries report v0.1.12-109-... and the mirror served a release that
+	// neither of them considers running -- which failed, correctly, and for a
+	// reason that had nothing to do with either implementation.
+	var running string
+	for _, bin := range []string{goBin, rustBin} {
+		if v := runningRelease(t, bin); v != "" {
+			if running != "" && running != v {
+				t.Fatalf("the two binaries disagree about their own release: %q and %q", running, v)
+			}
+			running = v
+		}
+	}
+	if running == "" {
+		t.Skip("neither binary says which release it is; build one with a version stamp")
+	}
+	url, digests := mirror(t, "0.1.6", running)
 	t.Setenv("KITE_DOWNLOAD_URL", url)
 
 	for _, c := range []struct {
@@ -96,8 +115,8 @@ func TestTheRustWrapperPinsAndWritesWhatTheGoOneDoes(t *testing.T) {
 		// lock has to record: two empty pins compare equal.
 		want string
 	}{
-		{name: "the running release", words: []string{"wrapper"}, want: "0.1.7"},
-		{name: "the running release, as json", words: []string{"wrapper", "--json"}, want: "0.1.7"},
+		{name: "the running release", words: []string{"wrapper"}, want: running},
+		{name: "the running release, as json", words: []string{"wrapper", "--json"}, want: running},
 		{name: "an older release", words: []string{"wrapper", "--version", "0.1.6"}, want: "0.1.6"},
 		{name: "an older release with its v", words: []string{"wrapper", "--version", "v0.1.6"}, want: "0.1.6"},
 	} {
@@ -199,7 +218,11 @@ func TestTheRustWrapperRefusesWhatTheGoOneRefuses(t *testing.T) {
 // a watcher and a diff both read, and writing the same bytes moves it.
 func TestTheRustWrapperLeavesAWrapperThatIsAlreadyRight(t *testing.T) {
 	goBin, rustBin := bothBinaries(t)
-	url, _ := mirror(t, "0.1.7")
+	running := runningRelease(t, goBin)
+	if running == "" {
+		t.Skip("the Go binary would not say which release it is")
+	}
+	url, _ := mirror(t, running)
 	t.Setenv("KITE_DOWNLOAD_URL", url)
 
 	groot := wrapperProject(t)
@@ -219,10 +242,40 @@ func TestTheRustWrapperLeavesAWrapperThatIsAlreadyRight(t *testing.T) {
 	if g.stdout != r.stdout {
 		t.Fatalf("the second wrapper differs\n  go:   %q\n  rust: %q", g.stdout, r.stdout)
 	}
-	if !strings.Contains(g.stdout, "pinned Kite 0.1.7") {
+	if !strings.Contains(g.stdout, "pinned Kite "+running) {
 		t.Fatalf("the second wrapper did not say what it pinned:\n%s", g.stdout)
 	}
 	if strings.Contains(g.stdout, "wrote kitew") {
 		t.Fatalf("a wrapper already in place was written again:\n%s", g.stdout)
 	}
 }
+
+// runningRelease is the release a binary reports for itself, without the `v`
+// that a tag carries and a release name does not.
+//
+// Empty when the binary was built without a stamp, and empty too when it was
+// stamped from `git describe` -- `v0.1.12-109-gee6b850-dirty` is not a release
+// anybody can download, and both binaries say so themselves: "this Kite ...
+// is a build from source, which no release stands for". A pin test needs a
+// release, so this returns one only for a plain x.y.z.
+func runningRelease(t *testing.T, bin string) string {
+	t.Helper()
+	out := runInProject(t, bin, t.TempDir(), "version")
+	for _, line := range strings.Split(out.stdout, "\n") {
+		fields := strings.Fields(line)
+		// `kite 0.1.7 (abc1234, 2026-12-01) go1.27.4 windows/amd64`
+		if len(fields) < 2 || fields[0] != "kite" {
+			continue
+		}
+		v := strings.TrimPrefix(fields[1], "v")
+		if !releaseOnly.MatchString(v) {
+			return ""
+		}
+		return v
+	}
+	return ""
+}
+
+// releaseOnly is a plain release number: three numbers and nothing else. A
+// describe stamp, a dirty working tree, or `dev` all fail it.
+var releaseOnly = regexp.MustCompile(`^\d+\.\d+\.\d+$`)

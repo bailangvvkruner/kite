@@ -78,7 +78,6 @@ func TestTheSameAddressStartsBothServers(t *testing.T) {
 	goBin, rustBin := bothBinaries(t)
 
 	for i, spelling := range sharedAddressCases() {
-		spelling := spelling
 		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
 			// One port for both binaries, so that the address each one
 			// names is the same string and the comparison is about the
@@ -232,7 +231,6 @@ func TestTheRefusalOfAServiceNamePortIsWhereTheTwoDiffer(t *testing.T) {
 		t.Logf("go refused by way of the socket, without naming the flag")
 	}
 }
-
 
 // runInProjectErr is runInProject for a caller that wants to decide what a
 // failure means, rather than have the test end on the spot. It is a separate

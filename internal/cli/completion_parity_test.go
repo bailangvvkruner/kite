@@ -1,6 +1,6 @@
 package cli
 
-// `kite completion` is compared for behaviour, not for bytes: the script is
+// `kite completion` is compared for behavior, not for bytes: the script is
 // cobra's on one side and clap's on the other, and both complete the same
 // commands. What a shell wrapper depends on is the contract -- which shells are
 // offered, what a missing shell does, what an unknown one does, and that a

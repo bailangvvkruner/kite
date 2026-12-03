@@ -183,7 +183,7 @@ func TestTheRustApiDrawsAPreviewAsTheGoSideDoes(t *testing.T) {
 			"status":       "draft",
 			"published_at": "2026-01-02T03:04:05Z",
 			"body":         body,
-			"taxonomies":   map[string][]string{"tags": []string{"Go", "Notes"}},
+			"taxonomies":   map[string][]string{"tags": {"Go", "Notes"}},
 		})
 		if err != nil {
 			t.Fatal(err)

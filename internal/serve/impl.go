@@ -159,17 +159,17 @@ func StartImplOn(ctx context.Context, bin, dir, addr string, writable, admin boo
 	case said := <-address:
 		base, err := url.Parse(said + "/api/v1")
 		if err != nil {
-			wait()
+			_ = wait()
 			return nil, nil, fmt.Errorf("serve: %s said it was serving %q: %w", bin, said, err)
 		}
 		return base, stop, nil
 	case <-exited:
 		return nil, nil, fmt.Errorf("serve: %s stopped before it was listening: %w", bin, waitErr)
 	case <-time.After(implStartTimeout):
-		wait()
+		_ = wait()
 		return nil, nil, fmt.Errorf("serve: %s did not say it was listening within %s", bin, implStartTimeout)
 	case <-ctx.Done():
-		wait()
+		_ = wait()
 		return nil, nil, ctx.Err()
 	}
 }

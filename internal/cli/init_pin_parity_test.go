@@ -15,7 +15,14 @@ import (
 
 func TestTheRustInitPinnedTheReleaseTheGoOnePinned(t *testing.T) {
 	goBin, rustBin := bothBinaries(t)
-	url, digests := mirror(t, "0.1.7")
+	// What a release pin has to match is the binary's own version, which
+	// `make parity` sets from `git describe` -- so this cannot name 0.1.7 and
+	// expect to be right on a branch whose describe is v0.1.12-109-...
+	running := runningRelease(t, goBin)
+	if running == "" {
+		t.Skip("the Go binary would not say which release it is")
+	}
+	url, digests := mirror(t, running)
 	t.Setenv("KITE_DOWNLOAD_URL", url)
 
 	gbase := t.TempDir()
@@ -29,8 +36,8 @@ func TestTheRustInitPinnedTheReleaseTheGoOnePinned(t *testing.T) {
 
 	// The report names the pinned release, which a project that pins none
 	// cannot: that line is how an author sees which Kite the deploy runs.
-	if !strings.Contains(r.stdout, "kite      0.1.7, which ./kitew runs") {
-		t.Fatalf("the report does not name the pinned release:\n%s", r.stdout)
+	if !strings.Contains(r.stdout, "kite      "+running+", which ./kitew runs") {
+		t.Fatalf("the report does not name the pinned release %s:\n%s", running, r.stdout)
 	}
 	// Everything else is the same but for the directory each was made in.
 	masked := func(out, dir string) string {
@@ -53,8 +60,8 @@ func TestTheRustInitPinnedTheReleaseTheGoOnePinned(t *testing.T) {
 	}
 	// And its digest is the one the mirror served: a lock without one would be
 	// a project the deploy builds with unchecked bytes.
-	if !strings.Contains(string(rlock), digests["0.1.7"]) {
-		t.Fatalf("the lock records no digest for 0.1.7:\n%s", rlock)
+	if !strings.Contains(string(rlock), digests[running]) {
+		t.Fatalf("the lock records no digest for %s:\n%s", running, rlock)
 	}
 
 	// The scripts are the same bytes as each other, which is the property the
