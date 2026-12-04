@@ -8,7 +8,7 @@ LDFLAGS  := -s -w \
 	-X github.com/kite-plus/kite/internal/buildinfo.Commit=$(COMMIT) \
 	-X github.com/kite-plus/kite/internal/buildinfo.Date=$(DATE)
 
-.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e e2e-rust docker perf rust-build rust-test rust-check parity parity-web
+.PHONY: all build install test test-race cover fmt vet lint check-imports check-tidy check clean tidy web web-gen web-check e2e e2e-rust docker docker-check check-image perf rust-build rust-test rust-check parity parity-web
 
 all: check build
 
@@ -116,16 +116,27 @@ docker:
 
 # docker-check is the part of `docker` that finishes in seconds and needs no
 # Docker: the Dockerfile's instruction sequence, its COPY sources and the
-# arguments each stage declares; .cnb.yml's job shapes; and the browser installer
-# run against a stand-in for Playwright. Each covers a mistake that has already
-# cost this project a build, so it belongs before the twenty-minute one rather
-# than after it. PYTHON is only needed by the first two.
+# arguments each stage declares; .cnb.yml's job shapes and the programs its stages
+# assume exist on a node; and the browser installer run against a stand-in for
+# Playwright. Each covers a mistake that has already cost this project a build, so
+# it belongs before the twenty-minute one rather than after it.
+#
+# It runs the checks the same way the pipeline does, which is to say through
+# `--target check`, so that the interpreter and the packages are the ones the
+# image installs. Calling the scripts directly is what made a `python3` that the
+# build node does not have look like a passing check: this machine spells it
+# `python`, and only `docker build` has a defined PATH.
 PYTHON ?= python3
 
 docker-check:
 	$(PYTHON) docker/dockerfile-check.py
 	$(PYTHON) docker/cnb-check.py
 	sh docker/browsers-test.sh
+
+# The same three checks on their own, inside the `check` stage. This is the form
+# the pipeline runs and the form a change to docker/ should be verified with.
+check-image:
+	docker buildx build --target check .
 
 clean:
 	rm -rf bin coverage.out

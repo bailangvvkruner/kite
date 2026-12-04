@@ -90,13 +90,24 @@ JOB_TIMEOUT: &jobTimeout "4h"
     #
     # `browsers-test.sh` runs the real script against a stand-in for Playwright, so
     # what it checks is the parsing and the layout rather than a copy of them.
+    #
+    # They run inside the image's `check` stage, not as commands here. This step
+    # used to say `python3 docker/dockerfile-check.py`, and the build node has no
+    # `python3`: the whole job ended in 18 seconds with `sh: line 2: python3:
+    # command not found` and exit 127, before `docker build` had asked for a single
+    # package. The checks were fine; their interpreter was in the developer's PATH
+    # and not in the node's. `python3` is spelled `python` on the machine they were
+    # written on, which is why the mistake survived being run by hand.
+    #
+    # So the interpreter is part of the image now: `--target check` gets a stage
+    # that installs python3 and PyYAML from the distribution and then runs all
+    # three. Nothing here needs a node tool, and the checks are the same bytes the
+    # image ships.
     - name: the checks that need no Docker
       timeout: *jobTimeout
       script: |
         set -eu
-        python3 docker/dockerfile-check.py
-        python3 docker/cnb-check.py
-        sh docker/browsers-test.sh
+        docker buildx build --target check .
         echo "the Dockerfile, .cnb.yml and the browser installer all check out"
 
     # The image, and the browser suite inside it.

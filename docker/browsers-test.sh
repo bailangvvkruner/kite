@@ -58,10 +58,12 @@ exit 0
 EXE
 chmod +x "$work/zip/ffmpeg-linux/ffmpeg"
 
-( cd "$work/zip" && python - "$work" <<'PY'
+( cd "$work/zip" && PY=""; for c in python3 python; do command -v "$c" >/dev/null 2>&1 && { PY="$c"; break; }; done; [ -n "$PY" ] || { echo "no python or python3: the test cannot make its archives" >&2; exit 1; }; "$PY" - "$work" <<'PY'
 # zip is not on every machine this test runs on (it is not on the one it was
 # written on), and Python's zipfile writes the same archive: one directory per
-# browser, named after the platform.
+# browser, named after the platform. Both names are tried because this runs in
+# two places now -- a developer's machine and the `check` stage -- and only one
+# of them is guaranteed to spell it `python3`.
 import os
 import sys
 import zipfile

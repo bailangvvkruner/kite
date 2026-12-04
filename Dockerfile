@@ -74,6 +74,49 @@ ARG CFT_MIRROR=https://cdn.npmmirror.com/binaries/chrome-for-testing
 # The installer the three Node-bearing stages share, so that they cannot end up
 # with three ideas of which Node is pinned. It is a file because `RUN . file` is
 # how a shell script gets to set up a stage.
+#
+# A `check` stage before all of them, so that the three checks needing no Docker
+# run somewhere with a known interpreter instead of on the build node. They used
+# to run as a step in .cnb.yml, as `python3 docker/dockerfile-check.py`, and the
+# node image has no `python3` at all: the step died in 0.1s with exit code 127 and
+# the job was over in 18 seconds, before `docker build` had asked for a single
+# package. Nothing here was wrong except that its interpreter lived in the
+# developer's PATH and not in the node's.
+#
+# `--target check` is what a caller runs when they want only the fast part, and
+# the default target below is unchanged, so `docker build .` still builds the
+# image. PyYAML comes from the distribution rather than pip: cnb-check.py parses
+# the pipeline file, and a wheel index would be one more mirror to be wrong about.
+#
+# `curl` is not redundant with the browsers-test context: browsers.sh downloads
+# the archives, and the test points it at `file://` URLs instead, so the tool has
+# to be here even though nothing goes over the network. debian-slim does not ship
+# it, and leaving it out would have failed the stage a second after the first
+# bug was fixed. `unzip` is there for the same reason: browsers.sh unpacks with
+# it, and the base image has neither. Both were found by listing the commands
+# browsers.sh actually calls rather than by running it and reading the error,
+# which is the only way to find the second one before the first is fixed.
+FROM debian:${DEBIAN_VERSION} AS check
+ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+RUN set -eu; \
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
+      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
+        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
+        > /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml unzip; \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY docker/ ./docker/
+COPY .cnb.yml Dockerfile ./
+RUN set -eu; \
+    python3 docker/dockerfile-check.py; \
+    python3 docker/cnb-check.py; \
+    sh docker/browsers-test.sh; \
+    echo "the Dockerfile, .cnb.yml and the browser installer all check out"
+
 FROM debian:${DEBIAN_VERSION} AS node
 COPY docker/node.sh /usr/local/lib/kite/node.sh
 
