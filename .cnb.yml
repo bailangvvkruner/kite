@@ -49,7 +49,7 @@
     BUILDKIT_PROGRESS: plain
     # Where the runner is, and what `apk` has to reach. Overridable so that the
     # same file works from a place where the CDN is fast.
-    ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
+    ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
   stages:
     - name: the Dockerfile parses
       script: |
@@ -208,7 +208,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
+        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
         PUBLISH: "1"
 
     - <<: *oneArch
@@ -218,7 +218,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
+        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
         PUBLISH: "1"
 
 # A working branch builds and smoke-tests on both architectures, and publishes
@@ -233,7 +233,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
+        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
         PUBLISH: "0"
 
     - <<: *oneArch
@@ -243,5 +243,5 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
+        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
         PUBLISH: "0"
