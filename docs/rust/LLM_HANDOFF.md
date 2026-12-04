@@ -7076,6 +7076,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D378 | 12-05 | **“编译期输入”与“跨阶段产物”是两件事，检查器要分开问** | `64aba61` 的 `check` 阶段红了：`build.rs reaches for a file that is not in the tree: ../../../web/dist`。检查器问的是“构建上下文里有没有这个文件”，但 `web/dist` 在仓库里只有 `.gitkeep` 占位（`git ls-files web/dist` 只一行），设计上就该由 `admin` 阶段产出；本地绿只是因为开发机上残留着一份 `pnpm build` 结果（`index.html` + 138 个资源，从未提交）。区分：`include_str!` 的目标缺失是**硬错误**（cargo 直接报 `couldn't read`），`build.rs` 的 `Path::join` 路径缺失是**静默空嵌入**（`collect()` 把 `read_dir` 失败当空目录）。两条分开报，文案不同。另加一条**产物断言**：`build` 阶段编完 `grep -qa 'kite-route' /out/kite`，不命中就 exit 1——`kite-route` 只出现在 `build.rs` 嵌进去的 JS 里（`rust/crates` 里 0 次，`web/dist/assets` 里 9 次），本机 72 MB 的 `kite.exe` 命中、`kite-index.exe` 不命中并 exit 1 |
 | D379 | 12-05 | **一条“写成功了但版本没变”的失败，错误信息必须说清是三层里的哪一层** | `cnb-kas-1k9182076` 的 e2e 是 **16 passed / 5 failed**，四条的文案都是 `the server never read the new content/posts/.../index.md`。这句话只说“没等到”，而同一句背后是三种完全不同的事实：写入没落到盘上（字节没变）、watcher 没看见（盘比索引新）、索引是新的而 API 答的还是旧行。`site.ts` 的 `change()` 现在在超时那一刻读一遍磁盘字节算 sha256、把文件的 size/mtime 一起写进错误，再 `GET` 一次那条路由把状态码、ETag 和响应体的前 400 字节写进去，最后附上服务器日志的末尾 2000 字符。判据是**一次构建就能定性**，而不是再一次猜代码 |
 | D380 | 12-05 | **e2e 在镜像里用 `--workers=1`，并且这个数字旁边写着理由** | CNB 的 runner 是 `cpus: 4`（`.cnb.yml` 的 61–62 行），而套件每条测试都起一个真的 `kite serve` 加一个真的 Chromium：两个 worker 时，一条测试的站点 watcher 被另一条测试的浏览器饿着，写到磁盘的改动在 10 秒 deadline 之后才进索引。S73 在有 20 核的桌面上量过同一件事（4 worker 时 13 passed / 8 failed，1 worker 时 21 passed），当时的结论是“红的是机器不是代码”——**四核的镜像就是那台机器**。所以这里是 1，并且理由写进 Dockerfile 注释，不是靠重试把红抹掉 |
+| D381 | 2026-12-05 | `published::watch()` 挂 watch 的失败不再用 `let _ =` 吞掉；成功时打 `watching {n} place(s)`，事件回调第一次触发时打 `first change: {kind}` | `recommended_watcher()` 返回 `Ok` 不等于挂上了 watch —— 真正的 `watch()` 调用才可能失败，而 inotify 的配额（`max_user_instances` 128 / `max_user_watches` 8192）是宿主共享的，CI 节点上被其它任务分完时，服务器照样启动、照样服务、照样把每个保存答成 201，只是索引从此停在启动那一刻的版本。这种失败没有症状，只有“改了文件但 API 不说” |
 ---
 
 ## 7. 未决问题
@@ -8069,40 +8070,46 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     `web/dist/assets/*.js` 里到 9 次）。两个方向都验过：本机带 admin 的
     `kite.exe`（72,435,621 字节）命中、`kite-index.exe`（无 admin）不命中并 exit 1。
 
-251. **e2e 剩下的失败是“磁盘比索引新”，而本机复现不出来（S91/S92）**：
-    `cnb-kas-1k9182076`（`a076147`）镜像内 16 passed / 5 failed；`cnb-leo-1k91b8t7tj`（`733fc5e`，
-    `--workers=1`）**17 passed / 1 failed / 1 flaky**，2 条重试即过，只剩 `editor.spec.ts:16`。
+251. **e2e 剩下的四条失败：watcher 在镜像里一个事件都没收到（S91/S92）**：
+    进度：`cnb-kas-1k9182076`（`a076147`）16 passed / 5 failed → `cnb-leo-1k91b8t7tj`（`733fc5e`，
+    `--workers=1`）17 passed / 1 failed / 1 flaky → `cnb-q2q-1k91f2b82`（`b0ecd79`）**17 passed（2.4m），
+    四条失败**（`editor.spec.ts:83`、`editor.spec.ts:198`、`list.spec.ts:57`、`watching.spec.ts:92`）。
 
-    D379 的 `why()` 抓到了决定性证据（`watching.spec.ts:92` 的失败）：
+    **`scanned`/`skipped` 一句话就排除了两个候选**。`b0ecd79` 的镜像日志：
     ```
-    the server never read the new content/posts/garden-note-24/index.md
-      on disk: 228 bytes, mtime 1796415702267.3218, sha256 5bfe6315955fb1f7...3077cf
-      etag before: sha256:78893213642f3fc0b6c67a89cb8345fdbdb2c41c1fe89f16...4ee6c9
-      /contents/01M91BGGK26429RG255EHWJ3W: 200 etag sha256:78893213...4ee6c9 {...}
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+    serving http://127.0.0.1:39647
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+    rebuilt 46 file(s) in 5.4ms
     ```
-    **磁盘的 sha256 与 API 的 revision 不同** —— 写入落了盘，索引没跟上。这一句排除了一半假设，
-    正是 D379 想要的那种“一次构建就能定性”。
+    `of 32 scanned, 0 skipped` —— 那个文件**被扫到了、没被跳过**，`scan` 和 `needs_reread` 都是对的。
+    上一轮我把 `indexed 32` 读成“索引里有 32 条”，整整一轮在 `scan`/`kind.dir` 上找 bug，方向全错。
 
-    已排除的：`scan` 没有缓存（`fs::read` 每次真读）；`upsert` 先 delete 再 insert，`revision` 来自
-    `item.revision`（`write.rs:359`），而 `item.revision` 是整份文件的 sha256（`item.rs:130`）；
-    `paths::locator_for` 与 `scan` 同用 `kind.dir`；`serve` 的 `cwd` 与 `Site.root` 是同一个
-    `realpath`（`site.ts:218` 的 `cwd: this.root`）。
+    **日志只有四行，这才是答案**：`indexed` 在启动时一次（`serve.rs:307`）、`keep` 首句一次
+    （`published.rs:322` 的 `rebuild`），然后**再也没有第三次**。编辑文件之后 `keep` 没有被唤醒 ——
+    事件根本没到 `changes.recv()`。`scan` 从来没跑第二遍。
 
-    **本机（Windows/NTFS + ReadDirectoryChangesW）复现不出来**：照 e2e 的做法（写 draft、rename 覆盖）
-    改一篇文章，日志立刻打出 `indexed 1 file(s), ..., of 1 scanned, 0 skipped`，`GET /contents/{id}`
-    的 ETag 跟着变；`POST /contents` 之后立刻按 id 取回也是 200。所以这条只在 Linux/inotify 上成立，
-    而本地没有那个环境（Docker 不可用）。
+    **候选收窄到两处，但它们症状相同、必须靠日志分开**：
+    （a）`notify::Watcher::watch()` 失败。`watch()` 用五个 `let _ =` 挂 watch，
+    错误被整个吞掉：`recommended_watcher()` 照样返回 `Ok`，`start_telling` 的错误分支因此不打印，
+    `keep` 等一个永远不会响的 receiver。容器里 `fs.inotify.max_user_instances`（128）和
+    `max_user_watches`（8192）是**宿主共享**的，CI 节点上其它任务的浏览器分完就没剩。
+    （b）watch 挂上了，但内核不投递事件（overlayfs 的 `IN_MOVED_TO` 语义、事件被 `all()` 丢、等）。
 
-    本轮做的三件事，都是让下一轮能闭合而不是再猜：
-    （1）`site.rs::say()` 现在打印 `of {scanned} scanned, {skipped} skipped`。原来只有
-    `indexed 32 file(s), 0 removed, 0 problem(s)`，而 `scanned`/`skipped` 是能区分“扫了 33 跳了 1”
-    与“只扫到 32”的唯一两个数——前者是 skip 判错，后者是 scan 没看见，两个不同 crate 的不同 bug。
-    `stats.scanned` 在 skip 之前自增（`write.rs:144`），所以它一定会覆盖那个文件。
-    （2）`published::watch()` 的 `event.paths.iter().all(|p| p.is_dir())` 改成
-    `!event.paths.is_empty() && ...`。`all` 对空数组返回 true，于是“不点名任何路径的事件”
-    （inotify 的 `IN_IGNORED`/`Q_OVERFLOW` 这类）被当成“只有目录变了”丢掉——注释写的是只丢纯目录事件，
-    代码丢的比那多。丢掉的正是“有事发生但说不出是什么”的那种通知。
-    （3）`--workers=1`（D380）：通过数 16 → 17，失败 5 → 1。
+    本轮把这两条都变成可读的（`published.rs`）：
+    - `watch()` 不再用 `let _ =`：`PathNotFound`（或目录不存在）仍然静默，但 `MaxFilesWatch`
+      单独点名 `the kernel's watch limit is spent`，其它错误逐条 `eprintln!`；
+      一个都没挂上就返回 `Err`，`start_telling` 会打 `kite: rebuild: watching ...`。
+    - 成功时打 `  watching {n} place(s) under {root}`（本机实测 5：`kite.yaml` + `content`
+      `themes` `layouts` `static`，`i18n` 不存在所以跳过）。
+    - 事件回调**第一次**被调用时打 `  the watcher saw its first change: {kind}`
+      （`AtomicBool` 保证只一次，本机实测 `Remove(Any)`）。
 
-    **下一个构建要读的**：`of N scanned` 里的 N。若是 33 且 `skipped 1`，去看 `needs_reread`
-    为什么在 overlayfs 上判错；若还是 32，说明 `scan` 真的没走到那个目录（去看 `kinds()` 给的 `dir`）。
+    下一轮读三行就能定死：(1) 没有 `watching N` → 配额，`watch()` 失败；
+    (2) 有 `watching N` 但没有 `first change` → 内核没投递，去看 overlayfs/`all()`；
+    (3) 有 `first change` 但没 `indexed` → `keep`/`rebuild` 自己的问题。
+
+    已排除的（都对）：`scan` 无缓存（每次 `fs::read`）；`upsert` 先 delete 再 insert；
+    `item.revision` = 整份文件 sha256（`item.rs:130`）；`locator_for` 与 `scan` 同用 `kind.dir`；
+    `cwd` 与 `Site.root` 同一个 `realpath`。**本机（Windows/NTFS/ReadDirectoryChangesW）全绿**：
+    日志 `watching 5 place(s)` + `first change: Remove(Any)` + `indexed` 增行 + ETag 跟随。

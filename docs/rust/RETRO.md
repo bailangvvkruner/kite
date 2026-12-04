@@ -6550,3 +6550,117 @@ overlayfs 不是同一个文件系统语义。**本地绿不能证明镜像里�
   用 PowerShell 批量改行会把整个文件的重行符换掉，diff 变成全文件重写。
   验证方式是数一遍 `CRLF` 与 `bare LF`，而不是相信 `git diff --stat` 的行数。
 
+## S93（2026-12-05）：`scanned` 那两个数，一句话关掉了两个候选
+
+### 结果
+
+`cnb-q2q-1k91f2b82`（`b0ecd79`，9 分 31 秒）：
+
+```
+141.8  [chromium] > e2e/editor.spec.ts:83:1  > a post changed on disk meanwhile merges with the edit made here
+141.8  [chromium] > e2e/editor.spec.ts:198:1 > a link to a file whose name holds spaces survives an edit beside it
+141.8  [chromium] > e2e/list.spec.ts:57:1    > a batch delete reports the item changed on disk and trashes the rest
+141.8  [chromium] > e2e/watching.spec.ts:92:1 > a post edited on disk changes in the listing without a restart
+141.8  17 passed (2.4m)
+```
+
+`editor.spec.ts:16` 那条 404 没了 —— 那一条确实是另一个 bug，而且是上一轮加的
+`--workers=1` 顺手带走的（或者它本来就跟并发抢 inotify 有关）。看起来"17 passed"
+比上一轮的"17 passed / 1 flaky"更好，其实是**同一种病的四条一起浮出来了**：上一轮
+17 条里有几条是靠重试过的，这一轮它们直接红了。
+
+### 那两行日志说的是什么
+
+```
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+serving http://127.0.0.1:39647
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+rebuilt 46 file(s) in 5.4ms
+```
+
+`of 32 scanned, 0 skipped`。**那个文件被扫到了，而且没被跳过。** 上一轮我把
+`indexed 32` 读成"索引里有 32 条"，整整一轮在 `kite-site::scan` 和 `kind.dir` 上
+找 bug —— 那两处都是对的。这次加了 `scanned`，一句话就把它们排除了。
+
+**真正刺眼的是这份日志只有四行。** 三个 `indexed` 才正常（启动一次、`keep` 首句一次、
+编辑后一次）；这里只有两个，第三个从来不出现。`scan` 没跑第二遍，所以问题不在
+`scan`、不在 `needs_reread`、不在 `upsert`，而在**"谁告诉它该重跑了"** ——
+`changes.recv()` 一次都没返回。
+
+### 为什么本机永远是绿的
+
+Windows 上 `notify` 走 `ReadDirectoryChangesW`，一个进程一个句柄，没有配额。
+Linux 上走 inotify，`fs.inotify.max_user_instances` 默认 128、`max_user_watches`
+默认 8192，**都是宿主级共享的**。CI 节点同时跑几十个 Chromium，每个都要 inotify。
+
+而 `watch()` 是这样写的：
+
+```rust
+let _ = watcher.watch(&root.join("kite.yaml"), notify::RecursiveMode::NonRecursive);
+for folder in ["content", "themes", "i18n", "static", "layouts"] {
+    let _ = watcher.watch(&root.join(folder), notify::RecursiveMode::Recursive);
+}
+```
+
+`recommended_watcher()` 先返回一个 `Ok(watcher)` —— 空壳，什么也没挂。真正的失败发生在
+这五次 `watch()` 调用里，而五次全被 `let _ =` 吞了。于是 `start_telling` 的错误分支
+（`eprintln!("kite: rebuild: watching ...")`）不会打印，`keep` 拿到一个永远不会响的
+receiver，服务器照常服务、每个保存照常答 201。**这就是铁律 #268 说的那种静默失败：
+不报错的失败要靠独立判据才看得见。**
+
+### 改动
+
+不是"猜是配额所以改代码"，是**让下一轮日志自己回答**：
+
+1. `watch()` 里 `let _ =` 换成逐个判断。`PathNotFound`（或目录不存在）仍然静默 ——
+   项目没有 `i18n/` 就是没有它，这不是错误。`MaxFilesWatch` 单独一句话点名：
+   `{path} is not watched: the kernel's watch limit is spent`。其它错误逐条
+   `eprintln!`。**一个都没挂上就返回 `Err`**，`start_telling` 会打出那一行。
+2. 成功时打 `  watching {n} place(s) under {root}`。
+3. 事件回调第一次被调用时打 `  the watcher saw its first change: {kind}`
+   （`AtomicBool` + `swap(false)`，只一次）。
+
+三条合起来把"改了文件没反应"分成三种，各自一眼可辨：
+
+| 日志 | 结论 |
+|---|---|
+| 没有 `watching N`，有 `kite: rebuild: watching ...` | 配额耗尽，`watch()` 失败 |
+| 有 `watching N`，没有 `first change` | 挂上了但内核不投递（overlayfs / 事件被丢） |
+| 有 `first change`，没有新的 `indexed` | `keep` / `rebuild` 自己的问题 |
+
+### 坏样本跑过了
+
+铁律 #265：检查器新规则必须对坏样本跑一次。这三条不是"读代码觉得对"，是拿真二进制
+跑出来的：
+
+```
+$ kite serve --addr 127.0.0.1:38999 --write --drafts --watch=true --live-reload=false
+  watching 5 place(s) under C:\Users\KFC\AppData\Local\Temp\kprobe4
+
+（写 draft 再 Move-Item -Force 覆盖 content/posts/garden-note-24/index.md）
+
+  the watcher saw its first change: Remove(Any)
+```
+
+`5` 也对：`kite.yaml` + `content` `themes` `layouts` `static`，`i18n` 不存在所以跳过 ——
+正是那个 `PathNotFound` 分支该走的路。这条日志同时证明了"目录不存在不报错"与
+"存在的都挂上了"两件事。
+
+其余：`cargo check` exit 0、`cargo fmt --check` exit 0、`cargo clippy --all-targets`
+零警告、`cargo test -p kite-cli` **406 + 3 passed / 0 failed**。
+
+### 这一轮学到的
+
+- **一个数字读错，一整轮方向就错。** `indexed` 是"本轮写了几行"，不是"索引里有几条"。
+  我上一轮按后者理解，于是"32 条里少了新建的那条"成了一个自洽但完全错误的故事。
+  正确的做法永远是去赋值处看一眼（`write.rs:187` 的 `stats.indexed += 1` 在什么条件里）。
+- **日志的行数是证据，不只是内容。** 这份日志的内容（`scanned 32, skipped 0`）排除了
+  两个候选，而它的**长短**（四个行，缺第三个 `indexed`）直接指出了第三个方向。
+  看日志要同时问"说了什么"和"少说了什么"。
+- **"本机一向是绿的"这件事本身要解释。** 前面几轮我把"本机复现不出来"当成坏运气；
+  它其实是线索：Windows 的 `ReadDirectoryChangesW` 没有配额，Linux 的 inotify 有，
+  而配额是宿主共享的。平台差异不是借口，是待查的假设。
+- **`Ok` 不代表做成了。** `recommended_watcher()` 返回 `Ok` 只说明构造器没失败；
+  真正的资源申请在后面的 `watch()` 里，而那里被 `let _ =` 吞了。
+  凡是"构造 + 逐个配置"的 API，都要问一句：配置失败的返回值去哪了？
+

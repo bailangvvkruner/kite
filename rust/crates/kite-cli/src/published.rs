@@ -202,14 +202,78 @@ pub fn watch(
             return;
         }
         // Dropping a send means the rebuild loop is gone, which is what
-        // shutting the server down looks like from here.
+        // shutting the server down looks like from here. The first event is
+        // said out loud once, because a log that shows a watcher created and
+        // no event ever arriving is a different bug from one that shows the
+        // events arriving and the index not moving.
+        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("  the watcher saw its first change: {:?}", event.kind);
+        }
         let _ = changes.try_send(Changed::default());
     })?;
     // A project that does not have one of these is a project that has none of
     // it, so a folder that is not there is not an error.
-    let _ = watcher.watch(&root.join("kite.yaml"), notify::RecursiveMode::NonRecursive);
+    //
+    // A folder that *is* there and cannot be watched is a different thing, and
+    // it used to be thrown away with the same `let _ =`. `notify` builds a
+    // watcher and then adds watches to it one at a time; the first call is what
+    // fails when the kernel's quota is spent (`fs.inotify.max_user_watches`,
+    // `max_user_instances` -- and a container shares both with whatever else
+    // the host is running, which on a CI node is every browser of every other
+    // test). The watcher itself still comes back, so `start_telling` printed
+    // nothing, the rebuild loop waited on a receiver that could never fire, and
+    // the index stayed at the revision of the last file the disk changed before
+    // the server started. That is silent in the worst way: every page loads,
+    // every save answers 201, and only a test that edits a file and waits for
+    // the API to say so can see it.
+    let mut watching = 0usize;
+    let mut failures = Vec::new();
+    let mut add = |path: &Path, mode: notify::RecursiveMode| match watcher.watch(path, mode) {
+        Ok(()) => watching += 1,
+        // A folder that is not there is a folder this project does not use, so
+        // it is not a failure -- that is the one case the old `let _ =` got
+        // right.
+        Err(err) if matches!(err.kind, notify::ErrorKind::PathNotFound) || !path.exists() => {}
+        // `MaxFilesWatch` is the kernel saying no: `fs.inotify.max_user_watches`
+        // or `fs.inotify.max_user_instances` is spent. It is named rather than
+        // printed as a generic failure because the sentence is the whole point
+        // -- this is the error a container hits when something else on the
+        // machine owns the quota.
+        Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => failures.push(format!(
+            "{} is not watched: the kernel's watch limit is spent",
+            path.display()
+        )),
+        Err(err) => failures.push(format!("{}: {err}", path.display())),
+    };
+    add(&root.join("kite.yaml"), notify::RecursiveMode::NonRecursive);
     for folder in ["content", "themes", "i18n", "static", "layouts"] {
-        let _ = watcher.watch(&root.join(folder), notify::RecursiveMode::Recursive);
+        add(&root.join(folder), notify::RecursiveMode::Recursive);
+    }
+    if watching == 0 {
+        // Nothing is watched, so the loop has nothing to wait on. Saying so and
+        // keeping the watcher means the server behaves exactly as it did, and a
+        // build that answers "why did the index stop following the disk" is one
+        // line away instead of a session away.
+        return Err(notify::Error::generic(&format!(
+            "no folder could be watched: {}",
+            if failures.is_empty() {
+                "there is nothing to watch".to_owned()
+            } else {
+                failures.join("; ")
+            }
+        )));
+    }
+    // Said out loud, because it is the number that separates "the disk changed
+    // and the server did not hear" from "the server never asked to hear".
+    // Without it a build log shows a server that serves and a watcher that was
+    // created, and those two are true even when nothing is being watched.
+    eprintln!("  watching {watching} place(s) under {}", root.display());
+    // Some watched and some did not: the ones that failed are named, because a
+    // site whose `content/` follows the disk and whose `static/` does not is a
+    // bug that looks like "sometimes it updates".
+    for failure in failures {
+        eprintln!("kite: rebuild: not watching {failure}");
     }
     Ok(watcher)
 }
