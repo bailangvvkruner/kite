@@ -7071,6 +7071,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D373 | 12-04 | **三份不需 Docker 的检查住在镜像的 `check` 阶段里** | 它们以前是 `.cnb.yml` 的节点步骤：`python3 docker/dockerfile-check.py`。CNB 的节点镜像里没有 `python3`，于是 18 秒 `exit 127`、`0/2`，镜像构建那一步从未开始。根因不是检查写错，而是**它们依赖了一个只在开发机 PATH 上的解释器**。现在节点只跑 `docker buildx build --target check .`，解释器（`python3` + `python3-yaml` + `curl` + `unzip`）由该阶段自己 apt 装，跑的还是同样的三份脚本。`unzip`/`curl` 不是多写的：`browsers.sh` 要它们，而 debian-slim 两个都没有 |
 | D374 | 12-04 | **`cnb-check.py` 静态拒绝 stages 里的解释器** | 上一轮的三份检查全绿，却漏了“节点上有没有这个程序”，因为没有一份检查看过 `.cnb.yml` 的**字符串**。现在 `cnb-check.py` 把 stages 的 script 按行扫，见到 `python*`/`perl`/`node`/`cargo`/`go`/`make` 之类在命令位置出现就报错并退出非零。它故意是 deny-list（黑名单）而不是 allow-list（白名单）：白名单要为 `echo "..."` 里的单词建模引号，而一个一直误报的检查最后会被关掉。验证方式是**把旧那行放回去看它真报错**（确实报了 22 条，退出码 1），不是只看它不报 |
 | D375 | 12-05 | **`RUST_VERSION` 跟随锁文件实际需要的版本（1.100.1，不是 1.90.0）** | 镜像里 `cargo build --release --locked` 红在 `notify-types@2.3.1 requires rustc 1.91`，退出码 101。`1.90.0` 是我自己钉的，而 `rust/Cargo.toml` 没有 `rust-version`，开发机是 `1.100.1`——所以本地两年都绿。教训不是“把版本改大”，而是：**一个低于锁文件实际要求的工具链版本，不是“保守”，是一个从未被执行过的构建**。依赖树要什么不能看直接依赖：`notify` 声明 1.88，它的 `notify-types` 却浮到 2.3.1 要 1.91。升工具链不需要改 `Cargo.lock`（里面不记 MSRV），所以 `--locked` 仍成立 |
+| D376 | 12-05 | **`include_str!` 跨出 `rust/` 的文件要 COPY 到 `/`，不是 `/src`** | `kite-index` 嵌 `../../../../internal/index/schema.sql`，`kite-cli` 嵌 `../../../../themes/default/{theme.yaml,screenshot.webp}`。从 `crates/<crate>/src` 往上数四级，在仓库里是仓库根，**在镜像里却是 `/`**，因为 `WORKDIR /src` + `COPY rust/ ./` 把原来的 `rust/` 压成了 `/src`。所以目标目录要 `COPY internal/ ../internal/`，写成 `./internal/` 会深一层、照样红。本地永远测不到：仓库里这两个目录本来就在。`dockerfile-check.py` 现在扫 `rust/crates` 的 `include_str!`，不在 `rust/` 下的就要求有对应 `COPY`（验证：删掉 `COPY themes/` 它会报两条并退 1） |
 ---
 
 ## 7. 未决问题
@@ -7979,3 +7980,20 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     依赖树上层的版本声明并不能说明整棵树要什么（D375）。改成 `1.100.1`，与 rsproxy
     上的 stable 和本机一致（`https://rsproxy.cn/dist/channel-rust-1.100.1.toml` 200，
     它的 tarball 307 到自己 CDN）。
+
+    第四次（`0421182`，5m3s）工具链对了，编到 `kite-index` 才红：
+    ```
+    error: couldn't read `crates/kite-index/src/../../../../internal/index/schema.sql`:
+           No such file or directory (os error 2)
+    ```
+    **这是 Rust 树反向依赖仓库根目录的文件**（`include_str!`）。而且不止一个：还有
+    `kite-cli/src/theme.rs` 的 `../../../../themes/default/{theme.yaml,screenshot.webp}`。
+    从 `crates/<crate>/src` 往上数四级落到的**不是仓库根，而是镜像的 `/`**，
+    而 `rust/` 在镜像里是 `/src`——所以这两个目录要放到 `/` 下，即 `COPY ... ../`，
+    不是 `./`。我第一次写成了 `./internal/`（深了一层，仍然会红），靠把路径
+    逐个 `GetFullPath` 算一遍才发现（D376）。
+
+    `dockerfile-check.py` 现在会扫 `rust/crates` 里所有 `include_str!`，把目标解析成
+    绝对路径，凡落在 `rust/` 之外的就要求有一条 `COPY` 把它落到对应位置。
+    **验证方式是删掉 `COPY themes/` 看它报错**（报了两条，建议的 `../themes/` 是对的，
+    退出码 1），不是只看它绿。

@@ -315,6 +315,25 @@ COPY rust/ ./
 # build.rs generates the embedded studio from ../../../web/dist relative to
 # crates/kite-cli, which is /src/web/dist here -- the admin stage's output.
 COPY --from=admin /src/web/dist ./web/dist
+# The Rust tree reaches back out of `rust/` for files from the repository root.
+# Each is embedded with include_str! at a path four levels up from a crate's src
+# directory: src -> <crate> -> crates -> /src, and the fourth `..` lands on the
+# filesystem root. So the targets are siblings of /src, not children of it:
+#
+#   crates/kite-index/src/../../../../internal/index/schema.sql -> /internal
+#   crates/kite-cli/src/../../../../themes/default/theme.yaml   -> /themes
+#
+# In a checkout this works because `rust/`, `internal/` and `themes/` are
+# siblings. Here `rust/` becomes /src, so its siblings have to be recreated at /.
+# That is why the destinations are `../internal/` and `../themes/` and not
+# `./internal/`: the latter would put them one level too deep and the build would
+# fail with `couldn't read ...`, which is exactly how this was found.
+#
+# The list is not decoration. There are exactly three such paths in the tree
+# (grep `include_str!` in rust/crates, ignoring the generated web/dist ones) and
+# a fourth will fail the build the same way, so it belongs here.
+COPY internal/ ../internal/
+COPY themes/ ../themes/
 
 # Stamped rather than read from the repository: .git is not in the build context,
 # and an image should know what it is without carrying history.

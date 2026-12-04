@@ -211,6 +211,69 @@ for number, body in instructions:
         for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", body_without_comments)
     }
 
+# --- the files the Rust tree reaches for outside `rust/` ---------------------
+#
+# `include_str!` is resolved by the compiler, not by the builder, so a path that
+# leaves `rust/` is invisible to every `COPY` source check above: the COPY is
+# `rust/`, and the missing file is inside it as far as the Dockerfile can tell.
+# That is how the image build got all the way to compiling kite-index and then
+# died with `couldn't read crates/kite-index/src/../../../../internal/index/schema.sql`,
+# five minutes in, on a file that exists in every checkout.
+#
+# So resolve them here instead: for every `include_str!`/`include_bytes!` in
+# rust/crates, work out the path, and if it leaves the `rust/` subtree, require a
+# COPY line in the Dockerfile that lands it at the equivalent place (the number of
+# `..` decides where, and `rust/` becomes /src). Anything under web/dist is
+# skipped: that comes from the admin stage, with a COPY already named for it.
+if os.path.isdir("rust/crates"):
+    repo = os.path.abspath(".")
+    rust_root = os.path.join(repo, "rust")
+    for root, dirs, files in os.walk(os.path.join(repo, "rust", "crates")):
+        dirs[:] = [d for d in dirs if d != "target"]
+        for name in files:
+            if not name.endswith(".rs"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                source = open(path, encoding="utf-8").read()
+            except UnicodeDecodeError:
+                continue
+            for match in re.finditer(r'include_(?:str|bytes)!\("([^"]+)"\)', source):
+                rel = match.group(1)
+                target = os.path.normpath(os.path.join(root, rel))
+                if not os.path.exists(target):
+                    problems.append(
+                        f"{os.path.relpath(path, repo)} embeds a file that is not in "
+                        f"the tree: {rel}"
+                    )
+                    continue
+                if target.startswith(rust_root + os.sep) or ("web" + os.sep + "dist") in target:
+                    continue
+                # The target lives outside `rust/`. Because `rust/` becomes /src, a
+                # target one level below the repository root (e.g. `internal/...`)
+                # has to be placed one level above /src, i.e. as `../internal/`.
+                relative = os.path.relpath(target, repo)
+                top = relative.split(os.sep)[0]
+                # A top-level directory in the repository (`internal/`, `themes/`)
+                # has to sit beside /src, because that is where `rust/` used to be.
+                # One `../` per level that `rust/` itself was moved down, which is
+                # always one: /src is the repository root's `rust/`.
+                dest_dir = "../" + top + "/"
+                copied = any(
+                    body.split()
+                    and body.split()[0].upper() == "COPY"
+                    and len(body.split()) >= 3
+                    and body.split()[1].rstrip("/") == top
+                    and body.split()[-1].rstrip("/") + "/" == dest_dir
+                    for _, body in instructions
+                )
+                if not copied:
+                    problems.append(
+                        f"{os.path.relpath(path, repo)} embeds {relative}, which "
+                        f"`rust/` being /src puts at /{relative}. No COPY lands it "
+                        f"there. Add: COPY {top}/ {dest_dir}"
+                    )
+
 if problems:
     print("\nproblems:")
     for problem in problems:
