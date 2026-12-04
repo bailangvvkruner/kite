@@ -28,23 +28,13 @@ ARG NODE_VERSION=22.19.0
 ARG RUST_VERSION=1.90.0
 ARG GIT_VERSION=2.47.1
 
-# Where `apk` fetches from. Empty means the distribution's own CDN, which is what
-# a build on a fast network should use. It exists because the network this image
-# is built on is not fast: a build in CNB spent 977 seconds inside one `apk add`
-# and was killed for printing nothing for ten minutes, at package 15 of 51, on a
-# native node with no emulation involved. A mirror is a build setting, not a
-# property of the product, so nothing about the resulting image depends on it.
-# Where `apk` fetches from, as a space-separated list of candidates that is tried
-# in order, with the distribution's own CDN last because it is the only one known
-# to answer. Empty means only the distribution's own CDN, which is what a build
-# on a fast network should use.
-#
-# This exists because a build spent 977 seconds inside one `apk add` and was then
-# killed for printing nothing for ten minutes, at package 15 of 51, on a native
-# node with no emulation involved -- the CDN is simply slow from where that build
-# ran. A mirror is a build setting, not a property of the product, so nothing
-# about the resulting image depends on it.
-ARG ALPINE_MIRRORS=
+# Where `apk` fetches from. A build on a fast network can set it to empty and
+# get the distribution's own CDN; this one cannot, and the reason is measured:
+# a build spent 977 seconds inside a single `apk add` and was then killed for
+# printing nothing for ten minutes, at package 15 of 51, on a native node with
+# no emulation involved. A mirror is a build setting, not a property of the
+# product, so nothing about the resulting image depends on it.
+ARG APK_MIRROR=https://repo.huaweicloud.com/alpine
 
 # The same list for both Alpine stages. `apk update` decides: a candidate that
 # cannot serve its index is skipped and the next is tried, so a mirror that is
@@ -81,28 +71,29 @@ RUN pnpm build
 # the node rather than the one native to some other machine.
 FROM alpine:${ALPINE_VERSION} AS build
 ARG TARGETPLATFORM
-ARG ALPINE_MIRRORS
+ARG APK_MIRROR
 
-# Try each candidate in turn and keep the first whose index fetches. The branch
-# is read out of the repositories file apk already has rather than written down,
-# so a bumped ALPINE_VERSION does not need this edited too.
+# Point apk at a mirror that answers, then fetch the index.
+#
+# Two `sed` calls rather than one flag, because each is doing something
+# different and the second is the one that is easy to miss:
+#
+#   1. replace whatever host is in the file with the mirror, keeping the path
+#      (`https://dl-cdn.alpinelinux.org/alpine/v3.24/main` becomes the mirror's
+#      path for the same release, so it works whatever ALPINE_VERSION is);
+#   2. uncomment the community line. Alpine ships it commented out, and a
+#      package that lives in community -- `cmake` is not in main -- then reads
+#      as "no such package", which is a confusing way to say "the repository
+#      is not enabled";
+#
+# `apk update` is not silenced. A step that fails silently is what turned a
+# missing mirror into "no such package: build-base" with no line saying why.
+ARG APK_MIRROR=https://repo.huaweicloud.com/alpine
 RUN set -eu; \
-    branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
-    for mirror in $ALPINE_MIRRORS; do \
-        printf '%s/%s/main\n%s/%s/community\n' "$mirror" "$branch" "$mirror" "$branch" > /etc/apk/repositories; \
-        echo "trying $mirror ($branch)"; \
-        if apk update >/dev/null 2>&1; then \
-            echo "apk fetches from $mirror ($branch)"; \
-            cat /etc/apk/repositories; \
-            exit 0; \
-        fi; \
-        echo "$mirror did not answer; trying the next"; \
-    done; \
-    echo "no mirror answered, keeping the distribution's own repositories"; \
-    printf '%s/alpine/%s/main\n%s/alpine/%s/community\n' \
-        "https://dl-cdn.alpinelinux.org" "$branch" "https://dl-cdn.alpinelinux.org" "$branch" \
-        > /etc/apk/repositories; \
-    cat /etc/apk/repositories
+    sed -i "s#https\?://[^ ]*/alpine#$APK_MIRROR#g" /etc/apk/repositories; \
+    sed -i '/community/s/^#//' /etc/apk/repositories; \
+    cat /etc/apk/repositories; \
+    apk update
 
 # build-base is musl-gcc, make and the musl headers: exactly what zstd-sys and
 # turso_core need, since both compile C. cmake is for the crates that probe for
@@ -188,24 +179,12 @@ RUN set -eu; \
 # costs a wrong binary in half the published images.
 FROM alpine:${ALPINE_VERSION} AS gitsrc
 ARG GIT_VERSION
-ARG ALPINE_MIRRORS
+ARG APK_MIRROR
 
 RUN set -eu; \
-    branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
-    for mirror in $ALPINE_MIRRORS; do \
-        printf '%s/%s/main\n%s/%s/community\n' "$mirror" "$branch" "$mirror" "$branch" > /etc/apk/repositories; \
-        echo "trying $mirror ($branch)"; \
-        if apk update >/dev/null 2>&1; then \
-            echo "apk fetches from $mirror ($branch)"; \
-            exit 0; \
-        fi; \
-        echo "$mirror did not answer; trying the next"; \
-    done; \
-    echo "no mirror answered, keeping the distribution's own repositories"; \
-    printf '%s/alpine/%s/main\n%s/alpine/%s/community\n' \
-        "https://dl-cdn.alpinelinux.org" "$branch" "https://dl-cdn.alpinelinux.org" "$branch" \
-        > /etc/apk/repositories; \
-    cat /etc/apk/repositories
+    sed -i "s#https\?://[^ ]*/alpine#$APK_MIRROR#g" /etc/apk/repositories; \
+    sed -i '/community/s/^#//' /etc/apk/repositories; \
+    apk update
 # zlib-static, deliberately. git links zlib unconditionally (`EXTLIBS += -lz`,
 # and there is no NO_ZLIB), and `build-base` brings only the shared libz, so
 # `LDFLAGS=-static` cannot resolve it and the link fails with exit code 2 --
