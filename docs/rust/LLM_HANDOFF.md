@@ -8069,31 +8069,40 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     `web/dist/assets/*.js` 里到 9 次）。两个方向都验过：本机带 admin 的
     `kite.exe`（72,435,621 字节）命中、`kite-index.exe`（无 admin）不命中并 exit 1。
 
-251. **e2e 的 5 条失败里，有 4 条是“索引没有跟上磁盘”，而日志里的数字互相矛盾（S91）**：
-    `cnb-kas-1k9182076`（`a076147`）是镜像内第一次有 e2e 通过 —— **16 passed / 5 failed**，
-    2 个 worker、1.4 分钟。4 条失败的文案是 `the server never read the new content/posts/.../index.md`
-    （`site.ts:351` 的 10 秒 deadline），1 条是新建文章后 `GET /contents/{id}: 404`（`site.ts:321`）。
-    5 条里有 4 条**重试后通过**，只有 `watching.spec.ts:92` 两次都挂。
+251. **e2e 剩下的失败是“磁盘比索引新”，而本机复现不出来（S91/S92）**：
+    `cnb-kas-1k9182076`（`a076147`）镜像内 16 passed / 5 failed；`cnb-leo-1k91b8t7tj`（`733fc5e`，
+    `--workers=1`）**17 passed / 1 failed / 1 flaky**，2 条重试即过，只剩 `editor.spec.ts:16`。
 
-    已经读干净的代码事实：`GET /contents/{id}` 走 SQLite（`contents.rs::get` → `row_of` → `state.index`），
-    ETag 是 `row.revision`，而 `revision` 是**整个文件的 sha256**（`item.rs:130`），改一个字节就该变。
-    磁盘→索引进来的唯一通道是 `published::watch` → `keep` → `rebuild` → `site::reindex` →
-    `Writer::reconcile`；写路径另有一条 `api.rs:243` 的 `rebuild_and_wait()`（同一个 channel、同一个 builder）。
+    D379 的 `why()` 抓到了决定性证据（`watching.spec.ts:92` 的失败）：
+    ```
+    the server never read the new content/posts/garden-note-24/index.md
+      on disk: 228 bytes, mtime 1796415702267.3218, sha256 5bfe6315955fb1f7...3077cf
+      etag before: sha256:78893213642f3fc0b6c67a89cb8345fdbdb2c41c1fe89f16...4ee6c9
+      /contents/01M91BGGK26429RG255EHWJ3W: 200 etag sha256:78893213...4ee6c9 {...}
+    ```
+    **磁盘的 sha256 与 API 的 revision 不同** —— 写入落了盘，索引没跟上。这一句排除了一半假设，
+    正是 D379 想要的那种“一次构建就能定性”。
 
-    **矛盾在这里**：失败的 `kite.log` 附件里每轮都打印 `indexed 32 file(s), 0 removed, 0 problem(s)`，
-    而那个站点一共就是 32 个内容文件；`indexed` 是**本轮重写了几行**（`write.rs:187` 的 `stats.indexed += 1`），
-    不是总数。也就是说每轮 reindex 都把 32 个文件全重读了一遍（`needs_reread` 的 racy 分支：
-    `mtime_ns >= prev.indexed_at_ns - RACY_WINDOW_NS` 对刚写完的文件恒成立），revision 理应被刷新 ——
-    **可 ETag 就是不动的**。`rebuilt 46 file(s)` 也真的跑了（watcher 收到了事件）。
+    已排除的：`scan` 没有缓存（`fs::read` 每次真读）；`upsert` 先 delete 再 insert，`revision` 来自
+    `item.revision`（`write.rs:359`），而 `item.revision` 是整份文件的 sha256（`item.rs:130`）；
+    `paths::locator_for` 与 `scan` 同用 `kind.dir`；`serve` 的 `cwd` 与 `Site.root` 是同一个
+    `realpath`（`site.ts:218` 的 `cwd: this.root`）。
 
-    三个能自洽解释这个矛盾的候选，下一个构建的输出会直接排除其中两个：
-    （a）`create` 写的文件**不在 `scan` 走过的目录里**（`paths::locator_for` 用 `content/{kind.dir}/{key}`，
-    `scan` 也走 `content/{kind.dir}/`，两者同源，所以这需要 `kinds()` 在两条路径上给出不同的 `dir`）；
-    （b）`rebuild_and_wait()` 返回了 `false`（`REQUESTS` 为 `None`，或 `keep` 已退出），
-    于是 201 先回答、索引在 120ms 的 QUIET 之后才更新 —— 这与“404 只出现在没有重试的 `textOf` 上、”
-    而 10 秒 deadline 的那四条大多重试即过“吻合；”
-    （c）镜像里的 overlayfs 让 `rename` 覆盖后的 `mtime_ns` 与 `size` 都跟索引里记的一样，
-    但那会让 `indexed` 变成 0 而不是 32，与日志不符 —— 所以（c）基本可以排除。
+    **本机（Windows/NTFS + ReadDirectoryChangesW）复现不出来**：照 e2e 的做法（写 draft、rename 覆盖）
+    改一篇文章，日志立刻打出 `indexed 1 file(s), ..., of 1 scanned, 0 skipped`，`GET /contents/{id}`
+    的 ETag 跟着变；`POST /contents` 之后立刻按 id 取回也是 200。所以这条只在 Linux/inotify 上成立，
+    而本地没有那个环境（Docker 不可用）。
 
-    下一轮的第一件事不是改代码，而是读 `why()` 打出来的那几行：磁盘字节的 sha256、`GET` 的状态码与 ETag、
-    服务器日志末尾。D379 就是为了让这一次构建能自己回答这个问题。
+    本轮做的三件事，都是让下一轮能闭合而不是再猜：
+    （1）`site.rs::say()` 现在打印 `of {scanned} scanned, {skipped} skipped`。原来只有
+    `indexed 32 file(s), 0 removed, 0 problem(s)`，而 `scanned`/`skipped` 是能区分“扫了 33 跳了 1”
+    与“只扫到 32”的唯一两个数——前者是 skip 判错，后者是 scan 没看见，两个不同 crate 的不同 bug。
+    `stats.scanned` 在 skip 之前自增（`write.rs:144`），所以它一定会覆盖那个文件。
+    （2）`published::watch()` 的 `event.paths.iter().all(|p| p.is_dir())` 改成
+    `!event.paths.is_empty() && ...`。`all` 对空数组返回 true，于是“不点名任何路径的事件”
+    （inotify 的 `IN_IGNORED`/`Q_OVERFLOW` 这类）被当成“只有目录变了”丢掉——注释写的是只丢纯目录事件，
+    代码丢的比那多。丢掉的正是“有事发生但说不出是什么”的那种通知。
+    （3）`--workers=1`（D380）：通过数 16 → 17，失败 5 → 1。
+
+    **下一个构建要读的**：`of N scanned` 里的 N。若是 33 且 `skipped 1`，去看 `needs_reread`
+    为什么在 overlayfs 上判错；若还是 32，说明 `scan` 真的没走到那个目录（去看 `kinds()` 给的 `dir`）。

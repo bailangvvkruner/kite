@@ -189,7 +189,16 @@ pub fn watch(
         //
         // A folder that was deleted is not a folder that is there, so a removal
         // is never dropped by this.
-        if event.paths.iter().all(|path| path.is_dir()) {
+        //
+        // The emptiness is what this has to be careful about: `all` is true of
+        // no paths at all, so the plain ``is_dir`` test also swallowed every
+        // notification that named nothing -- and an inotify queue overflow, or
+        // any of the events the backend raises without a path, is exactly the
+        // notification that says something happened and cannot say what. A
+        // rebuild that is one keystroke behind is invisible; a rebuild that is
+        // never asked for looks like the disk and the index disagreeing, which
+        // is what a post edited in place then reported at its old revision is.
+        if !event.paths.is_empty() && event.paths.iter().all(|path| path.is_dir()) {
             return;
         }
         // Dropping a send means the rebuild loop is gone, which is what

@@ -6450,3 +6450,103 @@ CNB 的 runner 是 `cpus: 4`（`.cnb.yml:61-62`），S73 在有 20 核的桌面�
   在这个理解下 `32` 不变就等于“新文件没被扫到”，那会引向完全错误的结论
   （去查 `scan` 和 `kind.dir`）。它实际是“本轮重写了 32 行”，含义反过来的。
 
+## S92（2026-12-05）：诊断比假设便宜，而本机绿不是判据
+
+### 上一轮那一次构建说了什么
+
+`cnb-leo-1k91b8t7tj`（`733fc5e`，8 分 42 秒）。三件事一起变了，结果是：
+
+```
+127.6  1 flaky
+127.6  [chromium] > e2e/editor.spec.ts:16:1 > a new post is saved to a file of its own
+127.6  17 passed (2.1m)
+```
+
+**16 passed / 5 failed → 17 passed / 1 failed / 1 flaky。** `--workers=1` 这一条就吃掉了
+四条里的三条（S73 在桌面上量过的同一个数，四核 runner 就是那台"忙的机器"）。
+
+剩下的 `editor.spec.ts:16` 是**新建之后按 id 取回 404**，与前四条不是同一个 bug。
+
+### `why()` 抓到了什么
+
+`watching.spec.ts:92` 的失败信息现在是这样（D379 的产出，一次构建就拿到）：
+
+```
+Error: the server never read the new content/posts/garden-note-24/index.md
+  on disk: 228 bytes, mtime 1796415702267.3218, sha256 5bfe6315955fb1f7...3077cf
+  etag before: sha256:78893213642f3fc0b6c67a89cb8345fdbdb2c41c1fe89f16...4ee6c9
+  /contents/01M91BGGK26429RG255EHWJ3W: 200 etag sha256:78893213...4ee6c9 {...}
+server log:
+  indexed 32 file(s), 0 removed, 0 problem(s)
+  rebuilt 46 file(s) in 5ms
+  ...
+```
+
+**磁盘的 sha256 与 API 的 revision 是两个不同的值。** 这一句同时排除了"写入没落盘"
+和"API 答错路由"，把范围压到"索引没跟上"。上一轮我在这三个候选之间只能猜。
+
+顺便看清了 `rebuilt 46 file(s)` 是真的：watcher 收到了事件，build 也跑了。
+
+### 本机复现不出来，而这本身是一条信息
+
+用本机 `cargo build` 出来的二进制，照 e2e 的做法建站点（`kite init` + 一篇手写 post）、
+起 `serve --write --watch=true`、写 draft 再 `Move-Item -Force` 覆盖，然后：
+
+```
+  indexed 1 file(s), 0 removed, 0 problem(s), of 1 scanned, 0 skipped
+  indexed 1 file(s), 0 removed, 0 problem(s), of 1 scanned, 0 skipped   <- 改完
+$rebuilt 9 file(s) in 121.7ms
+```
+
+`GET /contents/{id}` 的 ETag 跟着变，`title` 变成 `Garden note twenty-four`；
+`POST /contents` 之后**立刻**按 id 取回也是 200。**本机全绿。**
+
+Windows 的 `ReadDirectoryChangesW` 与 Linux 的 inotify 不是同一个后端，NTFS 与
+overlayfs 不是同一个文件系统语义。**本地绿不能证明镜像里会绿** —— 这是铁律 #263
+的又一次，只是这次方向反过来：不是"本地绿所以没问题"，而是"本地绿所以这条线索到此为止"。
+
+### 改动
+
+1. **`site.rs::say()` 打印 `scanned` 与 `skipped`。**
+   原来的行是 `indexed 32 file(s), 0 removed, 0 problem(s)`。我上一轮把它读成
+   "索引里有 32 条"，于是推出了"新文件没被扫到"。实际 `indexed` 是**本轮重写了几行**。
+   而能区分两种事实的正是另外两个数：`scanned 33, skipped 1` 是 skip 判错，
+   `scanned 32` 是 scan 没看见——两个不同 crate 的不同 bug。
+   `write.rs:144` 在 skip 判断**之前**自增 `scanned`，所以它一定会覆盖到那个文件。
+   本机实测新格式：`of 1 scanned, 0 skipped`。
+
+2. **`published::watch()` 的空路径 bug。**
+   ```rust
+   if event.paths.iter().all(|path| path.is_dir()) { return; }
+   ```
+   `all` 对空数组返回 `true`。注释写的是"只丢纯目录事件"，代码实际丢的是
+   "纯目录事件**以及所有不点名路径的事件**"。inotify 的 `IN_IGNORED`、队列溢出
+   这类事件恰好不点名路径——而它们说的正是"有事发生，但我说不出是什么"。
+   改成 `!event.paths.is_empty() && ...`。
+
+3. **`--workers=1`**（上一提交的 D380），效果已由这次构建证实。
+
+### 本地真验了什么
+
+- `cargo check -p kite-cli` → exit 0（14.81s）。
+- `cargo test -p kite-index` → **29 passed, 0 failed**。
+- `cargo test -p kite-cli` → **406 + 3 passed, 0 failed**。
+- `cargo fmt --check` → exit 0；`cargo clippy -p kite-cli -p kite-index --all-targets` → exit 0，零警告。
+- 新日志格式由真二进制跑出来，不是读代码推的。
+- 那两条 Rust 路径（改文件 → 索引跟上；POST → 立刻 GET 200）本机各跑通一次。
+
+### 这一轮学到的
+
+- **"本机复现不出来"要当成结论写下来，不能当成"还没找到"。** 上一轮我在三个候选之间
+  打转，是因为我没有一个能分辨它们的观察。这一轮先加观察、再看结果，一次就压到一个。
+  先造观察比先猜代码便宜：一个 `println!` 换掉了一整轮假设。
+- **一个数字的含义要读到它的赋值处才算读懂。** `indexed 32` 我读错了一次，
+  代价是整整一轮在 `scan` 和 `kind.dir` 上找 bug，而那两处都是对的。
+  正确的做法是去 `write.rs` 看 `stats.indexed += 1` 写在哪一行、在什么条件里。
+- **`all()` 对空集为真，是 Rust 迭代器最常见的语义陷阱之一。** 凡是 `all`/`any`
+  用在"筛选要不要丢弃"的地方，都要先问一句：空集应该走哪条路？这里空集的意思是
+  "不知道发生了什么"，丢弃它就是把通知吞掉。
+- **`WriteAllLines` 会写 CRLF。** 这个仓库的 `LLM_HANDOFF.md` 是 LF、`RETRO.md` 是 CRLF，
+  用 PowerShell 批量改行会把整个文件的重行符换掉，diff 变成全文件重写。
+  验证方式是数一遍 `CRLF` 与 `bare LF`，而不是相信 `git diff --stat` 的行数。
+

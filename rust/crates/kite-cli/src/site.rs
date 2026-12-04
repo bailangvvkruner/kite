@@ -89,11 +89,20 @@ impl Report {
         if self.stats.indexed == 0 && self.stats.removed == 0 && self.problems.is_empty() {
             return;
         }
+        // `scanned` and `skipped` are printed with the two numbers that were
+        // there before, because "indexed 32" on its own is ambiguous in the
+        // one case that matters: a pass that walked 33 files and wrote 32 of
+        // them says the same thing as a pass that walked 32. A file the tree
+        // holds and the index does not is either a scan that missed it or a
+        // skip that should not have happened, and those are different bugs in
+        // different crates -- so the line has to say which.
         println!(
-            "  indexed {} file(s), {} removed, {} problem(s)",
+            "  indexed {} file(s), {} removed, {} problem(s), of {} scanned, {} skipped",
             self.stats.indexed,
             self.stats.removed,
-            self.problems.len()
+            self.problems.len(),
+            self.stats.scanned,
+            self.stats.skipped
         );
         for problem in &self.problems {
             eprintln!("  {}: {}", problem.path, problem.reason);
