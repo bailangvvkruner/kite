@@ -1,0 +1,114 @@
+# CNB builds the image, because GitHub Actions does not run on this repository.
+# It is a fork of kite-plus/kite, and GitHub's own page on the Actions tab says
+# "Workflows are not currently being run on this fork due to the scale of
+# GitHub Actions usage." Push after push here produced no run at all; the last
+# one that ran was 51e3c40, and 5de5fb7 after it was never picked up.
+#
+# The Dockerfile is the same one the GitHub workflows use, unchanged: one
+# Dockerfile, one image, Rust only (D351). What differs is where it runs, and
+# where the result goes: CNB's own registry, because ghcr.io needs a token this
+# repository does not have and cannot be pushed to from here.
+#
+# The first stage was measured, not guessed, on a real daemon (Docker 29.9.2,
+# buildx v0.38.1): `docker buildx build --call=check` exits 1 on exactly the
+# mistake that cost this project two fifteen-minute builds -- a `RUN ... |`
+# that lost its trailing backslash, so the next line reads as an instruction:
+#
+#     ERROR: dockerfile parse error on line 3: unknown instruction: sh
+#
+# and exits 0 on a Dockerfile that only draws lint warnings, so the gate is
+# about whether the file parses. It does not catch a `RUN` whose shell command
+# is wrong -- `curl ... | sh` on a line of its own parses as a valid Dockerfile
+# and only fails when `sh` runs it. This gate catches the parse error, which is
+# the one that fails before a single layer is built.
+
+.preamble: &image
+  runner:
+    cpus: 16
+  services:
+    - name: docker
+      options:
+        rootlessBuildkitd:
+          enabled: true
+  env:
+    BUILDKIT_PROGRESS: plain
+  stages:
+    - name: the Dockerfile parses
+      script: |
+        set -eu
+        docker buildx build --call=check .
+        echo "the Dockerfile parses"
+
+    - name: build
+      script: |
+        set -eu
+        # The stamps are the ones the Makefile passes through ldflags, so an
+        # image says which commit it came from. VERSION is `git describe`,
+        # which is what the Makefile means by VERSION (Makefile:3).
+        VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+        COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
+        DATE="$(git log -1 --format=%cI 2>/dev/null || echo unknown)"
+        echo "VERSION=$VERSION COMMIT=$COMMIT DATE=$DATE"
+
+        if [ "${PUBLISH}" = "1" ]; then
+          # Two architectures from one x86 host. The Dockerfile is written for
+          # that: no stage is `--platform=$BUILDPLATFORM`, so the compiler runs
+          # on the target architecture (D352). The arm64 half goes through the
+          # buildx emulation handler, which is why this is the slow stage.
+          OUT="--platform linux/amd64,linux/arm64 --push"
+          NAMES="-t ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+          NAMES="${NAMES} -t ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:git-${COMMIT}"
+        else
+          # One architecture, loaded, so that it can be run here: a build that
+          # cannot be started has not been tested.
+          OUT="--platform linux/amd64 --load"
+          NAMES="-t kite-smoke"
+        fi
+
+        docker buildx build \
+          --progress=plain \
+          --build-arg VERSION="$VERSION" \
+          --build-arg COMMIT="$COMMIT" \
+          --build-arg DATE="$DATE" \
+          ${NAMES} ${OUT} .
+
+    - name: smoke-test
+      script: |
+        set -eu
+        if [ "${PUBLISH}" = "1" ]; then
+          # Nothing is loaded when the result is pushed, so the image is asked
+          # from the registry it just went to: a push of something that will
+          # not start is a push that has not been tested.
+          IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+        else
+          IMAGE="kite-smoke"
+        fi
+        docker run --rm "${IMAGE}" version
+        docker run --rm "${IMAGE}" git --version
+
+    - name: say what happened
+      allowFailure: true
+      script: |
+        if [ "${PUBLISH}" = "1" ]; then
+          echo "pushed ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE} for linux/amd64 and linux/arm64"
+        else
+          echo "built and smoke-tested ${CNB_BRANCH} at ${CNB_COMMIT_SHORT}; nothing pushed"
+        fi
+
+$:
+  push:
+    - <<: *image
+      name: image
+      # `$` is CNB's fallback: every branch that no other key names. A branch
+      # pushed without a pipeline of its own therefore publishes, which is how
+      # this repository's branch became the one that publishes -- it was the
+      # first branch here, so it is the default one, and a key naming it would
+      # have had to know its own name before the branch existed.
+      env:
+        BUILDKIT_PROGRESS: plain
+        PUBLISH: "1"
+
+# A working branch builds and smoke-tests, and pushes nothing: it must not be
+# able to overwrite what the fallback publishes (D353). A named glob is matched
+# before the `$` fallback, so this branch never reaches the key above.
+"cnb-*":
