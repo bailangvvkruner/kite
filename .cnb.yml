@@ -95,20 +95,26 @@
           echo "built and smoke-tested ${CNB_BRANCH} at ${CNB_COMMIT_SHORT}; nothing pushed"
         fi
 
+# `$` is CNB's fallback: every branch that no other key names. A branch pushed
+# without a pipeline of its own therefore publishes -- which is how this
+# repository's branch became the one that publishes. It was the first branch
+# here, so it is the default one, and a key naming it would have had to know its
+# own name before the branch existed.
 $:
   push:
     - <<: *image
       name: image
-      # `$` is CNB's fallback: every branch that no other key names. A branch
-      # pushed without a pipeline of its own therefore publishes, which is how
-      # this repository's branch became the one that publishes -- it was the
-      # first branch here, so it is the default one, and a key naming it would
-      # have had to know its own name before the branch existed.
       env:
         BUILDKIT_PROGRESS: plain
         PUBLISH: "1"
 
 # A working branch builds and smoke-tests, and pushes nothing: it must not be
 # able to overwrite what the fallback publishes (D353). A named glob is matched
-# before the `$` fallback, so this branch never reaches the key above.
+# before the `$` fallback, so these branches never reach the key above.
 "cnb-*":
+  push:
+    - <<: *image
+      name: image (built, not pushed)
+      env:
+        BUILDKIT_PROGRESS: plain
+        PUBLISH: "0"
