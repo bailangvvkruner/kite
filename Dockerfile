@@ -34,11 +34,23 @@ ARG GIT_VERSION=2.47.1
 # and was killed for printing nothing for ten minutes, at package 15 of 51, on a
 # native node with no emulation involved. A mirror is a build setting, not a
 # property of the product, so nothing about the resulting image depends on it.
-ARG ALPINE_MIRROR=
+# Where `apk` fetches from, as a space-separated list of candidates that is tried
+# in order, with the distribution's own CDN last because it is the only one known
+# to answer. Empty means only the distribution's own CDN, which is what a build
+# on a fast network should use.
+#
+# This exists because a build spent 977 seconds inside one `apk add` and was then
+# killed for printing nothing for ten minutes, at package 15 of 51, on a native
+# node with no emulation involved -- the CDN is simply slow from where that build
+# ran. A mirror is a build setting, not a property of the product, so nothing
+# about the resulting image depends on it.
+ARG ALPINE_MIRRORS=
 
-# apkSources points `apk` at $ALPINE_MIRROR when one is given, and leaves the
-# distribution's own list alone when none is. Both Alpine stages need it, and
-# neither can use a RUN helper, so it is repeated in each.
+# The same list for both Alpine stages. `apk update` decides: a candidate that
+# cannot serve its index is skipped and the next is tried, so a mirror that is
+# unreachable from one network does not turn into "no such package: build-base"
+# on another. The distribution's own repositories are the fallback and are never
+# removed.
 
 # The admin is compiled into the binary, so it has to exist first. Its own stage
 # keeps Node out of the other two. It is the same bytes for every platform, so
@@ -69,18 +81,28 @@ RUN pnpm build
 # the node rather than the one native to some other machine.
 FROM alpine:${ALPINE_VERSION} AS build
 ARG TARGETPLATFORM
-ARG ALPINE_MIRROR
+ARG ALPINE_MIRRORS
 
-# A mirror, if one was given, before anything is fetched. The repositories file
-# names a distribution release this image does not know, so it is rewritten from
-# the one apk already has rather than guessed: the branch is read out of it.
-RUN if [ -n "$ALPINE_MIRROR" ]; then \
-        branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
-        printf '%s/%s/main\n%s/%s/community\n' "$ALPINE_MIRROR" "$branch" "$ALPINE_MIRROR" "$branch" \
-            > /etc/apk/repositories; \
-        echo "apk now fetches from $ALPINE_MIRROR ($branch)"; \
-        cat /etc/apk/repositories; \
-    fi
+# Try each candidate in turn and keep the first whose index fetches. The branch
+# is read out of the repositories file apk already has rather than written down,
+# so a bumped ALPINE_VERSION does not need this edited too.
+RUN set -eu; \
+    branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
+    for mirror in $ALPINE_MIRRORS; do \
+        printf '%s/%s/main\n%s/%s/community\n' "$mirror" "$branch" "$mirror" "$branch" > /etc/apk/repositories; \
+        echo "trying $mirror ($branch)"; \
+        if apk update >/dev/null 2>&1; then \
+            echo "apk fetches from $mirror ($branch)"; \
+            cat /etc/apk/repositories; \
+            exit 0; \
+        fi; \
+        echo "$mirror did not answer; trying the next"; \
+    done; \
+    echo "no mirror answered, keeping the distribution's own repositories"; \
+    printf '%s/alpine/%s/main\n%s/alpine/%s/community\n' \
+        "https://dl-cdn.alpinelinux.org" "$branch" "https://dl-cdn.alpinelinux.org" "$branch" \
+        > /etc/apk/repositories; \
+    cat /etc/apk/repositories
 
 # build-base is musl-gcc, make and the musl headers: exactly what zstd-sys and
 # turso_core need, since both compile C. cmake is for the crates that probe for
@@ -166,13 +188,24 @@ RUN set -eu; \
 # costs a wrong binary in half the published images.
 FROM alpine:${ALPINE_VERSION} AS gitsrc
 ARG GIT_VERSION
-ARG ALPINE_MIRROR
+ARG ALPINE_MIRRORS
 
-RUN if [ -n "$ALPINE_MIRROR" ]; then \
-        branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
-        printf '%s/%s/main\n%s/%s/community\n' "$ALPINE_MIRROR" "$branch" "$ALPINE_MIRROR" "$branch" \
-            > /etc/apk/repositories; \
-    fi
+RUN set -eu; \
+    branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
+    for mirror in $ALPINE_MIRRORS; do \
+        printf '%s/%s/main\n%s/%s/community\n' "$mirror" "$branch" "$mirror" "$branch" > /etc/apk/repositories; \
+        echo "trying $mirror ($branch)"; \
+        if apk update >/dev/null 2>&1; then \
+            echo "apk fetches from $mirror ($branch)"; \
+            exit 0; \
+        fi; \
+        echo "$mirror did not answer; trying the next"; \
+    done; \
+    echo "no mirror answered, keeping the distribution's own repositories"; \
+    printf '%s/alpine/%s/main\n%s/alpine/%s/community\n' \
+        "https://dl-cdn.alpinelinux.org" "$branch" "https://dl-cdn.alpinelinux.org" "$branch" \
+        > /etc/apk/repositories; \
+    cat /etc/apk/repositories
 # zlib-static, deliberately. git links zlib unconditionally (`EXTLIBS += -lz`,
 # and there is no NO_ZLIB), and `build-base` brings only the shared libz, so
 # `LDFLAGS=-static` cannot resolve it and the link fails with exit code 2 --

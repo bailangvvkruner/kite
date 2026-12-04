@@ -49,7 +49,7 @@
     BUILDKIT_PROGRESS: plain
     # Where the runner is, and what `apk` has to reach. Overridable so that the
     # same file works from a place where the CDN is fast.
-    ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
+    ALPINE_MIRRORS: "https://mirrors.aliyun.com/alpine https://mirrors.cloud.tencent.com/alpine https://mirrors.ustc.edu.cn/alpine"
   stages:
     - name: the Dockerfile parses
       script: |
@@ -70,6 +70,20 @@
         # No --platform fan-out: the node is the target, so nothing is emulated
         # and the compiler that runs is the one that is native here.
 
+        # A heartbeat, because this platform kills a stage that has printed
+        # nothing for ten minutes -- which is what ended a build at 22m56s with
+        # "任务超过[10m0s]没有输出而被强制关闭", while `apk add` was working
+        # perfectly well and simply not talking. `--progress=plain` only shows
+        # a step when it starts and when it ends, so a slow layer is silent.
+        #
+        # Started before the build and killed when the script exits, so it
+        # cannot outlive the stage that owns it.
+        (
+          while :; do sleep 60; echo "still building ${PLATFORM} at $(date -u +%H:%M:%S)"; done
+        ) &
+        HEARTBEAT=$!
+        trap 'kill "$HEARTBEAT" 2>/dev/null || true' EXIT INT TERM
+
         VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
         COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
         DATE="$(git log -1 --format=%cI 2>/dev/null || echo unknown)"
@@ -84,7 +98,7 @@
             --build-arg VERSION="$VERSION" \
             --build-arg COMMIT="$COMMIT" \
             --build-arg DATE="$DATE" \
-            --build-arg ALPINE_MIRROR="$ALPINE_MIRROR" \
+            --build-arg ALPINE_MIRRORS="$ALPINE_MIRRORS" \
             --platform "$PLATFORM" \
             --load \
             -t kite-smoke .
@@ -103,7 +117,7 @@
           --build-arg VERSION="$VERSION" \
           --build-arg COMMIT="$COMMIT" \
           --build-arg DATE="$DATE" \
-          --build-arg ALPINE_MIRROR="$ALPINE_MIRROR" \
+          --build-arg ALPINE_MIRRORS="$ALPINE_MIRRORS" \
           --platform "$PLATFORM" \
           --push \
           -t "$TAG" .
@@ -208,7 +222,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
+        ALPINE_MIRRORS: "https://mirrors.aliyun.com/alpine https://mirrors.cloud.tencent.com/alpine https://mirrors.ustc.edu.cn/alpine"
         PUBLISH: "1"
 
     - <<: *oneArch
@@ -218,7 +232,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
+        ALPINE_MIRRORS: "https://mirrors.aliyun.com/alpine https://mirrors.cloud.tencent.com/alpine https://mirrors.ustc.edu.cn/alpine"
         PUBLISH: "1"
 
 # A working branch builds and smoke-tests on both architectures, and publishes
@@ -233,7 +247,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
+        ALPINE_MIRRORS: "https://mirrors.aliyun.com/alpine https://mirrors.cloud.tencent.com/alpine https://mirrors.ustc.edu.cn/alpine"
         PUBLISH: "0"
 
     - <<: *oneArch
@@ -243,5 +257,5 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
-        ALPINE_MIRROR: https://mirrors.aliyun.com/alpine
+        ALPINE_MIRRORS: "https://mirrors.aliyun.com/alpine https://mirrors.cloud.tencent.com/alpine https://mirrors.ustc.edu.cn/alpine"
         PUBLISH: "0"
