@@ -28,6 +28,10 @@ func TestTheRustServerServesTheFeedAndTheSitemapAsTheGoSideDoes(t *testing.T) {
 	// whatever the theme left there, so a server has to answer with the feed.
 	writeFile(t, root, "static/rss.xml", "<rss>stale</rss>\n")
 
+	// A feed names the build that wrote it, and the Go side is told which build
+	// that is before its site is opened: the generator is read once, when the
+	// site opens.
+	alignTheBuilds(t)
 	handler := newServer(t, root, serve.Options{}).Handler()
 	origin := origin(t, rustImpl(t, root))
 
@@ -75,6 +79,10 @@ func TestTheRustServerServesTheFeedAndTheSitemapAsTheGoSideDoes(t *testing.T) {
 // there.
 func TestTheRustServerServesTheFeedUnderTheSitesPath(t *testing.T) {
 	root := newProjectAt(t, 3, "https://example.github.io/blog/")
+	// A feed names the build that wrote it, and the Go side is told which build
+	// that is before its site is opened: the generator is read once, when the
+	// site opens.
+	alignTheBuilds(t)
 	handler := newServer(t, root, serve.Options{}).Handler()
 	origin := origin(t, rustImpl(t, root))
 
@@ -92,6 +100,10 @@ func TestTheRustServerHasNoFeedWhenTheProjectDoesNot(t *testing.T) {
 	root := newProject(t, 1)
 	writeFile(t, root, "kite.yaml", strings.Replace(config, "  pageSize: 3\n",
 		"  pageSize: 3\n  feed: false\n  sitemap: false\n", 1))
+	// A feed names the build that wrote it, and the Go side is told which build
+	// that is before its site is opened: the generator is read once, when the
+	// site opens.
+	alignTheBuilds(t)
 	handler := newServer(t, root, serve.Options{}).Handler()
 	origin := origin(t, rustImpl(t, root))
 

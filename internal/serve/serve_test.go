@@ -298,6 +298,13 @@ func statusFor(rel string) int {
 
 func newServer(t *testing.T, root string, opts serve.Options) *serve.Server {
 	t.Helper()
+	// The Go side credits the build with whatever version it was compiled with,
+	// which for a test binary is "dev"; the child it is compared against was
+	// stamped by `make rust-build`. The site reads that value once, when it
+	// opens, so it has to be set before -- and setting it here is what makes
+	// every comparison of a page, a feed or `/site` compare two servers rather
+	// than two versions.
+	alignTheBuilds(t)
 	s := openSite(t, root)
 	// The server freezes its own clock per reload; pinning it here is what
 	// lets the comparison be about rendering rather than about time.

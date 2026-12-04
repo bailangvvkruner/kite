@@ -95,8 +95,50 @@ func pinPair(t *testing.T, writable bool, downloadURL string) *pair {
 	return p
 }
 
+// alignTheBuilds tells this process which release the Rust binary is, before
+// either server opens a site.
+//
+// Both implementations credit the build that wrote a page: `<meta
+// name=generator>`, the feed's `<generator>`, and the API's own version. The
+// Rust binary was stamped by `make rust-build` with `git describe`; this
+// process was compiled with whatever `make build` passed, which for a `go test`
+// run is the default `dev`, and `buildinfo.Generator()` answers "Kite" for it.
+// So without this every page and every feed differs, for a reason that has
+// nothing to do with either server being wrong.
+//
+// It has to happen before a site is opened, not after: the generator is read
+// once, in site.Options, and a build started before that keeps the old value.
+// `theSameBuild` cannot do this job -- the handler it asks has already built
+// its site.
+func alignTheBuilds(t *testing.T) {
+	t.Helper()
+	bin := os.Getenv("KITE_RUST_BIN")
+	if bin == "" {
+		return
+	}
+	out, err := exec.Command(bin, "version").Output()
+	if err != nil {
+		// A binary that cannot say what it is will fail the tests that name
+		// a version anyway; the ones that do not are unaffected.
+		return
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 2 {
+		return
+	}
+	was := buildinfo.Version
+	// <generator> drops the leading v, so the value the Go side is given is
+	// the one the Rust side prints after its own: `kite v0.1.12-115-g51e3c40`
+	// against `Kite 0.1.12-115-g51e3c40`.
+	buildinfo.Version = fields[1]
+	t.Cleanup(func() { buildinfo.Version = was })
+}
+
 // theSameBuild asks the Rust side which build it is and tells the Go side, so
-// that an answer naming the version names one version on both sides.
+// that an answer naming the version names one version on both sides. Only for
+// answers read while they are being given -- the API's own version. A page or a
+// feed was rendered by a build that started earlier, so for those the value has
+// to be set before the site is opened: see [alignTheBuilds].
 func theSameBuild(t *testing.T, p *pair) {
 	t.Helper()
 	answer := call(t, p.fromRust, http.MethodGet, "/api/v1/site", nil)
