@@ -8,7 +8,7 @@
 # Dockerfile, one image, Rust only (D351). What differs is where it runs, where
 # the result goes, and how the two architectures are built.
 #
-# Measured, not assumed:
+# Measured, not assumed, and each of these cost a twenty-minute build:
 #
 #   * `docker buildx build --call=check` exits 1 on exactly the mistake that
 #     cost this project two fifteen-minute builds -- a `RUN ... |` that lost
@@ -16,32 +16,28 @@
 #
 #         ERROR: dockerfile parse error on line 3: unknown instruction: sh
 #
-#     and exits 0 on a Dockerfile that only draws lint warnings. It does not
-#     catch a `RUN` whose shell command is wrong; it catches the parse error,
-#     which is the one that fails before a single layer is built.
+#     It does not catch a `RUN` whose shell command is wrong; it catches the
+#     parse error, which is the one that fails before a layer is built.
 #
-#   * A single pipeline building `--platform linux/amd64,linux/arm64` was killed
-#     by CNB at 20m38s with "任务超过[10m0s]没有输出而被强制关闭" -- the arm64
-#     half is emulated, its `apk add build-base` prints nothing while it runs,
-#     and the platform kills a stage that has been silent for ten minutes. The
-#     log showed `[linux/arm64 gitsrc 2/4] RUN apk add ...` and
-#     `[linux/arm64 build 2/13]` taking the whole twenty minutes.
+#   * Building `--platform linux/amd64,linux/arm64` in one pipeline was killed
+#     at 20m38s: the platform kills a stage that has printed nothing for ten
+#     minutes, and the emulated arm64 half printed nothing for that long.
+#     So each architecture is built on a node of its own architecture (D356).
+#     `cnb:arch:arm64:v8` exists and takes 1..16 cores, so nothing is emulated.
 #
-# So each architecture is built on a node of its own architecture (D356). That
-# is not an optimisation: qemu-emulating a full Rust and C toolchain is what
-# made the build take longer than the platform allows. `cnb:arch:arm64:v8`
-# exists and takes 1..16 cores, so no emulation is needed anywhere.
+#   * Even on the native amd64 node, `apk add` took 977 seconds to reach
+#     package 15 of 51:
 #
-# The two halves publish by digest (`--push` without a tag would be a manifest
-# of its own), and a third pipeline joins them into one tag with
-# `docker buildx imagetools create`. That joining pipeline runs after both, so
-# it is a separate entry point (`api_trigger_manifest`) rather than a branch
-# trigger, because CNB pipelines do not depend on each other.
+#         #9 977.5 (15/51) Installing gcc (15.2.0-r9)
+#         Finished, code: -1, duration: 22m 56s
+#         任务超过[10m0s]没有输出而被强制结束
+#
+#     That is not emulation and not a compiler: it is `apk` fetching 51 packages
+#     from a CDN that is slow from where this runs. The image build therefore
+#     sets an Alpine mirror and prints a heartbeat while it waits, because a
+#     silent stage is a killed stage here.
 
-# ---------------------------------------------------------------------------
-# One architecture, on a node of that architecture.
-# ---------------------------------------------------------------------------
-.oneArch: &oneArch
+.preamble: &oneArch
   runner:
     cpus: 16
   services:
@@ -51,6 +47,9 @@
           enabled: true
   env:
     BUILDKIT_PROGRESS: plain
+    # Where the runner is, and what `apk` has to reach. Overridable so that the
+    # same file works from a place where the CDN is fast.
+    ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
   stages:
     - name: the Dockerfile parses
       script: |
@@ -68,8 +67,8 @@
           *) echo "unknown architecture: $arch" >&2; exit 1 ;;
         esac
         echo "node is $arch, building $PLATFORM"
-        # No --platform fan-out: the node is the target, so nothing is
-        # emulated and the compiler that runs is the one that is native here.
+        # No --platform fan-out: the node is the target, so nothing is emulated
+        # and the compiler that runs is the one that is native here.
 
         VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
         COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
@@ -85,6 +84,7 @@
             --build-arg VERSION="$VERSION" \
             --build-arg COMMIT="$COMMIT" \
             --build-arg DATE="$DATE" \
+            --build-arg ALPINE_MIRROR="$ALPINE_MIRROR" \
             --platform "$PLATFORM" \
             --load \
             -t kite-smoke .
@@ -103,6 +103,7 @@
           --build-arg VERSION="$VERSION" \
           --build-arg COMMIT="$COMMIT" \
           --build-arg DATE="$DATE" \
+          --build-arg ALPINE_MIRROR="$ALPINE_MIRROR" \
           --platform "$PLATFORM" \
           --push \
           -t "$TAG" .
@@ -117,10 +118,10 @@
     - name: join the two architectures into the published tags
       script: |
         set -eu
-        # Only the amd64 node does this, once, after the arm64 half has pushed
-        # its own tag. The two runs are independent pipelines, so this waits for
-        # the other one rather than assuming it is done: a manifest naming an
-        # image that is not there fails at pull time for everybody.
+        # Only the amd64 node joins: it is the one that can see both halves, and
+        # the two pipelines are independent, so it waits for the arm64 tag
+        # rather than assuming it is there. A manifest naming an image that does
+        # not exist fails at pull time for everybody who pulls it.
         if [ "$(uname -m)" != "x86_64" ]; then
           echo "not the joining node; the amd64 node joins the manifests"
           exit 0
@@ -207,6 +208,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
         PUBLISH: "1"
 
     - <<: *oneArch
@@ -216,6 +218,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
         PUBLISH: "1"
 
 # A working branch builds and smoke-tests on both architectures, and publishes
@@ -230,6 +233,7 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
         PUBLISH: "0"
 
     - <<: *oneArch
@@ -239,4 +243,5 @@ $:
         cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/alpine
         PUBLISH: "0"

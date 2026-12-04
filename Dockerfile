@@ -28,6 +28,18 @@ ARG NODE_VERSION=22.19.0
 ARG RUST_VERSION=1.90.0
 ARG GIT_VERSION=2.47.1
 
+# Where `apk` fetches from. Empty means the distribution's own CDN, which is what
+# a build on a fast network should use. It exists because the network this image
+# is built on is not fast: a build in CNB spent 977 seconds inside one `apk add`
+# and was killed for printing nothing for ten minutes, at package 15 of 51, on a
+# native node with no emulation involved. A mirror is a build setting, not a
+# property of the product, so nothing about the resulting image depends on it.
+ARG ALPINE_MIRROR=
+
+# apkSources points `apk` at $ALPINE_MIRROR when one is given, and leaves the
+# distribution's own list alone when none is. Both Alpine stages need it, and
+# neither can use a RUN helper, so it is repeated in each.
+
 # The admin is compiled into the binary, so it has to exist first. Its own stage
 # keeps Node out of the other two. It is the same bytes for every platform, so
 # it is built once, on the machine running the build: under emulation pnpm
@@ -39,14 +51,36 @@ RUN corepack enable && pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-# The Rust build. This stage deliberately does NOT pin --platform=$BUILDPLATFORM:
-# a musl cross-compile needs an aarch64-linux-musl-gcc that Alpine's build-base
-# does not carry, and pulling a whole cross toolchain in to avoid QEMU is a worse
-# trade than paying for QEMU. Running the rustc of the *target* platform natively
-# under buildx emulation means the C dependencies (zstd-sys, turso_core) compile
-# with the same cc that links them.
+# The Rust build. This stage deliberately does NOT pin --platform=$BUILDPLATFORM,
+# and the reason has changed since it was written.
+#
+# When it was written the build ran on one x86 machine and reached arm64 through
+# buildx emulation; a musl cross-compile needs an aarch64-linux-musl-gcc that
+# Alpine's build-base does not carry, so pulling a whole cross toolchain in to
+# avoid QEMU looked like the worse trade, and running the target platform's rustc
+# natively under emulation meant zstd-sys and turso_core compiled with the same
+# cc that links them.
+#
+# Emulation turned out to be unusable rather than merely slow: the arm64 half
+# printed nothing for ten minutes while `apk add` worked, and the build platform
+# kills a silent stage. So the image is now built on a node of each architecture
+# (D356), where this stage needs no emulation at all -- and keeping it unpinned
+# is what makes that work, because the compiler that runs is the one native to
+# the node rather than the one native to some other machine.
 FROM alpine:${ALPINE_VERSION} AS build
 ARG TARGETPLATFORM
+ARG ALPINE_MIRROR
+
+# A mirror, if one was given, before anything is fetched. The repositories file
+# names a distribution release this image does not know, so it is rewritten from
+# the one apk already has rather than guessed: the branch is read out of it.
+RUN if [ -n "$ALPINE_MIRROR" ]; then \
+        branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
+        printf '%s/%s/main\n%s/%s/community\n' "$ALPINE_MIRROR" "$branch" "$ALPINE_MIRROR" "$branch" \
+            > /etc/apk/repositories; \
+        echo "apk now fetches from $ALPINE_MIRROR ($branch)"; \
+        cat /etc/apk/repositories; \
+    fi
 
 # build-base is musl-gcc, make and the musl headers: exactly what zstd-sys and
 # turso_core need, since both compile C. cmake is for the crates that probe for
@@ -132,6 +166,13 @@ RUN set -eu; \
 # costs a wrong binary in half the published images.
 FROM alpine:${ALPINE_VERSION} AS gitsrc
 ARG GIT_VERSION
+ARG ALPINE_MIRROR
+
+RUN if [ -n "$ALPINE_MIRROR" ]; then \
+        branch="$(sed -n 's#.*/alpine/\(v[0-9][0-9.]*\)/main#\1#p' /etc/apk/repositories | head -n1)"; \
+        printf '%s/%s/main\n%s/%s/community\n' "$ALPINE_MIRROR" "$branch" "$ALPINE_MIRROR" "$branch" \
+            > /etc/apk/repositories; \
+    fi
 # zlib-static, deliberately. git links zlib unconditionally (`EXTLIBS += -lz`,
 # and there is no NO_ZLIB), and `build-base` brings only the shared libz, so
 # `LDFLAGS=-static` cannot resolve it and the link fails with exit code 2 --
