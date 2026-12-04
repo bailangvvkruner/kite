@@ -489,9 +489,18 @@ COPY web/playwright.config.ts ./
 # passed at one) and called it the machine rather than the code -- at four
 # cores this image is that machine, so the number here is one and the reason is
 # written down instead of being retried away.
+#
+# KITE_WATCH_LOG is what makes a failing run say what the watcher was handed.
+# Without it the log of a failure shows a server that started and an index that
+# did not move, which is the same shape whether the watcher was never attached,
+# was attached and handed nothing, or was handed the write and dropped it in the
+# filter. With it every notification is named, with its kind and its paths, and
+# the one that is missing is the answer. It costs two relaxed loads per event on
+# a server that is not being asked, and it is set here rather than in the code
+# because a production server should not narrate.
 RUN set -eu; \
     test -x "$KITE_BIN"; \
-    pnpm exec playwright test --reporter=line --workers=1; \
+    KITE_WATCH_LOG=1 pnpm exec playwright test --reporter=line --workers=1; \
     echo "the browser suite passed against $KITE_BIN"
 
 # The runtime image.

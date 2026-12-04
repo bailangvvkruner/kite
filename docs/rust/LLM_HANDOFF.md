@@ -7077,6 +7077,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D379 | 12-05 | **一条“写成功了但版本没变”的失败，错误信息必须说清是三层里的哪一层** | `cnb-kas-1k9182076` 的 e2e 是 **16 passed / 5 failed**，四条的文案都是 `the server never read the new content/posts/.../index.md`。这句话只说“没等到”，而同一句背后是三种完全不同的事实：写入没落到盘上（字节没变）、watcher 没看见（盘比索引新）、索引是新的而 API 答的还是旧行。`site.ts` 的 `change()` 现在在超时那一刻读一遍磁盘字节算 sha256、把文件的 size/mtime 一起写进错误，再 `GET` 一次那条路由把状态码、ETag 和响应体的前 400 字节写进去，最后附上服务器日志的末尾 2000 字符。判据是**一次构建就能定性**，而不是再一次猜代码 |
 | D380 | 12-05 | **e2e 在镜像里用 `--workers=1`，并且这个数字旁边写着理由** | CNB 的 runner 是 `cpus: 4`（`.cnb.yml` 的 61–62 行），而套件每条测试都起一个真的 `kite serve` 加一个真的 Chromium：两个 worker 时，一条测试的站点 watcher 被另一条测试的浏览器饿着，写到磁盘的改动在 10 秒 deadline 之后才进索引。S73 在有 20 核的桌面上量过同一件事（4 worker 时 13 passed / 8 failed，1 worker 时 21 passed），当时的结论是“红的是机器不是代码”——**四核的镜像就是那台机器**。所以这里是 1，并且理由写进 Dockerfile 注释，不是靠重试把红抹掉 |
 | D381 | 2026-12-05 | `published::watch()` 挂 watch 的失败不再用 `let _ =` 吞掉；成功时打 `watching {n} place(s)`，事件回调第一次触发时打 `first change: {kind}` | `recommended_watcher()` 返回 `Ok` 不等于挂上了 watch —— 真正的 `watch()` 调用才可能失败，而 inotify 的配额（`max_user_instances` 128 / `max_user_watches` 8192）是宿主共享的，CI 节点上被其它任务分完时，服务器照样启动、照样服务、照样把每个保存答成 201，只是索引从此停在启动那一刻的版本。这种失败没有症状，只有“改了文件但 API 不说” |
+| D382 | 2026-12-05 | 新增 `KITE_WATCH_LOG` 环境变量：置位后打印每个通知（过滤前）、被目录过滤丢掉的、以及每次唤醒重建循环；不置位时什么都不打印 | “磁盘改了索引没跟上”有三种截然不同的原因（没挂上 watch / 挂上了但内核不投递 / 投递了但被过滤器吞了），而原来的日志在三种情况下**完全一样**——只有两次 `indexed`。诊断代码留在源码里、由环境变量开关，比每轮改代码加 `println!` 再等十分钟便宜，而且这一轮的坏样本证明它真的会说话 |
 ---
 
 ## 7. 未决问题
@@ -8113,3 +8114,51 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     `item.revision` = 整份文件 sha256（`item.rs:130`）；`locator_for` 与 `scan` 同用 `kind.dir`；
     `cwd` 与 `Site.root` 同一个 `realpath`。**本机（Windows/NTFS/ReadDirectoryChangesW）全绿**：
     日志 `watching 5 place(s)` + `first change: Remove(Any)` + `indexed` 增行 + ETag 跟随。
+
+252. **`b0ecd79`/`5e7efc2` 的两轮读数：三行日志把范围压到了“事件是不是被过滤掉”**：
+    `5e7efc2`（`cnb-648-1k91gvnpg`，9m29s）**16 passed / 2 failed / 1 flaky（2.6m）**——
+    从 `b0ecd79` 的四条降到两条（`list.spec.ts:57`、`watching.spec.ts:92`），
+    `editor.spec.ts:83`/`:198` 转绿；`editor.spec.ts:61` 成了 flaky。
+
+    三条新日志全部出现，值也对：
+    ```
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+      watching 5 place(s) under /tmp/kite-e2e-YeSxNp/site
+    serving http://127.0.0.1:41657
+      the watcher saw its first change: Access(Open(Any))
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+    rebuilt 46 file(s)...
+    ```
+    按 §7-251 的判定表：有 `watching 5`、有 `first change`、**没有第三次 `indexed`** →
+    落在第三种（`keep`/`rebuild`），但 `first change` 的种类指向更具体的东西：
+    **`Access(Open(Any))` 是 e2e 的 `read()` 产生的（`change()` 先读后写），不是写事件。**
+    所以唤醒 #1 是读、唤醒 #2（rename）**没到或没被转成唤醒**。
+
+    **注意 stdout/stderr 交错不可信**：`kite.log` 是 playwright 合并两个描述符写的，
+    `first change` 的位置不能当成时间顺序的证据。真正能数的是行数：两次 `indexed`（一次
+    `serve.rs:307`、一次 `keep` 首句）、没有第三次。
+
+    **本轮加入 `KITE_WATCH_LOG`**（`published.rs`，D382）：置位后
+    - 每个通知在**过滤之前**打 `  a notification arrived: {kind} for {paths:?}`（前 50 条，第 51 条打一句封顶）；
+    - 被目录过滤丢掉时打 `  dropped as folders only: {paths:?}`；
+    - `keep` 每次被唤醒打 `  a change woke the rebuild loop`。
+    不置位时每个事件两次 relaxed load，不打印；生产服务器不叙事。
+
+    **本机坏样本已验证（铁律 #265）**：`Move-Item -Force` 覆盖 `content/posts/note/index.md`，
+    输出
+    ```
+      a notification arrived: Remove(Any) for [...note\index.md]
+      a change woke the rebuild loop
+      a notification arrived: Modify(Any) for [...note]
+      dropped as folders only: [...note]
+      a notification arrived: Create(Any) for [...note\index.md]
+      a notification arrived: Modify(Any) for [...note]
+      dropped as folders only: [...note]
+      a notification arrived: Modify(Any) for [...note\index.md]
+    ```
+    **Windows 上 rename 覆盖 = `Remove` + `Create`；Linux/inotify 上应是 `Modify(Name(To))`。**
+    下一轮镜像日志要回答的就一句：那个 `Modify(Name(To))` 出现了没有；
+    出现了却被 `dropped as folders only` 吞掉，就是这个过滤器的 bug；
+    完全没出现，就是 overlayfs 对“rename 到已存在文件”不发 `IN_MOVED_TO`，要在 `keep` 里加兜底。
+
+    Dockerfile e2e RUN 改成 `KITE_WATCH_LOG=1 pnpm exec playwright test ...`（注释写明理由）。

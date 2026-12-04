@@ -176,10 +176,35 @@ pub fn watch(
     changes: tokio::sync::mpsc::Sender<Changed>,
 ) -> notify::Result<notify::RecommendedWatcher> {
     use notify::Watcher as _;
+    // A server that is being asked why the index stopped following the disk
+    // says every notification it was handed, before any of it is filtered. Set
+    // by hand for one run; a server that is not being asked pays one relaxed
+    // load per event and prints nothing.
+    let talk = std::env::var_os("KITE_WATCH_LOG").is_some();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else {
             return;
         };
+        // Said before the filter, not after, because the filter is one of the
+        // two places an event can die. A log written after it can only prove
+        // that events arrived; this one can prove which arrived.
+        //
+        // The first fifty only: building a site raises thousands in a burst,
+        // and a log nobody can scroll is a log nobody reads. Saying when the
+        // limit was reached is what keeps "no more events" from being read as
+        // "no more events happened".
+        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if talk {
+            let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seen < 50 {
+                eprintln!(
+                    "  a notification arrived: {:?} for {:?}",
+                    event.kind, event.paths
+                );
+            } else if seen == 50 {
+                eprintln!("  (fifty notifications seen; the rest are quiet)");
+            }
+        }
         // Starting a recursive watch reports every folder it found, and a folder
         // that changed changed because something in it did -- and that something
         // is named in the same breath. So a notification that names only folders
@@ -199,16 +224,10 @@ pub fn watch(
         // never asked for looks like the disk and the index disagreeing, which
         // is what a post edited in place then reported at its old revision is.
         if !event.paths.is_empty() && event.paths.iter().all(|path| path.is_dir()) {
+            if talk {
+                eprintln!("  dropped as folders only: {:?}", event.paths);
+            }
             return;
-        }
-        // Dropping a send means the rebuild loop is gone, which is what
-        // shutting the server down looks like from here. The first event is
-        // said out loud once, because a log that shows a watcher created and
-        // no event ever arriving is a different bug from one that shows the
-        // events arriving and the index not moving.
-        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-        if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("  the watcher saw its first change: {:?}", event.kind);
         }
         let _ = changes.try_send(Changed::default());
     })?;
@@ -329,6 +348,10 @@ pub async fn keep(
     owns_index: bool,
     hub: Option<Arc<crate::reload::Hub>>,
 ) {
+    // The same switch the watcher's own log reads: a server being asked why the
+    // disk and the index disagree says what woke it, and one that is not being
+    // asked says nothing extra.
+    let talk = std::env::var_os("KITE_WATCH_LOG").is_some();
     // What is left of the wait a build asked for, or nothing when it asked for
     // none.
     let mut due = rebuild(&root, owns_index).await;
@@ -354,6 +377,14 @@ pub async fn keep(
         let Some(first) = changed else {
             return;
         };
+        // Said out loud on every wake, when asked, because "the server did not
+        // follow the disk" has two halves that look the same in a log that only
+        // prints the build: one where the loop was never woken, and one where it
+        // was woken and the build found nothing new. The count of these lines
+        // against the count of `indexed` lines is what tells them apart.
+        if talk {
+            eprintln!("  a change woke the rebuild loop");
+        }
         // Then for the quiet, gathering anything that arrives meanwhile. Every
         // one of those is waiting on the same build, so none of them is
         // answered before it: the last save of a burst is in the page the first

@@ -6664,3 +6664,105 @@ $ kite serve --addr 127.0.0.1:38999 --write --drafts --watch=true --live-reload=
   真正的资源申请在后面的 `watch()` 里，而那里被 `let _ =` 吞了。
   凡是"构造 + 逐个配置"的 API，都要问一句：配置失败的返回值去哪了？
 
+## S94（2026-12-05）：`Access` 是一次读，不是一次写
+
+### 这一轮的数字
+
+`cnb-648-1k91gvnpg`（`5e7efc2`，9 分 29 秒）：**16 passed / 2 failed / 1 flaky（2.6m）**。
+
+```
+157.0  [chromium] > e2e/list.spec.ts:57:1    > a batch delete reports the item changed on disk and trashes the rest
+157.0  [chromium] > e2e/watching.spec.ts:92:1 > a post edited on disk changes in the listing without a restart
+157.0  1 flaky   (editor.spec.ts:61)
+157.0  16 passed (2.6m)
+```
+
+四条里的两条（`editor.spec.ts:83`、`:198`）转绿了 —— 那些真的依赖 watcher 看到事件。
+所以上一轮那个 `let _ =` 的修复**确实修好了东西**，不是白改。
+
+### 三行日志给到哪一步
+
+```
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+  watching 5 place(s) under /tmp/kite-e2e-YeSxNp/site
+serving http://127.0.0.1:41657
+  the watcher saw its first change: Access(Open(Any))
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+rebuilt 46 file(s)...
+```
+
+按上一轮写下的判定表，这是第三种：`watching 5` 有、`first change` 有、第三次 `indexed` 没有。
+
+**但 `Access(Open(Any))` 这个种类本身是信息。** `Access(Open)` 是**打开**，而 e2e 的
+`change()` 第一件事就是 `read(file)` —— 它先读一遍再写。所以这次唤醒是**读**造成的，
+不是那次 rename。真正的写事件一次都没出现在日志里。
+
+我差点把它读成“watcher 工作正常”。它工作正常的是“能看到这个文件”：
+`Access` 证明 watch 挂在那个 inode 上，证明递归挂载覆盖了那个子目录。它不证明
+`IN_MOVED_TO` 会到，也不证明到了之后不会被过滤器吞掉。
+
+**顺带学到的：`kite.log` 里 stdout 和 stderr 的行序不可信。** playwright 把两个描述符
+合并到一个文件，`first change` 排在两次 `indexed` 之间，可能是因为 stderr 缓冲冲刷得晚。
+能数的只有行数（两次 `indexed`，而不是三次），不能数的就是先后。
+
+### 这一轮改的：让诊断常驻，由开关控制
+
+上一轮的教训是“先造观察，别先猜”，但每加一条 `eprintln!` 就要等十分钟的构建，
+成本太高。所以这一轮的改法是把观察**留在代码里**，由 `KITE_WATCH_LOG` 打开：
+
+- 每个通知在**过滤之前**打印，带 `kind` 和 `paths`（前 50 条，第 51 条打一句封顶，
+  免得整站构建的几千个事件把日志淹掉）；
+- 被“只有目录”过滤丢掉时单独打一行 `dropped as folders only`；
+- `keep` 每次被唤醒打一行 `a change woke the rebuild loop`。
+
+不置位时每个事件两次 relaxed load，什么都不打印 —— 生产服务器不叙事。
+Dockerfile 的 e2e RUN 里写成 `KITE_WATCH_LOG=1 pnpm exec playwright test ...`。
+
+### 坏样本跑过了
+
+用真二进制，`Move-Item -Force` 覆盖 `content/posts/note/index.md`：
+
+```
+  a notification arrived: Remove(Any) for [...note\index.md]
+  a change woke the rebuild loop
+  a notification arrived: Modify(Any) for [...note]
+  dropped as folders only: [...note]
+  a notification arrived: Create(Any) for [...note\index.md]
+  a notification arrived: Modify(Any) for [...note]
+  dropped as folders only: [...note]
+  a notification arrived: Modify(Any) for [...note\index.md]
+```
+
+**Windows 上“rename 覆盖一个已存在的文件”是 `Remove` + `Create` 两个事件；**
+Linux 的 inotify 上是 `IN_MOVED_TO`，notify 映射成 `Modify(Name(To))`。
+这条差异正是下一轮要看的：那个 `Modify(Name(To))` 有没有出现。
+
+`dropped as folders only` 那两行是对的 —— 它们点名的正是父目录 `.../note`，
+不含文件名，而这种通知确实不带来新信息。这条日志的价值在于：**如果下一轮它吞掉的是
+一个带文件名的路径，一眼就能看见。**
+
+### 下一轮读什么
+
+| 镜像日志 | 结论 | 修法 |
+|---|---|---|
+| 有 `Modify(Name(To)) for [.../index.md]`，之后有 `indexed` | 好了 | —— |
+| 有 `Modify(Name(To))`，但被 `dropped as folders only` 吞掉 | 过滤器 bug | 放宽过滤：带文件名的路径一律放行 |
+| 完全没有 rename 事件 | overlayfs 不发 `IN_MOVED_TO` | `keep` 加一个低频兜底 reconcile |
+
+### 其余
+
+`cargo check`、`cargo fmt --check`、`cargo clippy --all-targets` 全绿；
+`cargo test -p kite-cli` **406 + 3 passed / 0 failed**；`docker/dockerfile-check.py` 与
+`docker/cnb-check.py` 都 exit 0。
+
+### 这一轮学到的
+
+- **一个事件的“种类”和“有没有事件”是两个问题。** 看到 `first change: Access` 就说
+  “watcher 好了”，等于看到一个红灯变绿就宣布整条路线通车。要问的是**哪一种**事件到了。
+- **stdout 和 stderr 的行序不是证据，行数才是。** 合并重定向会打乱顺序，
+  但不会改变条数。以后读合并日志，先数条数，再谈因果。
+- **诊断代码不必是临时补丁。** 把它做成一个默认关闭的开关，既能让 CI 自己说出真相，
+  又不会让生产服务器多话。这比"再加一条 println 然后等十分钟"省下的是整轮的时间。
+- **过滤器的日志要打在过滤器两边。** 只在过滤之后打，日志永远说"事件都处理了"；
+  只在之前打，说不清是被谁丢的。两边都打，`dropped as folders only` 就成了证据。
+
