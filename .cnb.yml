@@ -1,55 +1,62 @@
-# CNB builds the image, because GitHub Actions does not run on this repository.
-# It is a fork of kite-plus/kite, and GitHub's own page on the Actions tab says
-# "Workflows are not currently being run on this fork due to the scale of
-# GitHub Actions usage." Push after push here produced no run at all; the last
-# one that ran was 51e3c40, and 5de5fb7 after it was never picked up.
+# CNB builds the image, runs the browser suite inside it, and holds the
+# workspace -- because GitHub Actions does not run on this repository. It is a
+# fork of kite-plus/kite, and GitHub's own page on the Actions tab says
+# "Workflows are not currently being run on this fork due to the scale of GitHub
+# Actions usage." Push after push here produced no run at all; the last one that
+# ran was 51e3c40, and 5de5fb7 after it was never picked up.
 #
 # The Dockerfile is the same one the GitHub workflows use, unchanged: one
 # Dockerfile, one image, Rust only (D351). What differs is where it runs, where
 # the result goes, and how the two architectures are built.
 #
-# Each of the following was measured, and each cost a twenty-minute build:
+# Each of the following was measured here, and each cost a build:
 #
-#   * `docker buildx build --call=check` exits 1 on exactly the mistake that
-#     cost this project two fifteen-minute builds -- a `RUN ... |` that lost
-#     its trailing backslash, so the next line reads as an instruction:
+#   * `docker buildx build --call=check` exits 1 on exactly the mistake that cost
+#     this project two fifteen-minute builds -- a `RUN ... |` that lost its
+#     trailing backslash, so the next line reads as an instruction:
 #
 #         ERROR: dockerfile parse error on line 3: unknown instruction: sh
 #
-#     It does not catch a `RUN` whose shell command is wrong; it catches the
-#     parse error, which is the one that fails before a layer is built.
+#     It does not check a shell command; it catches the parse error, which is the
+#     one that fails before any layer is built. It costs seconds.
 #
-#   * Building `--platform linux/amd64,linux/arm64` in one pipeline was killed
-#     at 20m38s: the platform kills a stage that has printed nothing for ten
-#     minutes, and the emulated arm64 half printed nothing for that long. So
-#     each architecture is built on a node of its own architecture (D356).
+#   * Building `--platform linux/amd64,linux/arm64` in one pipeline was killed at
+#     20m38s: the platform kills a stage that has printed nothing for ten minutes,
+#     and the emulated arm64 half printed nothing for that long. So each
+#     architecture is built on a node of its own architecture (D356).
 #     `cnb:arch:arm64:v8` exists, so nothing is emulated.
 #
-#   * `apk add` reached package 15 of 51 in 977 seconds on a native node with
-#     no emulation, from the distribution's CDN. The Dockerfile now points apk
-#     at a mirror and uncomments `community`, which is commented out in the
-#     stock image -- `cmake` lives there, and without the line a missing
-#     repository reads as "no such package: cmake".
+#   * A push with `services: [vscode, docker]` sat at `pending` for 35 minutes: an
+#     environment waits for somebody to attach to it. So the push entry below asks
+#     for `docker` alone, and the workspace is the `vscode` entry, which is what
+#     the cloud-native development launcher starts.
 #
-# The `vscode` service is what makes this run as a cloud-native development
-# workspace rather than a bare pipeline (README of minihuber/nginx-docker: the
-# three buttons there route into the workspace launcher, and a workspace is
-# what `services: [vscode, docker]` asks for). Four cores, not sixteen: rustc
-# and git are both `-j$(nproc)`-friendly and neither is short of work, and the
-# smaller node is the one that starts sooner.
+# `runner.cpus: 4`: rustc and the browser suite are both short of cores and
+# neither needs eight, and the smaller node starts sooner.
+#
+# Nothing is left as a download from a host that does not answer here. Every host
+# below was measured, and the numbers are in the Dockerfile beside the arguments
+# they justify.
 
-# A push is not a workspace. The `vscode` service is what turns a run into a
-# cloud-native development environment, and an environment waits for a person
-# to attach to it -- a push run that asks for one sits at `pending` until
-# somebody opens the workspace, which is not what a build should do. Measured:
-# a push with `services: [vscode, docker]` was still `pending` 35 minutes later,
-# with the arm64 half already `skipped`.
-#
-# So the two entry points are separate: a push builds on `docker` alone, and
-# the workspace -- the same stages, plus `vscode` -- is the `vscode` entry
-# below, which is what the cloud-native development launcher starts. That is
-# also how minihuber/nginx-docker is arranged: its push pipeline has no
-# pipeline at all, and its buttons carry `openWorkspace: true`.
+# The mirrors, named once and referenced by every entry.
+DEBIAN_MIRROR: &debianMirror "https://mirrors.cloud.tencent.com/debian"
+NODE_MIRROR: &nodeMirror "https://mirrors.cloud.tencent.com/nodejs-release"
+NPM_REGISTRY: &npmRegistry "https://registry.npmmirror.com"
+RUSTUP_DIST_SERVER: &rustupDist "https://rsproxy.cn"
+CRATES_MIRROR: &cratesMirror "https://rsproxy.cn/index"
+# Playwright's own CDN mirror has no arm64 browser under `builds/cft/`; Google's
+# bucket does, and this is that bucket, mirrored. See docker/browsers.sh.
+CFT_MIRROR: &cftMirror "https://cdn.npmmirror.com/binaries/chrome-for-testing"
+
+# A job runs at most two hours by default and is killed if it prints nothing for
+# ten minutes. The image build takes twenty and the browser suite a few more, so
+# both limits are raised. Twelve hours is the platform's own ceiling.
+JOB_TIMEOUT: &jobTimeout "4h"
+
+# One architecture, one node. `uname -m` decides the platform, so the same script
+# body cannot build the wrong one; the heartbeat keeps the no-output timer from
+# firing while `cargo build` works quietly, and the trap kills it when the stage
+# ends.
 .preamble: &oneArch
   runner:
     cpus: 4
@@ -60,14 +67,56 @@
           enabled: true
   env:
     BUILDKIT_PROGRESS: plain
+    DEBIAN_MIRROR: *debianMirror
+    NODE_MIRROR: *nodeMirror
+    NPM_REGISTRY: *npmRegistry
+    RUSTUP_DIST_SERVER: *rustupDist
+    CRATES_MIRROR: *cratesMirror
+    CFT_MIRROR: *cftMirror
   stages:
     - name: the Dockerfile parses
+      timeout: *jobTimeout
       script: |
         set -eu
         docker buildx build --call=check .
         echo "the Dockerfile parses"
 
-    - name: build and push this architecture
+    # The checks that need no Docker, and the browser installer's own test. All
+    # three finish in seconds and each covers a mistake that has already cost this
+    # project a build: a stage that reads an argument it does not declare (which is
+    # how a mirror silently becomes the official host, and the build forty
+    # minutes), a COPY that names nothing, and a `docker/browsers.sh` whose idea of
+    # where Playwright looks has drifted from the installed Playwright's.
+    #
+    # `browsers-test.sh` runs the real script against a stand-in for Playwright, so
+    # what it checks is the parsing and the layout rather than a copy of them.
+    - name: the checks that need no Docker
+      timeout: *jobTimeout
+      script: |
+        set -eu
+        python3 docker/dockerfile-check.py
+        python3 docker/cnb-check.py
+        sh docker/browsers-test.sh
+        echo "the Dockerfile, .cnb.yml and the browser installer all check out"
+
+    # The image, and the browser suite inside it.
+    #
+    # Two builds of one Dockerfile, and the second is nearly free: the first
+    # (`--target e2e`) compiles the binary and then drives it in a real browser,
+    # and the second reuses every one of those layers and adds the runtime stage.
+    # Doing it the other way round would need the suite to be a step here, run
+    # against the shipped image with the build context mounted into it -- which is
+    # how this pipeline did it before, and it meant the tests ran from a working
+    # tree rather than from what the image holds.
+    #
+    # The suite is not run on the node. `make e2e` would need a Rust toolchain,
+    # Node, pnpm and a Chromium download on the node itself -- four more things to
+    # install, each with its own mirror question -- and it would test a binary the
+    # image does not contain. Inside `--target e2e` the binary is the one the next
+    # build ships, built in the same layer, and KITE_BIN points at it so
+    # web/e2e/global-setup.ts rebuilds nothing.
+    - name: build the image and run the browser suite in it
+      timeout: *jobTimeout
       script: |
         set -eu
         arch="$(uname -m)"
@@ -77,17 +126,13 @@
           *) echo "unknown architecture: $arch" >&2; exit 1 ;;
         esac
         echo "node is $arch, building $PLATFORM"
-        # No --platform fan-out: the node is the target, so nothing is emulated
-        # and the compiler that runs is the one that is native here.
 
         # A heartbeat, because this platform kills a stage that has printed
         # nothing for ten minutes -- which is what ended a build at 22m56s with
-        # "任务超过[10m0s]没有输出而被强制关闭", while `apk add` was working
-        # perfectly well and simply not talking. `--progress=plain` only shows
-        # a step when it starts and when it ends, so a slow layer is silent.
-        #
-        # Started before the build and killed when the script exits, so it
-        # cannot outlive the stage that owns it.
+        # a message about no output for 10m0s, while a package install was
+        # working perfectly well and simply not talking. `--progress=plain` shows
+        # a step when it starts and when it ends, so a slow layer is silent
+        # between the two.
         (
           while :; do sleep 60; echo "still building ${PLATFORM} at $(date -u +%H:%M:%S)"; done
         ) &
@@ -99,55 +144,124 @@
         DATE="$(git log -1 --format=%cI 2>/dev/null || echo unknown)"
         echo "VERSION=$VERSION COMMIT=$COMMIT DATE=$DATE"
 
+        # Every build argument is passed by name. A mirror that is a build
+        # argument and not in this list is a mirror the Dockerfile falls back to
+        # the official host for, which is the difference between a build and a
+        # build that waits forty minutes for a download.
+        build_args="
+          --build-arg VERSION=$VERSION
+          --build-arg COMMIT=$COMMIT
+          --build-arg DATE=$DATE
+          --build-arg DEBIAN_MIRROR=$DEBIAN_MIRROR
+          --build-arg NODE_MIRROR=$NODE_MIRROR
+          --build-arg NPM_REGISTRY=$NPM_REGISTRY
+          --build-arg RUSTUP_DIST_SERVER=$RUSTUP_DIST_SERVER
+          --build-arg CRATES_MIRROR=$CRATES_MIRROR
+          --build-arg CFT_MIRROR=$CFT_MIRROR
+        "
+
+        # No --platform fan-out: the node is the target, so nothing is emulated
+        # and the compiler that runs is the one that is native here.
+        #
+        # The first build runs the suite. `--target e2e` shares every layer the
+        # second build uses, so the binary driven by the browser is bit for bit
+        # the binary the image ships -- which is the only version of this test
+        # worth having.
+        echo "building --target e2e at $(date -u +%H:%M:%S)"
+        # shellcheck disable=SC2086
+        docker buildx build \
+          --progress=plain \
+          $build_args \
+          --platform "$PLATFORM" \
+          --target e2e \
+          --load \
+          -t kite-e2e .
+        echo "the browser suite passed in $PLATFORM at $(date -u +%H:%M:%S)"
+
+        # A working branch must prove the image builds and starts, and must not be
+        # able to overwrite what the default branch published (D353).
+        IMAGE="kite-smoke"
+        if [ "${PUBLISH}" = "1" ]; then
+          # The per-architecture tag carries the architecture, because a manifest
+          # built from two tags needs to tell them apart.
+          IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${COMMIT}-$(echo "$PLATFORM" | tr '/' '-')"
+        fi
+
+        echo "building the runtime image at $(date -u +%H:%M:%S)"
+        # shellcheck disable=SC2086
+        docker buildx build \
+          --progress=plain \
+          $build_args \
+          --platform "$PLATFORM" \
+          --load \
+          -t "$IMAGE" .
+        echo "built $IMAGE at $(date -u +%H:%M:%S)"
+
+        # The image is asked what it is before it is published, and asked for the
+        # two things that make it a deployment rather than a compile: the version
+        # the build stamped, and git. `version` goes through the entrypoint, which
+        # is the point -- it has to answer without creating a project first. git
+        # is asked around the entrypoint, because an entrypoint that creates a
+        # site for any command it does not recognise would create one for this.
+        docker run --rm "$IMAGE" version
+        docker run --rm --entrypoint git "$IMAGE" --version
+
+        # And that the studio is inside it: a binary built without web/dist
+        # answers 501 to /admin/ and looks fine everywhere else. This is the check
+        # that catches a build that embedded nothing.
+        #
+        # `--addr 127.0.0.1 --port 1717` rather than `--addr 127.0.0.1:1717`: both
+        # are read, but this one cannot be misread, and the entrypoint uses it.
+        # `--watch=false` because a test of "does it answer" should not also start
+        # a file watcher.
+        docker run --rm --entrypoint sh "$IMAGE" -eu -c '
+          kite init --yes --workflow=false /tmp/site >/dev/null
+          cd /tmp/site
+          kite serve --admin --addr 127.0.0.1 --port 1717 --watch=false &
+          server=$!
+          trap "kill $server" EXIT
+          i=0
+          while [ $i -lt 60 ]; do
+            if curl -fsS -o /dev/null http://127.0.0.1:1717/api/v1/site 2>/dev/null; then break; fi
+            i=$((i + 1))
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:1717/api/v1/site | grep -q "\"store\":\"file\""
+          curl -fsS http://127.0.0.1:1717/admin/ | grep -q "<div id=\"root\">"
+          echo "the studio is embedded and answers"
+        '
+
         if [ "${PUBLISH}" != "1" ]; then
-          # A working branch proves the image builds and starts, and publishes
-          # nothing: it must not be able to overwrite what the default branch
-          # published (D353).
-          docker buildx build \
-            --progress=plain \
-            --build-arg VERSION="$VERSION" \
-            --build-arg COMMIT="$COMMIT" \
-            --build-arg DATE="$DATE" \
-            --build-arg APK_MIRROR="$APK_MIRROR" \
-            --platform "$PLATFORM" \
-            --load \
-            -t kite-smoke .
-          docker run --rm kite-smoke version
-          docker run --rm kite-smoke git --version
           echo "built and smoke-tested ${PLATFORM} at ${COMMIT}; nothing pushed"
           exit 0
         fi
 
-        # The per-architecture tag carries the architecture, because a manifest
-        # built from two tags needs to tell them apart.
-        TAG="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${COMMIT}-$(echo "$PLATFORM" | tr '/' '-')"
-        echo "pushing $TAG"
-        docker buildx build \
-          --progress=plain \
-          --build-arg VERSION="$VERSION" \
-          --build-arg COMMIT="$COMMIT" \
-          --build-arg DATE="$DATE" \
-          --build-arg APK_MIRROR="$APK_MIRROR" \
-          --platform "$PLATFORM" \
-          --push \
-          -t "$TAG" .
+        echo "pushing $IMAGE"
+        docker push "$IMAGE"
 
         # The image is asked back from the registry it went to: a push of
         # something that will not start is a push that has not been tested.
-        docker pull "$TAG"
-        docker run --rm "$TAG" version
-        docker run --rm "$TAG" git --version
-        echo "pushed $TAG"
+        docker pull "$IMAGE"
+        docker run --rm "$IMAGE" version
+        docker run --rm --entrypoint git "$IMAGE" --version
+        echo "pushed $IMAGE"
 
     - name: join the two architectures into the published tags
+      # The joining node waits for the other architecture's tag, so a manifest is
+      # not built naming an image that does not exist yet.
+      timeout: *jobTimeout
       script: |
         set -eu
         # Only the amd64 node joins: it is the one that can see both halves, and
-        # the two pipelines are independent, so it waits for the arm64 tag
-        # rather than assuming it is there. A manifest naming an image that does
-        # not exist fails at pull time for everybody who pulls it.
+        # the two pipelines are independent, so it waits for the arm64 tag rather
+        # than assuming it is there. A manifest naming an image that does not
+        # exist fails at pull time for everybody who pulls it.
         if [ "$(uname -m)" != "x86_64" ]; then
           echo "not the joining node; the amd64 node joins the manifests"
+          exit 0
+        fi
+        if [ "${PUBLISH}" != "1" ]; then
+          echo "this branch publishes nothing; there is nothing to join"
           exit 0
         fi
 
@@ -193,14 +307,14 @@
         echo "PIPELINE:     ${CNB_PIPELINE_STATUS}"
         # A stage that has stopped does not necessarily end the workspace: the
         # runner can sit waiting for a `code-server` that will never attach (the
-        # sample in minihuber/hugo-docker warns of this hanging for up to
-        # sixteen hours). Killing PID 1 ends the whole container rather than
-        # just the shell that noticed.
+        # sample in minihuber/hugo-docker warns of this hanging for up to sixteen
+        # hours). Killing PID 1 ends the whole container rather than just the shell
+        # that noticed.
         #
         # Scheduled rather than immediate, because `kill 1` from inside the exec
         # the runner is waiting on kills the runner's own tree first and the log
-        # ends at 137 with no diagnosis. `code-server` is NOT pkill'ed: that is
-        # the same mistake, one process earlier.
+        # ends at 137 with no diagnosis. `code-server` is NOT pkill'ed: that is the
+        # same mistake, one process earlier.
         sync || true
         nohup sh -c 'sleep 2; sync; kill 1' >/dev/null 2>&1 &
         sleep 1
@@ -209,9 +323,9 @@
   endStages:
     - name: stop the workspace
       allowFailure: true
-      # Runs after `stages` and after `failStages`, success or failure, and
-      # cannot change the pipeline's status. This is where the container ends,
-      # so that a node is not left holding an idle workspace.
+      # Runs after `stages` and after `failStages`, success or failure, and cannot
+      # change the pipeline's status. This is where the container ends, so that a
+      # node is not left holding an idle workspace.
       script: |
         set -x
         sync || true
@@ -221,9 +335,9 @@
 
 # `$` is CNB's fallback: every branch that no other key names. A branch pushed
 # without a pipeline of its own therefore publishes, which is how this
-# repository's branch became the one that publishes: it was the first branch
-# here, so it is the default one, and a key naming it would have had to know its
-# own name before the branch existed.
+# repository's branch became the one that publishes: it was the first branch here,
+# so it is the default one, and a key naming it would have had to know its own
+# name before the branch existed.
 $:
   push:
     - <<: *oneArch
@@ -233,7 +347,12 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
-        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        DEBIAN_MIRROR: *debianMirror
+        NODE_MIRROR: *nodeMirror
+        NPM_REGISTRY: *npmRegistry
+        RUSTUP_DIST_SERVER: *rustupDist
+        CRATES_MIRROR: *cratesMirror
+        CFT_MIRROR: *cftMirror
         PUBLISH: "1"
 
     - <<: *oneArch
@@ -243,18 +362,23 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
-        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        DEBIAN_MIRROR: *debianMirror
+        NODE_MIRROR: *nodeMirror
+        NPM_REGISTRY: *npmRegistry
+        RUSTUP_DIST_SERVER: *rustupDist
+        CRATES_MIRROR: *cratesMirror
+        CFT_MIRROR: *cftMirror
         PUBLISH: "1"
 
-  # The workspace: the same stages, run by a person in a cloud-native
-  # development environment instead of by a push. `vscode` is added here and
-  # nowhere else in the `$` entry, because an environment waits for somebody to
-  # attach and a push must not.
+  # The workspace: the same stages, run by a person in a cloud-native development
+  # environment instead of by a push. `vscode` is added here and nowhere in the
+  # `$` entry above, because an environment waits for somebody to attach and a push
+  # must not.
   #
   # `keepAliveTimeout` is long because a build takes twenty minutes and the
   # workspace must not be reclaimed in the middle of one. `code-server` is never
-  # pkill'ed from a stage: killing it takes the runner's own exec with it, which
-  # is the 137 the sample in minihuber/hugo-docker warns about.
+  # pkill'ed from a stage: killing it takes the runner's own exec with it, which is
+  # the 137 the sample in minihuber/hugo-docker warns about.
   vscode:
     - <<: *oneArch
       name: 云原生开发（amd64）
@@ -271,7 +395,16 @@ $:
               enabled: true
       env:
         BUILDKIT_PROGRESS: plain
-        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        DEBIAN_MIRROR: *debianMirror
+        NODE_MIRROR: *nodeMirror
+        NPM_REGISTRY: *npmRegistry
+        RUSTUP_DIST_SERVER: *rustupDist
+        CRATES_MIRROR: *cratesMirror
+        CFT_MIRROR: *cftMirror
+        # The workspace publishes: a person running these stages by hand from a
+        # development environment is publishing a release on purpose, and that is
+        # what this entry is for. The working-branch entry below is the one that
+        # must never overwrite what the default branch published (D353).
         PUBLISH: "1"
 
     - <<: *oneArch
@@ -289,12 +422,17 @@ $:
               enabled: true
       env:
         BUILDKIT_PROGRESS: plain
-        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        DEBIAN_MIRROR: *debianMirror
+        NODE_MIRROR: *nodeMirror
+        NPM_REGISTRY: *npmRegistry
+        RUSTUP_DIST_SERVER: *rustupDist
+        CRATES_MIRROR: *cratesMirror
+        CFT_MIRROR: *cftMirror
         PUBLISH: "1"
 
-# A working branch builds and smoke-tests on both architectures, and publishes
-# nothing. A named glob is matched before the `$` fallback, so these branches
-# never reach the keys above.
+# A working branch builds and runs the suite on both architectures, and publishes
+# nothing. A named glob is matched before the `$` fallback, so these branches never
+# reach the keys above.
 "cnb-*":
   push:
     - <<: *oneArch
@@ -304,7 +442,12 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
-        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        DEBIAN_MIRROR: *debianMirror
+        NODE_MIRROR: *nodeMirror
+        NPM_REGISTRY: *npmRegistry
+        RUSTUP_DIST_SERVER: *rustupDist
+        CRATES_MIRROR: *cratesMirror
+        CFT_MIRROR: *cftMirror
         PUBLISH: "0"
 
     - <<: *oneArch
@@ -314,5 +457,10 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
-        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        DEBIAN_MIRROR: *debianMirror
+        NODE_MIRROR: *nodeMirror
+        NPM_REGISTRY: *npmRegistry
+        RUSTUP_DIST_SERVER: *rustupDist
+        CRATES_MIRROR: *cratesMirror
+        CFT_MIRROR: *cftMirror
         PUBLISH: "0"

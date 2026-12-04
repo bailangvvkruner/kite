@@ -6619,6 +6619,82 @@ $ KITE_BIN=s73-stamped playwright test --workers=1 -> 21 passed (3.2m)
 ---
 
 
+## 5.42 S90：CNB 编译镜像，e2e 在镜像里跑，纯 Rust（D356–D372）
+
+用户的要求是四个词：“镜像 CNB 编译 / 不要空跑 / e2e 也要 / 纯 rust”。
+落到这一轮就是四件事，每一件都有一个“不做会怎样”的具体后果。
+
+**一、镜像能用 Debian 编出来，而且 Debian 是唯一的选择。**
+旧的 Dockerfile 是 Alpine + 静态 git + busybox 运行时。但 web/e2e 那套 Playwright
+套件必须在镜像里跑（理由见下），而 Linux 版 Chromium 是 glibc 的：在 Alpine 上跑要
+`gcompat` 加整套 glibc 依赖，等于在**被测物底下垫一层翻译层**。所以构建与运行都换成
+`debian:bookworm-slim`，git 用发行版的那个（D372）。从源码静态编 git 的那个阶段最终
+没留在文件里——它不参与构建，而一段不参与构建的配方会腐。留下来的只是那四个不多见的
+事实（`zlib-static`、`NO_REGEX=NeedsStartEnd`、`-std=gnu17`、以及 gcc 15 的 C23 把
+`thread_local` 变成关键字而 git 2.47.1 拿它当结构体名），已经记在 D372 里。
+
+**二、e2e 在 `--target e2e` 里跑，不是节点上的一步。**
+旧流水线是编完镜像再 `docker run -v $PWD:/src` 跑套件——测的是工作树里的文件。
+现在 `--target e2e` 与最终镜像**共用每一层**，`KITE_BIN` 指向刚编出来的二进制，
+所以浏览器驱动的字节就是镜像要发的字节（D364）。套件 21 条，四个 spec 之外的
+都会被跑到。
+
+**三、浏览器装得上，而且两个架构都装得上。**
+这是这一轮唯一真正卡过的地方，三份实测写成了 D361/D362/D363：Playwright 自己的 CDN
+37 KB/s；它的国内镜像有 `linux64/` 但没有 `linux-arm64/`；同一个浏览器的 Google 桶
+被镜像在 `cdn.npmmirror.com/binaries/chrome-for-testing/`，两个架构都有、字节数逐一相同。
+于是 `docker/browsers.sh` 读 `playwright install --dry-run`（不下载）拿到「装到哪」和
+「从哪下」，只把 origin 换掉，装完再问一次 Playwright 并断言每个目录都被填过。
+两个标记文件都写，“下载成功”变成“浏览器能跑”的那一步是可执行文件真的答了 `--version`。
+
+**四、每个构建参数都真的传下去。**
+`docker/build-check.py` 与 `docker/cnb-check.py` 就是这么来的：前者断言每个 stage 声明
+它读的每个变量（漏一个就是静默退回官方主机，然后四十分钟），后者断言两条架构的 job
+**步骤完全相同**（一条少一步就是绿的但什么都没测）。两个都在 `browsers-test.sh` 旁边
+变成一个不需要 Docker 的阶段，在传输层之前跑完。
+
+写的时候抓到的真错（不是猜的，都是跑出来的）：
+
+- `source.crates-io` 的 replacement 不写 `sparse+` 时，cargo 当它是 git 索引，
+  12 秒后报 `got 404; class=Net (12)`，不提 URL 也不提协议（D358）。
+- `.cnb.yml` 的冒烟步骤原本写着 `--addr 127.0.0.1:1717`，在本机旧二进制上被读成
+  `[127.0.0.1:1717]:1717`；两段式不会歧义，而且 entrypoint 用的就是它（D371）。
+- 同一处本来写着 `docker run "$IMAGE" git --version`，而 entrypoint 对不认识的命令
+  会在 `/data` 里建站。问一次 git 版本不该留下一个站点（D371）。
+- `browsers-test.sh` 第一版断言“ffmpeg 不该被装”，**这个断言是错的**：Playwright 对
+  每个有 `browserName` 的浏览器都会顺带装 ffmpeg（`resolveBrowsers`），而它是 2 MB。
+  脚本不把自己的真相源猜第二遍。
+
+还没做、留给下一轮的（§7 有编号）：真机上的首次 CNB 构建、arm64 的 `CHROME` 在
+`--version` 那一步的实测、`docker-compose.yaml` 还指着 `ghcr.io` 而 CNB 发的是自己的
+registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
+
+### 落盘之前真跑过的两件事
+
+除了上面三份检查，这两件事是在本机真跑的，因为它们能真跑：
+
+1. **一份完整的 release 构建**：空 `CARGO_HOME` + `sparse+` rsproxy + 干净 target 目录 +
+   真源码树，`cargo build --release --locked -p kite-cli`，**5m23s 成功**，
+   `kite version` 打出构建参数里的 `v0.1.12-124-gd2443a1 (d2443a1, 2026-12-03...)`。
+   这证明 Dockerfile 的 Rust 段（除了 Debian 本身）是对的：锁文件没有动、镜像源能用、
+   `zstd-sys`/`turso_core` 的 C 能编。
+2. **`clang-sys` 的陷阱**：依赖树里 `turso_sdk_kit → bindgen → clang-sys`，而 `clang-sys`
+   的 build script 找不到 libclang 时会 panic，报错点名 `LIBCLANG_PATH`，看起来像
+   “这个镜像少装了一个包”。**不是。** `bindgen` 的默认 feature 里有 `runtime`，
+   它映射到 `clang-sys/runtime`，于是 clang-sys 用 `libloading` 在**运行时**加载，
+   构建期不链接。两边都实测了：`bindgen = "0.69.5"` 在一台**没有任何 libclang**、
+   `llvm-config` 也不在 PATH 上的机器上能编完（只打一句 warning）；
+   换成 `default-features = false` 就在同一个构建脚本里 panic。本仓库的真实依赖图
+   实测带着 `runtime`（`cargo tree -e features -i clang-sys`），所以那条 warning 是预期的。
+   这一段写进了 Dockerfile 里 `rustup` 那一层旁边，因为下一个看见 warning 的人会
+   想装 LLVM。
+3. **冒烟那三条断言**，对刚编出来的二进制：`/api/v1/site` 200 且含 `"store":"file"`、
+   `/admin/` 含 `<div id="root">`、`/` 200。
+
+
+---
+
+
 ## 6. 决策日志
 
 | # | 日期 | 决策 | 理由 |
@@ -6975,6 +7051,23 @@ $ KITE_BIN=s73-stamped playwright test --workers=1 -> 21 passed (3.2m)
 | D353 | 12-03 | **PR 上的镜像只编不推，并且真的跑一次** | 一个 fork 的 PR 不能写本仓库的 Packages，所以 `push` 在 PR 上是 false。但"能编"不等于"能跑"：PR 上改为 `load: true` 单平台 + 两个冒烟步骤（`version` 与 `git --version`），把两件事分开断言。`push`/`workflow_dispatch` 才双平台推送 |
 | D354 | 12-03 | **e2e 并行红时不改并发配置** | 本机并行 9 红、`--workers=4` 8 红、串行 0 红；用上一轮那个已知绿的旧二进制并行跑同样 7 红，所以不是本轮改动。`fullyParallel: true` 是仓库的决定，CI 的 runner 不是这台同时跑 OBS/v2rayN/AweSun 的桌面。改 `--workers=1` 会让本机变绿而 CI 变慢，是用配置掩盖环境（铁律 #251） |
 | D355 | 12-03 | **镜像只发 GitHub 制品库，不推 Docker Hub** | 一个仓库、一处可看、零 secret：`GITHUB_TOKEN` 本来就能写 `ghcr.io`，镜像直接出现在本仓库 Packages 页签。推第二个仓库要两套凭据并让两处的 `:latest` 各自漂移，没有换回来任何东西 |
+| D356 | 12-04 | **每架构一个节点，一次 buildx 不跨架构** | 两个架构塞进一条 pipeline 时在 20m38s 被杀：平台对「十分钟没有输出」的阶段直接杀，而模拟出来的 arm64 那一半正好静默了那么久。`cnb:arch:arm64:v8` 节点存在，于是 arm64 在自己的机器上原生编译，`--platform` 只有一个值，没有模拟 |
+| D357 | 12-04 | **CNB 是构建的地方，npm 与 cargo 都走镜像** | 本仓库的 fork 在 GitHub 上不跑 Actions（页面原话是 usage scale），所以「谁编镜像」有唯一答案。实测：`static.crates.io` 65 KB/s、`rsproxy.cn` 2.2 MB/s（本树 451 个 crate）；`apk add` 977 秒后因静默被杀。镜像地址全部是 build-arg，空值退回官方主机，产物不依赖它 |
+| D358 | 12-04 | **`source.crates-io` 的 replacement 必须写 `sparse+`** | 不写的时候 cargo 把 replacement 读成 **git** 索引，去要 `https://rsproxy.cn/index` 的 git 协议，rsproxy 答 404，报错是 `failed to receive HTTP 200 response: got 404; class=Net (12)`——既不说哪个 URL，也不说它以为是哪种协议。同一个 `cargo fetch --locked` 实测：裸 URL 12 秒失败，`sparse+` 45 秒拉完 451 个 crate |
+| D359 | 12-04 | **不用 `CARGO_REGISTRIES_CRATES_IO_INDEX`，用 `source.crates-io` replacement** | 前者是给源**改名**，而 `Cargo.lock` 有 451 处写着 `registry+https://github.com/rust-lang/crates.io-index`；改名等于重写锁文件，replacement 不用改。锁文件是契约，不能为了迁就一次构建动它 |
+| D360 | 12-04 | **构建与运行都是 `debian:bookworm-slim`，不用 Alpine** | web/e2e 的浏览器套件在镜像里跑：放到节点上跑要多装 Rust/Node/pnpm/Chromium 四样东西，各有各的镜像问题，而且测的二进制不是镜像里的那个。Linux 版 Chromium 是 glibc 的；在 Alpine 上跑要 `gcompat` 加整套 glibc 依赖，**在被测物底下垫一层翻译层**，这是测试最不能有的东西。Debian 把 glibc、apt 的 Chromium 依赖和 Rust 工具链放在同一个发行版里 |
+| D361 | 12-04 | **浏览器由 `docker/browsers.sh` 装，不用 `playwright install`** | 两条实测：`cdn.playwright.dev` 307 到 `storage.googleapis.com`，37 KB/s，196 MB 要九十分钟；`cdn.npmmirror.com/binaries/playwright/` 有 `builds/cft/153.0.8010.12/linux64/` 而**没有 `linux-arm64/`**（148/151/152 也没有，159 才有）。同一个浏览器的 Google 桶被镜像在 `cdn.npmmirror.com/binaries/chrome-for-testing/`，两个架构都有，四个文件的 `Content-Length` 与上游逐一相同 |
+| D362 | 12-04 | **浏览器目录与版本从 `playwright install --dry-run` 读，不在这里重算** | Playwright 的目录名是 `<name 里的 - 换 _>-<revision>`，版本在装好的 `browsers.json` 里；这两条规则写在 `playwright-core/lib/coreBundle.js` 的 `readDescriptors` 和 `_downloadURLs` 里。**在脚本里再写一遍就是第二个真相源**，Playwright 一升级就漂。`--dry-run` 不下载，只打印「装到哪」和「从哪下」，所以脚本只改写 origin，别的都跟着它走；最后一步再问一次并断言每个目录都被填过 |
+| D363 | 12-04 | **`INSTALLATION_COMPLETE` 与 `DEPENDENCIES_VALIDATED` 两个标记必须写** | 不是装饰。前者是 Playwright 判断「这个目录装完了」的唯一依据，缺了它下次 install 会删掉整个目录、启动也会拒绝；后者阻止每次启动都重新 `ldd` 一遍。后者只在可执行文件真的跑起来并答了 `--version` 之后才写——这正是「下载成功」变成「浏览器能跑」的那一步，架构错了或缺库会在这里停，并指名道姓 |
+| D364 | 12-04 | **e2e 是 Dockerfile 的 `--target e2e`，不是节点上的一个步骤** | 之前的做法是编完镜像再 `docker run -v $PWD:/src` 跑套件——那测的是工作树里的文件，不是镜像里的字节。`--target e2e` 是同一批层，`KITE_BIN` 指向刚编出来的 `/src/target/release/kite`，于是**浏览器驱动的二进制与镜像要发的是同一份**；而且第二次 `docker build` 直接复用全部层，只多一个 runtime 阶段 |
+| D365 | 12-04 | **`admin` 阶段不再钉 `$BUILDPLATFORM`** | 钉它本来是「产物每个平台一样，编一次就够」，但那只有在**一台机器编两个目标**时才成立，而现在是一个架构一个节点（D356），那里两者本来就相等。钉着在一个架构上没有任何收益，在模拟下反而会悄悄编出错的东西——`pnpm install` 已经挂过一次。不钉就是原生 |
+| D366 | 12-04 | **每个 stage 重复写一遍 ARG 默认值** | 第一个 `FROM` 之前声明的 `ARG` 只是 `FROM` 行的默认值；一个 stage 不重新声明就拿到**空字符串**，而空的 `DEBIAN_MIRROR`/`NODE_MIRROR` 会静默退回官方主机。`docker build .` 不带任何参数时必须是快的那条路，不是慢的那条 |
+| D367 | 12-04 | **三个装 Node 的 stage 共用一个 `docker/node.sh`** | 同一个 Node 版本出现在 admin、build、e2e 三个 stage 里；抄三遍就要修两次。真正必须一致的是那一行版本回读（`node --version` 对上 `NODE_VERSION` 才继续），因为镜像来源过期就是「admin 悄悄变了」 |
+| D368 | 12-04 | **job 超时 4h，并每 60 秒打一次心跳** | 平台默认 2h、且「十分钟没输出就杀」。镜像构建二十分钟、套件几分钟，两件事在一个 job 里做完，所以两个限制一起抬。心跳是给静默的层打的：`--progress=plain` 只在步骤开始和结束说话，中间那段就是十公里的沉默 |
+| D369 | 12-04 | **``$`` 兜底分支发布，``"cnb-*"`` 只编不推** | 这个仓库的第一个分支就是默认分支，它的名字在它存在之前没人知道，所以 ``$`` 是唯一能命中它的写法。工作分支必须能证明镜像编得出来、跑得起来，但不能覆盖默认分支发过的 tag（D353 的同一条理由） |
+| D370 | 12-04 | **push 只要 `docker` 服务，`vscode` 只给 workspace 条目** | 实测：带 `services: [vscode, docker]` 的 push 在 35 分钟后仍是 `pending`，arm64 那一半已经是 `skipped`——开发环境在等人接上来。push 不该等一个人，所以两个入口分开 |
+| D371 | 12-04 | **冒烟步骤用 `--addr 127.0.0.1 --port 1717`，且 `git --version` 绕过 entrypoint** | 一是 `--addr 127.0.0.1:1717` 在旧二进制上被读成 `[127.0.0.1:1717]:1717`（`spelled_addr` 修好之前），两种拼法都收（D350）但两段式不会歧义。二是 entrypoint 对不认识的命令会在 `/data` 里建站；问镜像「你的 git 是哪版」不该留下一个站点 |
+| D372 | 12-04 | **镜像里必须有 git，且用发行版那个** | `kite` 有三处 shell 出去调 git：`build` 记下 HEAD、`init` 打第一个 commit、`publish` 提交内容。为此从源码静态编一个 git 是能做的（本轮真写过、也真编过），但它要 `zlib-static`、`NO_REGEX=NeedsStartEnd`、`-std=gnu17`（gcc 15 的 C23 把 `thread_local` 变成关键字，而 git 2.47.1 拿它当结构体名）。用 apt 的 git 就一条依赖，而且 `git --exec-path` 打出来就能证明没有第二份。那个阶段最后**没留在 Dockerfile 里**：不参与构建的配方会腐，而它要绕的四个坑已经写在这条里了 |
 ---
 
 ## 7. 未决问题
@@ -7802,5 +7895,41 @@ $ KITE_BIN=s73-stamped playwright test --workers=1 -> 21 passed (3.2m)
     跑 `go test -race ./...` 并 `go build ./cmd/kite` 后再 `build --verify`，而 `image`
     job 构建的是 `Dockerfile`——现在是 Rust 的。**gate 验的不是它 gate 的东西。** 只要
     Go 还在树里，这条不算致命（Rust 有自己的 CI job），但 `--impl` 一退役就必须一起改：
-    verify 换成 `cargo test --workspace` + `cargo build --release -p kite-cli` + 对 Rust
+    verify 换成 `cargo test --workspace` + `cargo build --release --p kite-cli` + 对 Rust
     二进制跑 `build --verify`。S73 只修了 registry（只推 ghcr），没有碰这条。
+
+245. **新的 `Dockerfile` 还没在真机上编过一次（S90）**：本机没有 Docker，所以能做的都做了——
+    `docker/dockerfile-check.py`（指令完整、COPY 源存在、每个 stage 声明它读的变量）、
+    `docker/cnb-check.py`（六个 job 步骤一致、mirror 一个不少）、`docker/browsers-test.sh`
+    （真跑 `browsers.sh`，用替身顶 Playwright），加上一份**完整的 release 构建**
+    （空 `CARGO_HOME` + `sparse+` rsproxy + 干净 target，5m23s 成功，版本戳对）。
+    **没做的：`docker build .`。** 第一推要盯三处：`apt-get update` 在 bookworm 上的
+    `-security` 路径、`rustup` 在 `rsproxy` 上的 `RUSTUP_DIST_SERVER`、以及 arm64 上
+    Chromium 的 `--version` 是否真能起来。
+
+246. **`docker-compose.yaml` 指着 `ghcr.io`，而 CNB 发的是自己的 registry（S90）**：
+    GitHub Actions 在这个 fork 上不跑（D357），所以 `ghcr.io/bailangvvkruner/kite:latest`
+    只会在有另一条路径推它时存在。两处 `:latest` 各自漂移是 D355 反对过的事，只是现在
+    多了一个真正的第二处。要么 compose 改指 CNB 的地址，要么在 `$` 分支上同时推两处。
+    改一条文档里的默认地址，比同时维护两个 registry 便宜。
+
+247. **`gitsrc` 阶段已被删掉，留下的只有它要绕的四个坑（S90）**：本轮试过从源码静态编
+    git（`zlib-static`、`NO_REGEX=NeedsStartEnd`、`-std=gnu17`、C23 的 `thread_local`
+    撞上 git 2.47.1 的结构体名），它真编过，但最终改成用 apt 的 git（D372）。那个阶段
+    **不在文件里**，因为不参与构建的配方会腐。这四个事实记在 D372 里；下次真要静态 git
+    就从那里重新搭一遍。
+
+248. **e2e 的 21 条没有被 `--target e2e` 逐个确认过（S90）**：套件的条数是从
+    `web/e2e/*.spec.ts` 的 `test(` 数出来的（2+9+1+2+1+1+1+1+3=21），不是从一次真实的
+    运行里读出来的。第一次 `--target e2e` 成功之后应该把这个数字写进这里，之后仍然是
+    21 就是没漏跑、变了就是套件改了。
+
+249. **`clang-sys` 的 `LIBCLANG_PATH` 报错会让人去装 LLVM，而本仓库不需要（S90）**：
+    依赖树里有 `turso_sdk_kit → bindgen → clang-sys`，而 `clang-sys` 的 build script
+    在找不到 libclang 时会 `panic!`，报错点名 `LIBCLANG_PATH`。这一点已经写进 Dockerfile
+    的 `rustup` 那一层旁边（原因：`bindgen` 的默认 feature 含 `runtime`，走 `libloading`
+    在运行时加载）。但**这仍然是个只能靠注释拦住的陷阱**：如果哪天有人把 `bindgen` 的
+    `default-features` 关掉，或者在 workspace 里开 `static`，构建就会在 clang-sys 里
+    panic，而报错不会说“你不该装 LLVM”。触发它的症状是 `clang-sys` 的 build script
+    退出码 101 加一行 `called \`Result::unwrap()\` on an \`Err\` value: "couldn't find any
+    valid shared libraries matching: ['libclang.so', ...]"`。

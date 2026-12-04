@@ -114,6 +114,19 @@ docker:
 		--build-arg DATE=$(DATE) \
 		-t $(IMAGE):$(VERSION) -t $(IMAGE):latest .
 
+# docker-check is the part of `docker` that finishes in seconds and needs no
+# Docker: the Dockerfile's instruction sequence, its COPY sources and the
+# arguments each stage declares; .cnb.yml's job shapes; and the browser installer
+# run against a stand-in for Playwright. Each covers a mistake that has already
+# cost this project a build, so it belongs before the twenty-minute one rather
+# than after it. PYTHON is only needed by the first two.
+PYTHON ?= python3
+
+docker-check:
+	$(PYTHON) docker/dockerfile-check.py
+	$(PYTHON) docker/cnb-check.py
+	sh docker/browsers-test.sh
+
 clean:
 	rm -rf bin coverage.out
 

@@ -5,51 +5,121 @@
 # compiled cmd/kite; both were multi-stage with the admin built first, so the
 # shape is the same and the reasons are recorded in place.
 #
-# Build stage: alpine:latest. Runtime stage: busybox:musl. Both are musl, so the
-# binary is linked against the same libc it runs on -- there is no second
-# toolchain between compiling and running.
+# Stages, and what uses them:
 #
-# What busybox costs, said here rather than discovered later: it carries no
-# package manager and no git, and `kite` shells out to git in three places that
-# matter in a container -- `build` records the head, `init` makes the first
-# commit, `publish` commits content. So this image builds git from source in its
-# own stage and copies the one binary in. Everything else kite runs is the
-# kernel, plus `xdg-open` only when `serve --open` is asked for, which a
-# container never does.
+#   admin   the studio, built from web/ (Node)          plain `docker build .`
+#   build   the server, compiled for this platform      plain `docker build .`
+#   e2e     the same server, driven in a browser        `--target e2e`
+#   (last)  the image that ships
 #
-# Both versions below are pinned for the reason they are pinned everywhere else
-# in this repository: the same commit should produce the same image next year.
-# RUST_VERSION must match rust-toolchain.toml if one is added; NODE_VERSION
-# must match web/.nvmrc, which is 22.19.0.
+# Build and runtime are both debian:bookworm-slim. The binary is linked against
+# the same glibc it runs on -- there is no second toolchain between compiling
+# and running, and nothing is emulated.
+#
+# WHY DEBIAN AND NOT ALPINE (D370). The browser suite in web/e2e runs inside this
+# image. Running it outside would need a Rust toolchain, Node, pnpm and a
+# Chromium download on the build node -- four more things to install, each with
+# its own mirror question -- and it would then test a binary the image does not
+# contain. Chromium for Linux is built against glibc; running it on Alpine means
+# `gcompat` plus the whole glibc dependency set, a translation layer underneath
+# the thing being tested, which is exactly what a test must not have. Debian
+# brings glibc, apt's Chromium dependencies and a Rust toolchain from one
+# distribution.
+#
+# The runtime stage carries what the binary needs and nothing else: git, because
+# `kite` shells out to it in three places that matter in a container (`build`
+# records the head, `init` makes the first commit, `publish` commits content);
+# curl, for the healthcheck; tzdata, because dates are rendered in a zone; and
+# certificates, so `publish` can push over https. Everything else kite runs is
+# the kernel, plus `xdg-open` only when `serve --open` is asked for, which a
+# container never does. None of the browser's libraries are here: the suite runs
+# in the `e2e` stage, whose output does not reach this one, so a server asked
+# only to serve does not carry them.
+#
+# Every version below is pinned for the reason it is pinned everywhere else in
+# this repository: the same commit should produce the same image next year.
+# DEBIAN_VERSION is a release and not `latest`; NODE_VERSION must match
+# web/.nvmrc, which is 22.19.0.
 
-ARG ALPINE_VERSION=latest
-ARG BUSYBOX_VERSION=musl
+ARG DEBIAN_VERSION=bookworm-slim
 ARG NODE_VERSION=22.19.0
+ARG PNPM_VERSION=10.11.1
 ARG RUST_VERSION=1.90.0
-ARG GIT_VERSION=2.47.1
 
-# Where `apk` fetches from. A build on a fast network can set it to empty and
-# get the distribution's own CDN; this one cannot, and the reason is measured:
-# a build spent 977 seconds inside a single `apk add` and was then killed for
-# printing nothing for ten minutes, at package 15 of 51, on a native node with
-# no emulation involved. A mirror is a build setting, not a property of the
-# product, so nothing about the resulting image depends on it.
-ARG APK_MIRROR=https://repo.huaweicloud.com/alpine
+# Where the network fetches from. A build on a fast network can leave these at
+# the official hosts; the node this runs on cannot, and each is measured.
+#
+#   * one package install spent 977 seconds and was then killed for printing
+#     nothing for ten minutes, on a native node with no emulation;
+#   * a `.crate` from `static.crates.io` arrived at 65 KB/s while the same crate
+#     from `rsproxy.cn` arrived at 2.2 MB/s, and this tree has 451 of them;
+#   * Chromium from `cdn.playwright.dev` arrives at 37 KB/s -- ninety minutes for
+#     the 196 MB Linux build -- and the mirror of that CDN has no arm64 browser.
+#
+# Mirrors are build settings, not properties of the product: nothing about the
+# resulting image depends on them, and an empty value means "the official host",
+# so the recipe still works from outside the mainland.
+ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+ARG NODE_MIRROR=https://mirrors.cloud.tencent.com/nodejs-release
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
+ARG CRATES_MIRROR=https://rsproxy.cn/index
+# The Chrome for Testing builds, mirrored. A different path from Playwright's own
+# because measured: `cdn.npmmirror.com/binaries/playwright/builds/cft/` carries
+# the x86_64 browser and no arm64 one, while
+# `cdn.npmmirror.com/binaries/chrome-for-testing/` carries both, at the same
+# Content-Length as Google's bucket. docker/browsers.sh says the rest.
+ARG CFT_MIRROR=https://cdn.npmmirror.com/binaries/chrome-for-testing
 
-# The same list for both Alpine stages. `apk update` decides: a candidate that
-# cannot serve its index is skipped and the next is tried, so a mirror that is
-# unreachable from one network does not turn into "no such package: build-base"
-# on another. The distribution's own repositories are the fallback and are never
-# removed.
+# The installer the three Node-bearing stages share, so that they cannot end up
+# with three ideas of which Node is pinned. It is a file because `RUN . file` is
+# how a shell script gets to set up a stage.
+FROM debian:${DEBIAN_VERSION} AS node
+COPY docker/node.sh /usr/local/lib/kite/node.sh
 
 # The admin is compiled into the binary, so it has to exist first. Its own stage
-# keeps Node out of the other two. It is the same bytes for every platform, so
-# it is built once, on the machine running the build: under emulation pnpm
-# install can hang.
-FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS admin
+# keeps Node out of the other two.
+#
+# Not pinned to $BUILDPLATFORM. It was, on the theory that the bundle is the same
+# bytes everywhere and should be built once -- but that holds only when one
+# machine builds both targets, and this one does not: each architecture is built
+# on a node of its own (D356), where $BUILDPLATFORM and $TARGETPLATFORM are the
+# same thing. The pin bought nothing there and would quietly produce the wrong
+# thing under emulation, where `pnpm install` has already hung once. Unpinned,
+# the stage runs natively either way.
+FROM node AS admin
+# Every stage repeats the defaults rather than inheriting them: an ARG declared
+# before the first FROM is a default for the FROM lines only, so a stage that does
+# not declare one again gets an empty string and silently falls back to the
+# official host. A plain `docker build .` with no arguments should be the fast
+# path here, not the slow one.
+ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+ARG NODE_VERSION=22.19.0
+ARG PNPM_VERSION=10.11.1
+ARG NODE_MIRROR=https://mirrors.cloud.tencent.com/nodejs-release
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+
+ENV NODE_VERSION=${NODE_VERSION} \
+    PNPM_VERSION=${PNPM_VERSION} \
+    NODE_MIRROR=${NODE_MIRROR} \
+    NPM_REGISTRY=${NPM_REGISTRY}
+
+RUN set -eu; \
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
+      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
+        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
+        > /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl unzip xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    . /usr/local/lib/kite/node.sh; \
+    install_node
+
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
@@ -64,64 +134,108 @@ RUN pnpm build
 # cc that links them.
 #
 # Emulation turned out to be unusable rather than merely slow: the arm64 half
-# printed nothing for ten minutes while `apk add` worked, and the build platform
-# kills a silent stage. So the image is now built on a node of each architecture
-# (D356), where this stage needs no emulation at all -- and keeping it unpinned
-# is what makes that work, because the compiler that runs is the one native to
-# the node rather than the one native to some other machine.
-FROM alpine:${ALPINE_VERSION} AS build
+# printed nothing for ten minutes while a package install worked, and the build
+# platform kills a silent stage. So the image is now built on a node of each
+# architecture (D356), where this stage needs no emulation at all -- and keeping
+# it unpinned is what makes that work, because the compiler that runs is the one
+# native to the node rather than the one native to some other machine.
+FROM node AS build
 ARG TARGETPLATFORM
-ARG APK_MIRROR
+ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+ARG RUST_VERSION=1.90.0
+ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
+ARG CRATES_MIRROR=https://rsproxy.cn/index
 
-# Point apk at a mirror that answers, then fetch the index.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER}
+
+# Point apt at a mirror that answers, then fetch the index. The `-security` suite
+# is on the same host with the suite name inserted before it, which is how the
+# distribution's own sources.list spells it; every line is derived from
+# DEBIAN_MIRROR, so an empty value leaves the distribution's own host in place.
 #
-# Two `sed` calls rather than one flag, because each is doing something
-# different and the second is the one that is easy to miss:
-#
-#   1. replace whatever host is in the file with the mirror, keeping the path
-#      (`https://dl-cdn.alpinelinux.org/alpine/v3.24/main` becomes the mirror's
-#      path for the same release, so it works whatever ALPINE_VERSION is);
-#   2. uncomment the community line. Alpine ships it commented out, and a
-#      package that lives in community -- `cmake` is not in main -- then reads
-#      as "no such package", which is a confusing way to say "the repository
-#      is not enabled";
-#
-# `apk update` is not silenced. A step that fails silently is what turned a
-# missing mirror into "no such package: build-base" with no line saying why.
-ARG APK_MIRROR=https://repo.huaweicloud.com/alpine
+# `apt-get update` is not silenced. A step that fails silently is what turned a
+# missing mirror into "no such package: build-essential" with no line saying why.
 RUN set -eu; \
-    sed -i "s#https\?://[^ ]*/alpine#$APK_MIRROR#g" /etc/apk/repositories; \
-    sed -i '/community/s/^#//' /etc/apk/repositories; \
-    cat /etc/apk/repositories; \
-    apk update
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
+      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
+        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
+        > /etc/apt/sources.list; \
+    fi; \
+    cat /etc/apt/sources.list; \
+    apt-get update
 
-# build-base is musl-gcc, make and the musl headers: exactly what zstd-sys and
+# build-essential is gcc, make and the glibc headers: exactly what zstd-sys and
 # turso_core need, since both compile C. cmake is for the crates that probe for
-# it. pkgconf, openssl-dev and zlib-dev are for the -sys crates that look for
+# it. pkg-config, libssl-dev and zlib1g-dev are for the -sys crates that look for
 # headers -- without them a build fails late with a message about a header
-# instead of about a missing package.
-#
-# tzdata and ca-certificates are not for the build: they are copied into the
-# runtime stage, which has no package manager to install them with.
-RUN apk add --no-cache \
-        build-base \
+# instead of about a missing package. git is here, and in the runtime stage,
+# because the suite runs in this one: `kite` shells out to git for `init`,
+# `build` and `publish`, and the suite does all three. unzip is for the browser in
+# the `e2e` stage, which inherits this layer rather than installing it again.
+RUN set -eu; \
+    apt-get install -y --no-install-recommends \
+        build-essential \
         ca-certificates \
         cmake \
         curl \
         git \
+        libssl-dev \
         perl \
-        pkgconf \
-        openssl-dev \
-        tzdata \
-        zlib-dev
+        pkg-config \
+        unzip \
+        xz-utils \
+        zlib1g-dev; \
+    rm -rf /var/lib/apt/lists/*
 
-ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH
-
-ARG RUST_VERSION
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-    sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+# Rust from rustup, pinned to RUST_VERSION, from a mirror of the release channel
+# named by RUSTUP_DIST_SERVER.
+#
+# WHY THERE IS NO libclang HERE, AND WHY THAT IS FINE. The dependency tree pulls
+# in `bindgen` (turso_sdk_kit is its build-dependency), and `bindgen` pulls in
+# `clang-sys`, whose build script panics when it cannot find a libclang to link
+# against -- with a message naming `LIBCLANG_PATH`, which reads like a missing
+# package this image should install. It should not. `bindgen`'s own default
+# feature list includes `runtime`, which maps to `clang-sys/runtime`, and in that
+# mode clang-sys loads libclang with `libloading` at run time rather than linking
+# to it at build time. Verified both ways on this repository's own lock file:
+#
+#   clang-sys feature "libloading"     <- bindgen feature "runtime"
+#   clang-sys feature "runtime"          <- turso_sdk_kit (build-dependency)
+#
+# A one-crate probe with `bindgen = "0.69.5"` compiles here with no libclang
+# installed and no `llvm-config` on PATH (it prints a warning about the latter and
+# finishes); the same probe with `default-features = false` panics in
+# clang-sys's build script. So the warning below is expected and the fix for a
+# genuine failure would be to stop binding generation from running at all, not to
+# install an LLVM toolchain this image has no other use for.
+#
+# The crate registry is redirected through a `source.crates-io` replacement
+# rather than `CARGO_REGISTRIES_CRATES_IO_INDEX`, because the latter renames the
+# source and `Cargo.lock` names
+# `registry+https://github.com/rust-lang/crates.io-index` in 451 places -- a
+# rename is a lockfile rewrite, a replacement is not.
+#
+# `sparse+` is not decoration. Without it cargo reads the replacement as a *git*
+# index and asks for it with git's protocol; rsproxy answers 404 and the error
+# reads "failed to receive HTTP 200 response: got 404; class=Net (12)", naming
+# neither the URL it was unhappy about nor the scheme it assumed. Measured both
+# ways with this repository's own `cargo fetch --locked`: as a bare URL it fails
+# in twelve seconds, with `sparse+` the same 451 crates arrive in forty-five.
+RUN set -eu; \
+    mkdir -p "$CARGO_HOME"; \
+    if [ -n "$CRATES_MIRROR" ]; then \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "sparse+%s/"\n' \
+        "$CRATES_MIRROR" > "$CARGO_HOME/config.toml"; \
+      cat "$CARGO_HOME/config.toml"; \
+    fi; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+      sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" --no-modify-path; \
+    rustc -vV; cargo -V
 
 WORKDIR /src
 # The manifests alone first: dependencies change far less often than the code
@@ -145,18 +259,19 @@ COPY rust/ ./
 # crates/kite-cli, which is /src/web/dist here -- the admin stage's output.
 COPY --from=admin /src/web/dist ./web/dist
 
-# Stamped rather than read from the repository: .git is not in the build
-# context, and an image should know what it is without carrying history.
+# Stamped rather than read from the repository: .git is not in the build context,
+# and an image should know what it is without carrying history.
 ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
 
 # The release profile in rust/Cargo.toml sets strip = "symbols" and debug =
-# false. The image keeps them: a stripped binary is 3 MB smaller and this one is
+# false. The image keeps them: a stripped binary is 3 MB smaller, and this one is
 # copied into a runtime stage that has no debugger in it anyway.
+#
 # No --target: this stage runs the target platform's own rustc, so the host
-# triple it was bootstrapped for is already the musl one the runtime stage
-# needs. Passing --target would only add a path to a second std.
+# triple is already the one the runtime stage needs. Passing --target would only
+# add a path to a second std.
 RUN set -eu; \
     echo "building on $(rustc -vV | grep host)"; \
     KITE_VERSION="$VERSION" KITE_COMMIT="$COMMIT" KITE_DATE="$DATE" \
@@ -165,105 +280,153 @@ RUN set -eu; \
     cp target/release/kite /out/kite; \
     ls -l /out/kite
 
-# git, built statically so the runtime stage needs no package manager. Alpine's
-# own git is dynamically linked against musl and the libraries it pulls in; the
-# entire point of this stage is one file that busybox can run.
+# The browser suite, in a target of its own: a test suite is not part of the
+# product, so `docker build .` builds the server and `docker build --target e2e .`
+# builds the server and then drives it in a browser.
 #
-# Deliberately NOT --platform=$BUILDPLATFORM. That flag was a real mistake:
-# git was compiled once for the runner's own architecture and then
-# COPY'd into a runtime stage built for TARGETPLATFORM, so the arm64 image
-# would have carried an amd64 (or the reverse) executable. A stage whose output
-# is copied into the final image has to be built for that image's platform; the
-# only stage that may be pinned to BUILDPLATFORM is one whose output never
-# leaves the builder. Under QEMU this costs a few minutes, and the alternative
-# costs a wrong binary in half the published images.
-FROM alpine:${ALPINE_VERSION} AS gitsrc
-ARG GIT_VERSION
-ARG APK_MIRROR
+# Everything a browser needs is installed here rather than in `build`, so the
+# shipped image carries none of it.
+#
+# The suite drives `/src/target/release/kite` -- the binary this very image is
+# made from, studio and all -- because KITE_BIN is set. Without it,
+# web/e2e/global-setup.ts would rebuild both, and the suite could pass against a
+# bundle newer or older than the binary under test.
+#
+# `CI=1` is Playwright's own switch for one retry and no `forbidOnly`; the line
+# reporter because a build log is read as text; two workers on a four-core node
+# because playwright.config.ts records what a merely busy machine did to a
+# parallel run.
+FROM build AS e2e
+ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+ARG NODE_VERSION=22.19.0
+ARG PNPM_VERSION=10.11.1
+ARG NODE_MIRROR=https://mirrors.cloud.tencent.com/nodejs-release
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG CFT_MIRROR=https://cdn.npmmirror.com/binaries/chrome-for-testing
+
+ENV CI=1 \
+    KITE_BIN=/src/target/release/kite \
+    NODE_VERSION=${NODE_VERSION} \
+    PNPM_VERSION=${PNPM_VERSION} \
+    NODE_MIRROR=${NODE_MIRROR} \
+    NPM_REGISTRY=${NPM_REGISTRY} \
+    CFT_MIRROR=${CFT_MIRROR} \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+# The browser's own libraries, from Playwright's own list for a Debian Chromium
+# (playwright-core/lib/coreBundle.js, `nativeDeps` under `debian12-x64`, which
+# arm64 shares) answered by apt rather than by `playwright install --with-deps`,
+# which would run apt for us but expects a package manager the shipped image does
+# not have. It is `libasound2` and not `libasound2t64`: that is the bookworm name,
+# and the t64 rename belongs to trixie.
+RUN set -eu; \
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
+      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
+        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
+        > /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        fonts-liberation \
+        fonts-noto-color-emoji \
+        fonts-wqy-zenhei \
+        libasound2 \
+        libatk-bridge2.0-0 \
+        libatk1.0-0 \
+        libatspi2.0-0 \
+        libcairo2 \
+        libcups2 \
+        libdbus-1-3 \
+        libdrm2 \
+        libfontconfig1 \
+        libfreetype6 \
+        libgbm1 \
+        libglib2.0-0 \
+        libnspr4 \
+        libnss3 \
+        libpango-1.0-0 \
+        libx11-6 \
+        libxcb-shm0 \
+        libxcb1 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxext6 \
+        libxfixes3 \
+        libxkbcommon0 \
+        libxrandr2; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN . /usr/local/lib/kite/node.sh && install_node
+
+WORKDIR /src/web
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+
+# The browsers, from the mirror that has both architectures. See
+# docker/browsers.sh: Playwright's own CDN is too slow from here and its mirror
+# has no arm64 build, so the Chrome for Testing files are fetched from the mirror
+# that does and unpacked where Playwright says it looks. What it installs is
+# Chromium, the headless shell the suite actually launches, and the 2 MB ffmpeg
+# that Playwright puts beside every browser -- no Firefox, no WebKit, and
+# nothing that is not in the dry run's own list.
+#
+# `docker/browsers-test.sh` runs this against a stand-in for Playwright, so the
+# parsing and the layout are checked without a twenty-minute build.
+COPY docker/browsers.sh /usr/local/lib/kite/browsers.sh
+RUN sh -eu /usr/local/lib/kite/browsers.sh
+
+# Only the test sources: the studio the suite talks to is the one compiled into
+# the binary above, and copying web/src here would suggest otherwise.
+COPY web/e2e ./e2e
+COPY web/playwright.config.ts ./
+RUN set -eu; \
+    pnpm exec playwright test --reporter=line --workers=2; \
+    echo "the browser suite passed against $KITE_BIN"
+
+# The runtime image.
+#
+# Debian installs git from the distribution, which is the whole difference
+# between this stage and the busybox one it replaced: no compiled git, no second
+# copy of it, and the same 1717 uid, so a volume an older container created is
+# still owned by the user that runs now.
+FROM debian:${DEBIAN_VERSION}
+ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN set -eu; \
-    sed -i "s#https\?://[^ ]*/alpine#$APK_MIRROR#g" /etc/apk/repositories; \
-    sed -i '/community/s/^#//' /etc/apk/repositories; \
-    apk update
-# zlib-static, deliberately. git links zlib unconditionally (`EXTLIBS += -lz`,
-# and there is no NO_ZLIB), and `build-base` brings only the shared libz, so
-# `LDFLAGS=-static` cannot resolve it and the link fails with exit code 2 --
-# which is what happened: the first real image build got this far and stopped
-# here, forty-two seconds in, and the error read `make ... did not complete
-# successfully` with no line of the compiler's own.
-RUN apk add --no-cache build-base curl tar zlib-static && \
-    curl -sSfL "https://github.com/git/git/archive/refs/tags/v${GIT_VERSION}.tar.gz" | \
-        tar -xz -C / && \
-    mv "/git-${GIT_VERSION}" /git
-WORKDIR /git
-# The link flags are how a musl build becomes one file: -static on the link, and
-# -Os for size. NO_OPENSSL and NO_CURL keep libssl and libcurl out of a binary
-# that must stand alone; NO_EXPAT drops the other shared dependency git would
-# otherwise pull in. zlib stays, because git cannot do without it, and it is the
-# static archive that `zlib-static` provides.
-#
-# NO_REGEX=NeedsStartEnd because musl's regex does not implement REG_STARTEND
-# and git refuses to build without it:
-#
-#   git-compat-util.h:1386:2: error: #error "Git requires REG_STARTEND support.
-#   Compile with NO_REGEX=NeedsStartEnd"
-#
-# -std=gnu17 because Alpine 15 is gcc 15, whose default is C23
-# (`__STDC_VERSION__ 202311L`) and in C23 `thread_local` is a keyword -- so
-# git 2.47.1's `struct thread_local { ... }` in builtin/index-pack.c stops
-# being a struct declaration and becomes a syntax error:
-#
-#   builtin/index-pack.c:97:8: error: expected '{' before 'thread_local'
-#
-# Both were found by running this recipe in alpine:latest on a real machine
-# rather than guessing: thirteen compiler errors, of which these two causes
-# explain all of them.
-#
-# No `| tail` here. In /bin/sh the exit status of a pipeline is the status of
-# its last command, so `make ... | tail -n 20` reports whatever `tail` thought
-# and a failed build reads as a successful one -- the failure then arrives from
-# `make install`, twenty lines of the real error having been thrown away. The
-# log is long and that is fine; a build log that lies about its result is not.
-RUN set -eu; \
-    make -j"$(nproc)" \
-        NO_REGEX=NeedsStartEnd \
-        NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
-        NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
-        prefix="/usr/local" \
-        CFLAGS="-Os -std=gnu17" LDFLAGS="-static" \
-        all; \
-    make \
-        NO_REGEX=NeedsStartEnd \
-        NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 \
-        NO_OPENSSL=1 NO_CURL=1 NO_INSTALL_HARDLINKS=1 \
-        prefix="/usr/local" \
-        CFLAGS="-Os -std=gnu17" LDFLAGS="-static" \
-        install; \
-    ls -l /usr/local/bin/git
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
+      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
+        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
+        > /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        tzdata; \
+    rm -rf /var/lib/apt/lists/*; \
+    # Printed rather than assumed: `publish` is half a kite without git, and the
+    # line `git --exec-path` prints is the one that says whether a second copy is
+    # there when it should not be.
+    git --version; \
+    git --exec-path
 
-FROM busybox:${BUSYBOX_VERSION}
-
-# busybox:musl has no passwd file and no apk, so the user is made by writing
-# /etc/passwd directly rather than by adduser -- busybox's adduser would itself
-# need the file to exist first.
-COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=build /out/kite /usr/local/bin/kite
-COPY --from=gitsrc /usr/local/bin/git /usr/local/bin/git
-COPY --from=gitsrc /usr/local/libexec/git-core /usr/local/libexec/git-core
 COPY docker/entrypoint.sh /usr/local/bin/kite-entrypoint
-# ca-certificates, so `publish` can push over https. Copied from the build stage
-# because busybox has no package manager to install them with.
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-# busybox:musl has no /etc/passwd entry for an unprivileged user and no apk to
-# make one with, so the file is written directly. The numeric USER below is what
-# matters at run time; these lines make `id` and `whoami` agree with it inside a
-# shell.
+# An unprivileged user, made with useradd now that there is a package manager to
+# make it with. 1717 is what every published image has used, so a volume created
+# by an older container is still owned by the user that runs now.
 RUN set -eu; \
+    groupadd --gid 1717 kite; \
+    useradd --uid 1717 --gid 1717 --home-dir /data --shell /bin/sh --create-home kite; \
     mkdir -p /data; \
-    grep -q '^kite:' /etc/passwd || printf 'kite:x:1717:1717:kite:/data:/bin/sh\n' >> /etc/passwd; \
-    grep -q '^kite:' /etc/group  || printf 'kite:x:1717:\n' >> /etc/group; \
-    chmod +x /usr/local/bin/kite /usr/local/bin/kite-entrypoint /usr/local/bin/git
+    chown 1717:1717 /data; \
+    chmod +x /usr/local/bin/kite /usr/local/bin/kite-entrypoint
 
 WORKDIR /data
 VOLUME /data
@@ -271,11 +434,11 @@ VOLUME /data
 USER 1717:1717
 EXPOSE 1717
 
-# busybox's own wget, so the healthcheck needs nothing installed. It asks for the
-# site, which answers whether or not the studio is mounted and whether this
+# curl, because the image already has it and busybox's wget is gone. It asks for
+# the site, which answers whether or not the studio is mounted and whether this
 # server has been claimed.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:1717/ || exit 1
+    CMD curl -fsS -o /dev/null http://127.0.0.1:1717/ || exit 1
 
 ENTRYPOINT ["kite-entrypoint"]
 CMD ["serve"]

@@ -5911,3 +5911,178 @@ v2rayN、AweSun、两个 Pi Desktop，每个 e2e 站点都要 `rebuilt 46 file(s
   可以让"CI 会跑"这句话沉默地失效几个月。
 - **#251**：e2e 并行红、串行绿时，先换一个已知绿的旧二进制对比——它把"产品变了"
   和"机器忙了"这两件事分开，而这正是上一轮那个二进制存在的意义。
+
+## S90（2026-12-04）：一个镜像的四种"看起来对"，以及三份能跑的检查
+
+用户的要求是四个词：**镜像 CNB 编译、不要空跑、e2e 也要、纯 rust**。
+
+S73 已经把镜像写成 Alpine + 静态 git + busybox 运行时，也能编出来。这一轮要改的
+不是"能不能编"，而是另外三件事：镜子要在 **CNB** 上编（GitHub Actions 在这个
+fork 上根本不跑）、**e2e 必须在镜像里跑**、以及"不要空跑"——每次 push 都得真的
+产出镜像并真的测过它。
+
+本机仍然没有 Docker。所以这一轮的形状和 S73 一样：**写到不需要本地验证也站得住，
+然后把能本地验证的每一条都验证掉**。但这一次"能本地验证"的范围比 S73 大得多，
+因为有三样东西可以在没有 Docker 的情况下真跑：`cargo fetch`、shell 脚本、以及
+YAML 与 Dockerfile 的结构检查。这三样各自抓到了一个真错。
+
+### 一、`sparse+` 不是装饰，是一个 12 秒失败和 45 秒成功之间的差别
+
+Dockerfile 里这一段本来是这样写的：
+
+```sh
+printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' \
+  "$CRATES_MIRROR" > "$CARGO_HOME/config.toml"
+```
+
+`CRATES_MIRROR=https://rsproxy.cn/index`，看起来完全合理。在本机用同一份
+`Cargo.lock` 跑 `cargo fetch --locked`：
+
+```
+$ cargo fetch --locked          # registry = "https://rsproxy.cn/index"
+error: failed to query replaced source registry `crates-io`
+Caused by:
+  failed to fetch `https://rsproxy.cn/index`
+Caused by:
+  failed to receive HTTP 200 response: got 404; class=Net (12)
+                                                                    # 12 秒
+```
+
+报错**既不说它请求了哪个 URL，也不说它以为是哪种协议**。原因是 cargo 把
+replacement 读成了 **git** 索引，于是用 git 的协议去要那个地址。加三个字：
+
+```
+$ cargo fetch --locked          # registry = "sparse+https://rsproxy.cn/index/"
+  Downloaded tokio v1.54.1 (registry `mirror`)
+  Downloaded curve25519-dalek-derive v0.1.1 (registry `mirror`)
+  ...
+                                                                    # 45 秒，451 个
+```
+
+这条如果只是在 Dockerfile 里写完就推，罚的是**一次二十分钟的构建**加一段读不懂的
+日志。而验证它的成本，是一台有 cargo 的机器和 57 秒。
+
+顺带确认了另一半：**不能用 `CARGO_REGISTRIES_CRATES_IO_INDEX`**。它是给源改名，
+而 `Cargo.lock` 有 451 处写着 `registry+https://github.com/rust-lang/crates.io-index`
+——改名就是重写锁文件。replacement 不是改名，锁文件不动。同一份 fetch 证明了两点：
+crate 下得来（走 replacement），且 `--locked` 没有抱怨（锁文件没被动）。
+
+### 二、浏览器：两个镜像，一个有一个没有，而"有"的那个是另一个名字
+
+`playwright install chromium` 在这台机器所在的区域跑不完。三份实测：
+
+| 来源 | 结果 |
+|---|---|
+| `cdn.playwright.dev/.../linux-arm64/chrome-linux-arm64.zip` | 307 → `storage.googleapis.com`，**37 KB/s** |
+| `cdn.npmmirror.com/binaries/playwright/builds/cft/153.0.8010.12/` | **有 `linux64/`，没有 `linux-arm64/`**（148/151/152 也没有，159 才有） |
+| `cdn.npmmirror.com/binaries/chrome-for-testing/153.0.8010.12/` | **两个架构都有**，四个文件 `Content-Length` 与上游逐一相同 |
+
+第二行是最容易踩的：那个路径长得就像 Playwright CDN 的镜像，`builds/cft/`
+一模一样，x86_64 也能下。**只有 arm64 那一个文件是 404**，而报错会发生在
+`playwright install` 里，指向一个 URL，看起来像上游没有这个文件。
+
+所以 `docker/browsers.sh` 做的事是：问 `playwright install --dry-run chromium`
+（不下载，只打印"装到哪"和"从哪下"），把 URL 的 origin 换成镜像，别的都不动。
+
+**为什么不在这里重算目录名和版本号。** 目录名是 `<name 里的 - 换 _>-<revision>`，
+版本在装好的 `browsers.json` 里，这两条规则写在 `playwright-core/lib/coreBundle.js`
+的 `readDescriptors` 和 `_downloadURLs` 里。在脚本里再写一遍就是**第二个真相源**，
+Playwright 一升级就漂，而漂的表现是"浏览器装了，测试在 `page.goto` 说浏览器不存在"。
+`--dry-run` 就是那个文件自己在说话，所以脚本只改写 origin，最后再问一次并断言每个
+目录都被填过。
+
+**两个标记文件必须写。** `INSTALLATION_COMPLETE` 是 Playwright 判断"这个目录装完了"
+的唯一依据——缺了它，下次 install 会把整个目录删掉，启动也会拒绝。
+`DEPENDENCIES_VALIDATED` 阻止每次启动都重跑 `ldd`。后者只在可执行文件**真的答了
+`--version`** 之后才写：这是"下载成功"变成"浏览器能跑"的那一步，架构错了或缺库会
+停在这里并指名道姓，而不是停在某个测试的第一行。
+
+`docker/browsers-test.sh` 把这一段真跑了一遍（用替身顶 Playwright、用本地文件顶
+镜像）。它抓到了一个我写错的断言：
+
+```
+FAILED: ffmpeg was installed, and nothing here records video
+```
+
+我原本以为脚本应该**跳过** ffmpeg——没有测试在录视频。但 Playwright 对每个有
+`browserName` 的浏览器都会顺带装它（`resolveBrowsers` 里那句 `executables.push`），
+而它是 2 MB。断言错了，不是脚本错了：脚本的真相源是 `--dry-run`，不该由脚本
+替它猜第二遍。改成断言"ffmpeg 也在"，并把这个理由写进脚本里。
+
+### 三、两处冒烟步骤的错，都是跑出来的
+
+`.cnb.yml` 里编完镜像要冒烟。两处：
+
+```sh
+docker run --rm "$IMAGE" git --version     # ← 会在 /data 里建一个站点
+kite serve --admin --addr 127.0.0.1:1717   # ← 旧二进制把它读成 [127.0.0.1:1717]:1717
+```
+
+第一处：`docker/entrypoint.sh` 对**不认识的命令**会在 `/data` 里 `kite init`。
+问一次"你的 git 是哪一版"不该留下一个站点，所以改成
+`docker run --rm --entrypoint git "$IMAGE" --version`。
+
+第二处是在本机用真二进制跑出来的：
+
+```
+$ kite serve --admin --addr 127.0.0.1:17177 --watch=false
+kite: serve: [127.0.0.1:17177]:1717 can be reached from outside this machine ...
+```
+
+`spelled_addr` 在旧二进制上把整个 `127.0.0.1:17177` 当成了主机名（那一版还没有
+S73 的修）。两种拼法现在都收（D350），但**两段式不会歧义**，而且 `entrypoint.sh`
+用的就是它。改完之后同一个检查在本机全绿：`/api/v1/site` 里有 `"store":"file"`、
+`/admin/` 里有 `<div id="root">`、`/` 200。这三条正是 `.cnb.yml` 里那段的断言。
+
+### 四、"不要空跑"：三份检查放进流水线，跑在传输层之前
+
+用户说的"不要空跑"有两条落法：镜像必须真的编、套件必须真的跑。但这两件事都要
+二十分钟才知道结果，所以把它们能提前的部分提前了：
+
+- `docker/dockerfile-check.py`：指令序列完整（丢一个反斜杠，下一行就成了指令——
+  这就是那个 `unknown instruction: sh`；`--call=check` 也能抓，但要一个 Docker）、
+  每个 `COPY` 的源存在、每个 `COPY --from` 指向已声明的 stage、**每个 stage 声明
+  它读的每个变量**。最后这条是 D366 的来源：第一个 `FROM` 之前的 `ARG` 只是
+  `FROM` 行的默认值，一个 stage 不重新声明就拿到空字符串，而空的 `DEBIAN_MIRROR`
+  会静默退回官方主机。
+- `docker/cnb-check.py`：六个 job（两个架构 × push / vscode / 工作分支）**步骤
+  完全相同**、每个 job 都带全部六个镜像地址。一条少一步 = 绿的但什么都没测。
+- `docker/browsers-test.sh`：上一节那个。
+
+三个都在 `.cnb.yml` 的一个阶段里跑完，几秒钟。
+
+### 五、留下来的账
+
+1. **`docker build .` 还没在真机上跑过一次。** 本机没有 Docker，这是这一轮唯一的
+   硬边界。第一推要盯三处：bookworm 的 `-security` 路径、`rustup` 在 rsproxy 上的
+   `RUSTUP_DIST_SERVER`、arm64 上 Chromium 的 `--version`。
+2. **`docker-compose.yaml` 还指着 `ghcr.io`**，而 CNB 发的是自己的 registry。两个
+   `:latest` 各自漂移，是 D355 反对过的事，只是现在多了一个真正的第二处。
+3. **`gitsrc` 阶段最终没留在文件里。** 它真编过，但要绕四个坑（`zlib-static`、
+   `NO_REGEX=NeedsStartEnd`、`-std=gnu17`，因为 gcc 15 的 C23 把 `thread_local`
+   变成关键字而 git 2.47.1 拿它当结构体名），而用 apt 的 git 就一条依赖（D372）。
+   四个坑记在 D372 里，阶段本身删了——不参与构建的配方会腐。
+4. **21 条 e2e 是从源码数出来的**，不是从一次真实运行里读出来的。第一次
+   `--target e2e` 成功之后应该把这个数字写进 handoff。
+5. **`clang-sys` 会在找不到 libclang 时 panic，而本仓库不需要那东西。** 依赖树里有
+   `turso_sdk_kit → bindgen → clang-sys`，报错点名 `LIBCLANG_PATH`，看起来像少装了个包。
+   不是：`bindgen` 的默认 feature 含 `runtime`，clang-sys 用 `libloading` 在运行时加载。
+   两边都实测了（`default-features = false` 就在同一个构建脚本里 panic）。这一段写到了
+   Dockerfile 里 `rustup` 那一层旁边，因为下一个看见 warning 的人会想装 LLVM。
+
+### 六、铁律
+
+- **#252**：一个报错不提它请求了什么，等于没报错。`got 404; class=Net (12)` 让我
+  去读 cargo 的文档才知道它以为是 git 协议——**而"猜一个工具在用什么协议"这件事，
+  只应该发生在读完文档之后，不该发生在读日志的时候**。
+- **#253**：镜像地址长得一样不代表内容一样。`builds/cft/` 在两个 host 下都存在，
+  x86_64 都能下，**只有 arm64 那个文件是 404**。判据要落到最终那个文件，不是它
+  前面的路径。
+- **#254**：规则写在别人的源码里时，问它，别抄它。`--dry-run` 是 Playwright 自己
+  在回答"装到哪、从哪下"；抄一遍目录名规则等于给自己埋一个"升级后才发现"的漂移。
+- **#255**：测试脚本的断言错了，比脚本错了更难发现——因为它红的时候看起来像
+  被测物坏了。ffmpeg 那条：真相源是 `--dry-run`，所以断言要跟着它，不是跟着
+  "我觉得测试不需要录视频"。
+- **#256**：能本地跑的部分，一定要本地跑。这一轮三次真错，全是跑的（`cargo fetch`
+  的 `sparse+`、冒烟的 `--addr`、`browsers-test.sh` 的 ffmpeg），没有一个是读代码
+  看出来的。
