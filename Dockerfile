@@ -313,8 +313,15 @@ RUN mkdir -p crates/kite-core/src crates/kite-site/src \
 
 COPY rust/ ./
 # build.rs generates the embedded studio from ../../../web/dist relative to
-# crates/kite-cli, which is /src/web/dist here -- the admin stage's output.
-COPY --from=admin /src/web/dist ./web/dist
+# crates/kite-cli. Three `..` from /src/crates/kite-cli is `/`, not `/src`, so
+# that path is /web/dist here -- the admin stage's output, one level above the
+# tree rather than inside it. Copying it to ./web/dist instead leaves build.rs
+# with no directory at all, and the build then succeeds while quietly producing
+# a binary with no admin: the e2e suite is what notices, twenty-one times, with
+# `element(s) not found` and one line of the server's own log saying
+# `this build has no admin`. The size tells the same story: 38.7 MB without it
+# against 50.1 MB with.
+COPY --from=admin /src/web/dist ../web/dist
 # The Rust tree reaches back out of `rust/` for files from the repository root.
 # Each is embedded with include_str! at a path four levels up from a crate's src
 # directory: src -> <crate> -> crates -> /src, and the fourth `..` lands on the
@@ -328,6 +335,11 @@ COPY --from=admin /src/web/dist ./web/dist
 # That is why the destinations are `../internal/` and `../themes/` and not
 # `./internal/`: the latter would put them one level too deep and the build would
 # fail with `couldn't read ...`, which is exactly how this was found.
+#
+# The admin is the same case one level shallower: build.rs reaches it with three
+# `..`, the includes above with four, so it too lives at / and not at /src/web.
+# Only the includes fail loudly; the admin is an empty list instead of an error,
+# which is why it took a browser suite to catch it.
 #
 # The list is not decoration. There are exactly three such paths in the tree
 # (grep `include_str!` in rust/crates, ignoring the generated web/dist ones) and

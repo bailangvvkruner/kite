@@ -7072,6 +7072,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D374 | 12-04 | **`cnb-check.py` 静态拒绝 stages 里的解释器** | 上一轮的三份检查全绿，却漏了“节点上有没有这个程序”，因为没有一份检查看过 `.cnb.yml` 的**字符串**。现在 `cnb-check.py` 把 stages 的 script 按行扫，见到 `python*`/`perl`/`node`/`cargo`/`go`/`make` 之类在命令位置出现就报错并退出非零。它故意是 deny-list（黑名单）而不是 allow-list（白名单）：白名单要为 `echo "..."` 里的单词建模引号，而一个一直误报的检查最后会被关掉。验证方式是**把旧那行放回去看它真报错**（确实报了 22 条，退出码 1），不是只看它不报 |
 | D375 | 12-05 | **`RUST_VERSION` 跟随锁文件实际需要的版本（1.100.1，不是 1.90.0）** | 镜像里 `cargo build --release --locked` 红在 `notify-types@2.3.1 requires rustc 1.91`，退出码 101。`1.90.0` 是我自己钉的，而 `rust/Cargo.toml` 没有 `rust-version`，开发机是 `1.100.1`——所以本地两年都绿。教训不是“把版本改大”，而是：**一个低于锁文件实际要求的工具链版本，不是“保守”，是一个从未被执行过的构建**。依赖树要什么不能看直接依赖：`notify` 声明 1.88，它的 `notify-types` 却浮到 2.3.1 要 1.91。升工具链不需要改 `Cargo.lock`（里面不记 MSRV），所以 `--locked` 仍成立 |
 | D376 | 12-05 | **`include_str!` 跨出 `rust/` 的文件要 COPY 到 `/`，不是 `/src`** | `kite-index` 嵌 `../../../../internal/index/schema.sql`，`kite-cli` 嵌 `../../../../themes/default/{theme.yaml,screenshot.webp}`。从 `crates/<crate>/src` 往上数四级，在仓库里是仓库根，**在镜像里却是 `/`**，因为 `WORKDIR /src` + `COPY rust/ ./` 把原来的 `rust/` 压成了 `/src`。所以目标目录要 `COPY internal/ ../internal/`，写成 `./internal/` 会深一层、照样红。本地永远测不到：仓库里这两个目录本来就在。`dockerfile-check.py` 现在扫 `rust/crates` 的 `include_str!`，不在 `rust/` 下的就要求有对应 `COPY`（验证：删掉 `COPY themes/` 它会报两条并退 1） |
+| D377 | 12-05 | **`build.rs` 的 `../../../web/dist` 也要 COPY 到 `/`，而且它失败时不报错** | 上一轮 D376 修了四级上溯的 `include_str!`（`internal/`、`themes/`），漏了三级上溯的 `web/dist`：`CARGO_MANIFEST_DIR` 是 `/src/crates/kite-cli`，三个 `..` 是 `/`，所以 `COPY --from=admin /src/web/dist ./web/dist` 落在 `/src/web/dist`，`build.rs` 看不见。区别在于**这一条不会红**：`collect()` 里 `read_dir` 失败等于“没有后台”，`cargo build` 绿、镜像绿、`kite serve` 绿，只有浏览器看不出页面——21 条 e2e 全报 `element(s) not found`，而服务器自己的日志说 `this build has no admin`。判别式是二进制大小：38,714,184 对 50,076,160。`dockerfile-check.py` 改成**按镜像布局规范化每条跨出 `rust/` 的路径**（`rust/` = `/src`，`..` 越过 `/` 停在 `/`），再要求某条 COPY 落在该目录或其祖先上；三处路径、两个层级、`build.rs` 的 `Path::join` 同一条规则。这一条检查器本身也错了两次：`CARGO_MANIFEST_DIR\)\)?` 匹配不到 `env!("CARGO_MANIFEST_DIR")).join(`，于是它扫到零个路径、报告零个问题；`landed` 先是全局集合，`check` 阶段的 `COPY . ./` 让 `/web/dist` 看起来已被覆盖。两次都靠“把坏的 Dockerfile 放回去看它 exit 1”才发现 |
 ---
 
 ## 7. 未决问题
@@ -7997,3 +7998,40 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     绝对路径，凡落在 `rust/` 之外的就要求有一条 `COPY` 把它落到对应位置。
     **验证方式是删掉 `COPY themes/` 看它报错**（报了两条，建议的 `../themes/` 是对的，
     退出码 1），不是只看它绿。
+
+    第五次（`5930dd9`，14m22s）**一路走完了整条流水线**：`check` 绿、`admin` 的
+    `pnpm build` 产出 138 个资源、`build` 编出二进制、`e2e` 阶段真的在镜像里启动了
+    21 条 Playwright 用例，然后 **21 条全红**，每条都是
+    ```
+    Error: element(s) not found
+    ```
+    而 `kite.log` 附件里有一行，是服务器自己说的：
+    ```
+    this build has no admin: (cd web && pnpm build) and rebuild
+    ```
+
+    **镜像的二进制里没有后台界面。** 成因和上面那条 `include_str!` 是同一族，
+    差一级：`build.rs` 从 `CARGO_MANIFEST_DIR` 往上数 **三** 级（`crates/kite-cli`
+    → `crates` → `/src` → `/`），落点是 `/web/dist`，而 Dockerfile 写的是
+    `COPY --from=admin /src/web/dist ./web/dist`，落在 `/src/web/dist`。
+    上一轮我把 `internal/`、`themes/`（四级）改成了 `../`，却把这一个（三级）
+    留在 `./`——**同类错误只修了一半，因为那一半会报错、这一半不会**。
+
+    这是本轮最该记住的一条：**`build.rs` 找不到 `web/dist` 时不报错，它嵌一个
+    空列表**（`collect` 里 `read_dir` 失败就等于“没有后台”），于是 `cargo build`
+    绿、镜像构建绿、`kite serve` 也绿——只有浏览器看不出页面。二分法在这里失效，
+    因为没有任何一层失败。判别式是**二进制大小**：38,714,184 字节（无 admin）
+    对 50,076,160（有 admin），差 11 MB 恰好是那 138 个资源和它们的内联数据。
+
+    `dockerfile-check.py` 现在覆盖它（D377）：不再是“扫 `include_str!` 并要求 COPY”，
+    而是**把路径按镜像布局规范化**（`rust/` = `/src`，`..` 越过 `/` 就停在 `/`），
+    再要求某条 COPY 落在同一个目录或它的祖先上。三处路径、两个层级、一个 build.rs
+    的 `Path::join` 都在这一条规则下，不再需要按层级手算。
+
+    这一条本身也修了三次才对：正则 `CARGO_MANIFEST_DIR\)\)?...` 匹配不到
+    `env!("CARGO_MANIFEST_DIR")).join(`（引号在括号之前），**于是它匹配到零个路径、
+    报告零个问题**——一个永远绿的检查；而 `landed` 一开始是全局集合，
+    `check` 阶段的 `COPY . ./` 落到 `/src`，让 `/web/dist` 看起来被覆盖了。
+    两次都是“检查器说自己没问题”，两次都是靠**把坏的 Dockerfile 放回去看它红不红**
+    发现的（`./web/dist` 必须 exit 1）。铁律 #255 说“测试断言错比脚本错更难发现”，
+    这里是它的第三次现身：检查器错的时候，唯一的证据是它对着一个已知的坏样本说 OK。

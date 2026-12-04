@@ -6134,3 +6134,123 @@ S73 的修）。两种拼法现在都收（D350），但**两段式不会歧义*
   `COPY source does not exist` 是它**对**、位置错。所以我特意在两个目录里各跑了一次：
   仓库根目录 `no problems`，只放 `docker/` 的临时目录报十三条并退出 1。
   **“它不会报错”和“它不会报错是因为没错”是两件事。**
+
+## S90 续（2026-12-05）：`5930dd9` 走完了整条流水线，然后 21 条 e2e 全红
+
+### 这一轮真正发生的事
+
+上一节末尾写着“21 条 e2e 是从源码数出来的，不是从一次真实运行里读出来的”。
+这一轮它是从一次真实运行里读出来的了，读到的数字是 **21 条全红**。
+
+`5930dd9` 推上去之后，构建第一次走完了全部四个阶段：
+
+- `check`：三份脚本，绿。
+- `admin`：`pnpm build` 产出 138 个资源，`built in 9.63s`。
+- `build`：`cargo build --release --locked -p kite-cli`，产出 38,714,184 字节。
+- `e2e`：**`Running 21 tests using 2 workers`**，14m22s 后 `21 failed`。
+
+每一条的报错都是同一句 `Error: element(s) not found`，而 `kite.log` 附件里
+有服务器自己说的一行：
+
+```
+this build has no admin: (cd web && pnpm build) and rebuild
+```
+
+**镜像里的二进制没有后台界面。** 那 138 个资源编出来了、COPY 过去了、
+`ls -l /out/kite` 也报了一个 38 MB 的文件——一切都是绿的，唯独那 11 MB
+不该少的字节不在里面。
+
+### 为什么我没看出来
+
+`build.rs` 找 `web/dist` 的方式是：
+
+```rust
+let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/dist");
+```
+
+`CARGO_MANIFEST_DIR` 在镜像里是 `/src/crates/kite-cli`，三个 `..` 之后是 **`/`**，
+所以它要的是 `/web/dist`。Dockerfile 写的是：
+
+```dockerfile
+COPY --from=admin /src/web/dist ./web/dist      # 落在 /src/web/dist
+```
+
+**上一轮我修过一模一样的错误。** `include_str!("../../../../internal/index/schema.sql")`
+是四级上溯、落 `/internal`，我把它改成了 `COPY internal/ ../internal/`（D376）。
+同一个文件里，`web/dist` 是三级上溯、落 `/web/dist`，我把它留在了 `./`。
+
+更难看的是我当时还在注释里写了理由：
+
+> `build.rs` generates the embedded studio from `../../../web/dist` relative to
+> `crates/kite-cli`, **which is `/src/web/dist` here**
+
+这句话是错的，而它让这条 COPY 看起来像是想清楚了。**一个错误的注释比没有注释更坏**，
+因为它把怀疑关掉了。
+
+### 为什么这条错误比 D376 那条难发现
+
+`include_str!` 找不到文件时，编译器报错、构建红、五分钟后你就知道。
+
+`build.rs` 找不到目录时，`collect()` 里的 `read_dir` 失败，注释写着
+“No directory at all is the same as an empty one: no admin”——**这是有意的设计**，
+因为 `web/dist` 在仓库里就是一个空的占位目录，不装 Node 的机器也要能编。于是：
+
+- `cargo build` 绿
+- 镜像构建绿
+- `kite serve` 绿
+- `/api/v1/site` 仍然 200（站点数据是真的）
+- 只有 `/admin/` 返回一个说“这个二进制没有后台”的页面
+
+**没有任何一层会失败，所以二分法在这里失效。** 唯一能提前发现的是两个判据：
+
+1. 二进制大小：38,714,184 对 50,076,160（本地带 admin 的），差 11 MB。
+2. 服务器自己的 stderr：`this build has no admin`。
+
+第二个判据其实一直印在日志里，印了四次，我只是没读。
+
+### 检查器也错了两次
+
+给 `dockerfile-check.py` 加这条规则，我改了三次才对，前两次都是“它说自己没问题”：
+
+1. **正则匹配不到。** `CARGO_MANIFEST_DIR\)\)?\s*\.join\(` 对不上
+   `env!("CARGO_MANIFEST_DIR")).join(`——引号在括号之前。于是它扫到 **零个**路径、
+   报告 **零个**问题。一个永远绿的检查。
+2. **`landed` 是全局集合。** `check` 阶段的 `COPY . ./` 落到 `/src`，
+   于是 `/web/dist` 看起来已被覆盖。**必须按 stage 分组**，因为 check 阶段的
+   文件系统永远到不了 build 阶段。
+3. **层级算错。** `image_path` 的 base 是 `rust/crates` 而不是 `rust/`，
+   于是 `../../../web/dist` 被算成 `/web/dist` 之上一层。
+
+第三次之后，我做了前两次都没做的事：**把坏的 Dockerfile 放回去，看它 exit 1。**
+`./web/dist` → `problems: ... No COPY lands /web/dist there.` exit 1；
+`../web/dist` → `no problems` exit 0。同样地，删掉 `COPY themes/` 报两条、
+删掉 `COPY internal/` 报一条。
+
+**铁律 #255 说“测试断言错比脚本错更难发现”，这是它的第三次现身**，
+而这一次的形态最隐蔽：检查器不是断言错了，是**它扫的那批样本是空的**。
+
+### 这一轮的账
+
+- 真编出了镜像的二进制（38.7 MB，`rustc 1.100.1`，`cargo build --release --locked`）。
+- 真的在镜像里启动了 Chromium，21 条用例真的跑了，真的报了 21 个失败。
+- **一次都没成功过**：没有任何一条 e2e 在这个镜像里通过过。
+- 四次失败，每次深一层：无 `python3` → 缺上下文 → 工具链 → `include_str!` →
+  现在这一层。**下一层还没看到，因为这一层挡住了它。**
+
+### 铁律
+
+- **#262**：**“注释说清楚了”不等于“算对了”。** 我在这条 COPY 上面写了一句
+  “which is `/src/web/dist` here”，它是错的，而它让整行看起来像是核对过的。
+  写完一句解释路径的话，就应该把路径真的规范化一遍给它看。
+- **#263**：**一个不报错的失败，要靠一个不依赖它的判据发现。** `build.rs` 找不到
+  `web/dist` 时嵌一个空列表，这是有意的设计（仓库里那目录本来就是空的），
+  所以整条链上没有任何一层会红。这种失败只能用**产物本身**发现：
+  二进制大小、`this build has no admin`、或者一个真的去 `GET /admin/` 的冒烟断言。
+  **每一条“静默降级”的路径，都要有一条以产物为证据的检查。**
+- **#264**：**打完补丁要问“同类还有几个”。** D376 修了四级上溯的三处，
+  三级上溯的那一处就在同一个 build.rs 里。我当时按“它会报错吗”分类，
+  而不是按“它长什么样”分类——**应该按形状分类，因为形状才是根因的边界**。
+- **#265**：**检查器的新规则，必须对着一个已知的坏样本跑一次。** 这一轮
+  `dockerfile-check.py` 前两版都对着坏 Dockerfile 说 OK。如果没有把
+  `./web/dist` 放回去试，我会带着一个永远绿的检查去推送，然后在 CNB 上
+  再花十五分钟看到同样的 21 条红。

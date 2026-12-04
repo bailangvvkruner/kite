@@ -211,26 +211,98 @@ for number, body in instructions:
         for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", body_without_comments)
     }
 
-# --- the files the Rust tree reaches for outside `rust/` ---------------------
+# --- the files the build reaches for outside `rust/` -------------------------
 #
-# `include_str!` is resolved by the compiler, not by the builder, so a path that
-# leaves `rust/` is invisible to every `COPY` source check above: the COPY is
-# `rust/`, and the missing file is inside it as far as the Dockerfile can tell.
-# That is how the image build got all the way to compiling kite-index and then
-# died with `couldn't read crates/kite-index/src/../../../../internal/index/schema.sql`,
+# These are resolved by the compiler and by build.rs, not by the builder, so a
+# path that leaves `rust/` is invisible to every `COPY` source check above: the
+# COPY is `rust/`, and the missing file is inside it as far as the Dockerfile can
+# tell. That is how the image build got all the way to compiling kite-index and
+# then died with `couldn't read crates/kite-index/src/../../../../internal/index/schema.sql`,
 # five minutes in, on a file that exists in every checkout.
 #
-# So resolve them here instead: for every `include_str!`/`include_bytes!` in
-# rust/crates, work out the path, and if it leaves the `rust/` subtree, require a
-# COPY line in the Dockerfile that lands it at the equivalent place (the number of
-# `..` decides where, and `rust/` becomes /src). Anything under web/dist is
-# skipped: that comes from the admin stage, with a COPY already named for it.
+# So resolve them here instead, the way the kernel would: `rust/` becomes /src,
+# so a path is normalised against the image rather than counted by hand.
+#
+#   /src/crates/kite-index/src/../../../../internal/... -> /internal/...
+#   /src/crates/kite-cli/../../../web/dist              -> /web/dist
+#
+# and a COPY destination is read the same way, relative to the WORKDIR in force:
+#
+#   COPY internal/ ../internal/    -> /internal     ok
+#   COPY ...       ./web/dist      -> /src/web/dist not /web/dist -- and this one
+#                                                  builds fine and ships a binary
+#                                                  with no admin
+#
+# That last line is the reason this check covers web/dist now instead of skipping
+# it. Every path gets the same treatment: work out where it lands, work out where
+# the COPY lands it, and require the two to agree.
+EMBED = re.compile(r'include_(?:str|bytes)!\s*\(\s*"([^"]+)"')
+# `env!("CARGO_MANIFEST_DIR")` then `.join("...")`, quotes and closing parens
+# included, since a looser pattern silently matches nothing and reads as "no
+# paths leave rust/, which is the one answer that must never be wrong.
+BUILD_RS = re.compile(
+    r'env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)?\s*\.join\(\s*"([^"]+)"'
+)
+IMAGE_ROOT = "/src"  # the WORKDIR the `rust/` tree is copied into
+
+
+def image_path(relative_to_src, extra):
+    """Where a path lands in the image, `..` included."""
+    return os.path.normpath(os.path.join(IMAGE_ROOT, relative_to_src, extra)).replace("\\", "/")
+
+
+# Every directory some COPY lands, as an absolute image path, per stage.
+#
+# Per stage matters: the check stage has `COPY . ./`, which puts the whole
+# repository at /src and would appear to cover every path below it. It is a
+# different stage; its filesystem never reaches the build. Reading the COPYs
+# stage-blind is how `COPY ... ./web/dist` first passed this check.
+stage_of = {}
+index = -1
+for number, body in instructions:
+    if body.split()[0].upper() == "FROM":
+        index += 1
+    stage_of[number] = index
+
+landed = {}
+for number, body in instructions:
+    text = " ".join(body.split())
+    if not re.match(r"(?i)^COPY\s", text):
+        continue
+    rest = text[4:].strip()
+    while True:
+        flag = re.match(r"--from=\S+\s+", rest)
+        if not flag:
+            break
+        rest = rest[flag.end() :].strip()
+    try:
+        parts = shlex.split(rest)
+    except ValueError:
+        parts = rest.split()
+    if len(parts) >= 2:
+        landed.setdefault(stage_of[number], set()).add(image_path("", parts[-1]))
+
+
 if os.path.isdir("rust/crates"):
     repo = os.path.abspath(".")
-    rust_root = os.path.join(repo, "rust")
-    for root, dirs, files in os.walk(os.path.join(repo, "rust", "crates")):
+    rust_root = os.path.join(repo, "rust", "crates")
+    # The stage the Rust tree is built in is the one that copies it in, and the
+    # paths below are only meaningful there.
+    rust_stages = {
+        stage_of[number]
+        for number, body in instructions
+        if re.match(r"(?i)^COPY\s+rust/\s", " ".join(body.split()))
+    }
+    if len(rust_stages) != 1:
+        problems.append(
+            f"expected exactly one stage to COPY rust/, found {sorted(rust_stages)}"
+        )
+    rust_stage = rust_stages.pop() if len(rust_stages) == 1 else None
+    here = landed.get(rust_stage, set())
+    seen = set()
+    for root, dirs, files in os.walk(rust_root):
         dirs[:] = [d for d in dirs if d != "target"]
-        for name in files:
+        for name in sorted(files):
             if not name.endswith(".rs"):
                 continue
             path = os.path.join(root, name)
@@ -238,40 +310,47 @@ if os.path.isdir("rust/crates"):
                 source = open(path, encoding="utf-8").read()
             except UnicodeDecodeError:
                 continue
-            for match in re.finditer(r'include_(?:str|bytes)!\("([^"]+)"\)', source):
-                rel = match.group(1)
+            found = [m.group(1) for m in EMBED.finditer(source)]
+            if name == "build.rs":
+                # build.rs joins the path in pieces, so read the literal it joins.
+                found += [m.group(1) for m in BUILD_RS.finditer(source)]
+            for rel in found:
                 target = os.path.normpath(os.path.join(root, rel))
                 if not os.path.exists(target):
                     problems.append(
-                        f"{os.path.relpath(path, repo)} embeds a file that is not in "
+                        f"{os.path.relpath(path, repo)} reaches for a file that is not in "
                         f"the tree: {rel}"
                     )
                     continue
-                if target.startswith(rust_root + os.sep) or ("web" + os.sep + "dist") in target:
+                if target.startswith(rust_root + os.sep):
                     continue
-                # The target lives outside `rust/`. Because `rust/` becomes /src, a
-                # target one level below the repository root (e.g. `internal/...`)
-                # has to be placed one level above /src, i.e. as `../internal/`.
-                relative = os.path.relpath(target, repo)
-                top = relative.split(os.sep)[0]
-                # A top-level directory in the repository (`internal/`, `themes/`)
-                # has to sit beside /src, because that is where `rust/` used to be.
-                # One `../` per level that `rust/` itself was moved down, which is
-                # always one: /src is the repository root's `rust/`.
-                dest_dir = "../" + top + "/"
-                copied = any(
-                    body.split()
-                    and body.split()[0].upper() == "COPY"
-                    and len(body.split()) >= 3
-                    and body.split()[1].rstrip("/") == top
-                    and body.split()[-1].rstrip("/") + "/" == dest_dir
-                    for _, body in instructions
+                # Where it lands once `rust/` is /src, and drop the file name:
+                # a COPY has to land the directory that holds it. `rust/` itself is
+                # /src, so the base is the repository, not `rust/crates` -- a path
+                # from `crates/<crate>/src` and one from `crates/<crate>` differ by
+                # a level, which is exactly the mistake `./web/dist` was.
+                inside = os.path.relpath(root, os.path.join(rust_root, "..")).replace(
+                    "\\", "/"
                 )
-                if not copied:
+                lands_at = image_path(inside, rel)
+                # build.rs names a directory (`web/dist`); include_str! names a
+                # file. Both are satisfied by a COPY that lands the path itself or
+                # a parent of it, so ask for `web/dist` in the first case.
+                directory = lands_at if rel.endswith("/") or name == "build.rs" else lands_at.rsplit("/", 1)[0]
+                if (directory, rel) in seen:
+                    continue
+                seen.add((directory, rel))
+                # A COPY may land a parent of the directory that holds the file:
+                # `COPY themes/ ../themes/` covers /themes/default/theme.yaml.
+                covered = any(
+                    directory == where or directory.startswith(where.rstrip("/") + "/")
+                    for where in here
+                )
+                if not covered:
                     problems.append(
-                        f"{os.path.relpath(path, repo)} embeds {relative}, which "
-                        f"`rust/` being /src puts at /{relative}. No COPY lands it "
-                        f"there. Add: COPY {top}/ {dest_dir}"
+                        f"{os.path.relpath(path, repo)} reaches {rel}, which "
+                        f"`rust/` being /src resolves to {lands_at}. No COPY lands "
+                        f"{directory} there."
                     )
 
 if problems:
