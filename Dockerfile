@@ -44,7 +44,16 @@
 ARG DEBIAN_VERSION=bookworm-slim
 ARG NODE_VERSION=22.19.0
 ARG PNPM_VERSION=10.11.1
-ARG RUST_VERSION=1.90.0
+# The toolchain the lock file already resolves to. It was 1.90.0, and that pin was
+# mine, not the project's: rust/Cargo.toml declares no `rust-version`, and the
+# machine this was developed on runs 1.100.1 -- which is why `cargo build
+# --release --locked` succeeded there and failed in the image with
+# `notify-types@2.3.1 requires rustc 1.91`. `notify` asks for 1.88, but its
+# `notify-types` dependency floated to 2.3.1, so the tree needs more than the
+# direct dependency states and only an actual build says how much. Pinning a
+# version below what the lock resolves to is not a pin; it is a build that has
+# never been run (D375).
+ARG RUST_VERSION=1.100.1
 
 # Where the network fetches from. A build on a fast network can leave these at
 # the official hosts; the node this runs on cannot, and each is measured.
@@ -190,7 +199,7 @@ RUN pnpm build
 FROM node AS build
 ARG TARGETPLATFORM
 ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
-ARG RUST_VERSION=1.90.0
+ARG RUST_VERSION=1.100.1
 ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
 ARG CRATES_MIRROR=https://rsproxy.cn/index
 

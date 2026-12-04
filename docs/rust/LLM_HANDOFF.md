@@ -7070,6 +7070,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D372 | 12-04 | **镜像里必须有 git，且用发行版那个** | `kite` 有三处 shell 出去调 git：`build` 记下 HEAD、`init` 打第一个 commit、`publish` 提交内容。为此从源码静态编一个 git 是能做的（本轮真写过、也真编过），但它要 `zlib-static`、`NO_REGEX=NeedsStartEnd`、`-std=gnu17`（gcc 15 的 C23 把 `thread_local` 变成关键字，而 git 2.47.1 拿它当结构体名）。用 apt 的 git 就一条依赖，而且 `git --exec-path` 打出来就能证明没有第二份。那个阶段最后**没留在 Dockerfile 里**：不参与构建的配方会腐，而它要绕的四个坑已经写在这条里了 |
 | D373 | 12-04 | **三份不需 Docker 的检查住在镜像的 `check` 阶段里** | 它们以前是 `.cnb.yml` 的节点步骤：`python3 docker/dockerfile-check.py`。CNB 的节点镜像里没有 `python3`，于是 18 秒 `exit 127`、`0/2`，镜像构建那一步从未开始。根因不是检查写错，而是**它们依赖了一个只在开发机 PATH 上的解释器**。现在节点只跑 `docker buildx build --target check .`，解释器（`python3` + `python3-yaml` + `curl` + `unzip`）由该阶段自己 apt 装，跑的还是同样的三份脚本。`unzip`/`curl` 不是多写的：`browsers.sh` 要它们，而 debian-slim 两个都没有 |
 | D374 | 12-04 | **`cnb-check.py` 静态拒绝 stages 里的解释器** | 上一轮的三份检查全绿，却漏了“节点上有没有这个程序”，因为没有一份检查看过 `.cnb.yml` 的**字符串**。现在 `cnb-check.py` 把 stages 的 script 按行扫，见到 `python*`/`perl`/`node`/`cargo`/`go`/`make` 之类在命令位置出现就报错并退出非零。它故意是 deny-list（黑名单）而不是 allow-list（白名单）：白名单要为 `echo "..."` 里的单词建模引号，而一个一直误报的检查最后会被关掉。验证方式是**把旧那行放回去看它真报错**（确实报了 22 条，退出码 1），不是只看它不报 |
+| D375 | 12-05 | **`RUST_VERSION` 跟随锁文件实际需要的版本（1.100.1，不是 1.90.0）** | 镜像里 `cargo build --release --locked` 红在 `notify-types@2.3.1 requires rustc 1.91`，退出码 101。`1.90.0` 是我自己钉的，而 `rust/Cargo.toml` 没有 `rust-version`，开发机是 `1.100.1`——所以本地两年都绿。教训不是“把版本改大”，而是：**一个低于锁文件实际要求的工具链版本，不是“保守”，是一个从未被执行过的构建**。依赖树要什么不能看直接依赖：`notify` 声明 1.88，它的 `notify-types` 却浮到 2.3.1 要 1.91。升工具链不需要改 `Cargo.lock`（里面不记 MSRV），所以 `--locked` 仍成立 |
 ---
 
 ## 7. 未决问题
@@ -7958,3 +7959,23 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     修法：三份检查搬进 Dockerfile 的 `check` 阶段（D373），节点只跑
     `docker buildx build --target check .`；`docker/cnb-check.py` 增加一条静态检查，
     见到 stages 里调用解释器就报错（D374）；`make check-image` 跑同一条命令。
+
+    **修完之后又红了两次，每次都是新的一层，每次都比上一次深：**
+
+    第二次（`f34ef7d`，37.8s）已经跑到了 `--target check`，python3 装上、脚本跑起来，
+    然后 `dockerfile-check.py` 报 `COPY source does not exist: web/package.json`（十三条）。
+    **检查器是对的，它站的位置错了**：`check` 阶段只 COPY 了 `docker/` 和两个文件，
+    所以那些源码确实不在。改成 `COPY . ./`（与真构建用同一份 `.dockerignore`）。
+
+    第三次（`98fad02`，2m35s）过了全部检查，**镜像构建第一次真的开始了**：rustup 装了
+    `1.90.0`，`cargo fetch --locked` 拉完 451 个 crate，然后
+    ```
+    error: rustc 1.90.0 is not supported by the following package:
+      notify-types@2.3.1 requires rustc 1.91
+    ```
+    退出码 101。**`RUST_VERSION=1.90.0` 是我自己随手钉的，不是项目要求的**：
+    `rust/Cargo.toml` 没有 `rust-version`，而这台开发机跑的是 `1.100.1`，所以本地
+    一直绿。`notify` 只要 1.88，但它的 `notify-types` 浮到了 2.3.1，要求 1.91——
+    依赖树上层的版本声明并不能说明整棵树要什么（D375）。改成 `1.100.1`，与 rsproxy
+    上的 stable 和本机一致（`https://rsproxy.cn/dist/channel-rust-1.100.1.toml` 200，
+    它的 tarball 307 到自己 CDN）。

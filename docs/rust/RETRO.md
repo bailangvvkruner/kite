@@ -6074,19 +6074,32 @@ S73 的修）。两种拼法现在都收（D350），但**两段式不会歧义*
    `check` 阶段只装了 `python3` 就写完了，然后才去想“`browsers.sh` 实际调什么"：
    它调 `curl` 和 `unzip`，而 debian-slim 两个都没有。这三样是**把命令列出来比对**
    找到的，不是跑一遍看报错——前者一次找全，后者一次只报一个。
-4. **`docker-compose.yaml` 还指着 `ghcr.io`**，而 CNB 发的是自己的 registry。两个
+4. **然后又是两次红，而这两次都比我上一轮的“全绿”更有价值。**
+   * `f34ef7d`（37.8s）：跑到 `--target check` 了，`dockerfile-check.py` 报
+     `COPY source does not exist: web/package.json`。**检查器是对的，位置错了**——
+     `check` 阶段只 COPY 了 `docker/`。改成 `COPY . ./`。
+   * `98fad02`（2m35s）：全部检查通过，**镜像构建第一次真的开始了**，然后红在
+     `notify-types@2.3.1 requires rustc 1.91`，而镜像钉的是 `1.90.0`。
+     那个 `1.90.0` **是我自己随手钉的**：`rust/Cargo.toml` 没有 `rust-version`，
+     开发机是 `1.100.1`，所以本地一直绿。改成 `1.100.1`，并用空 `CARGO_HOME` +
+     `sparse+` + 干净 target 在本机重编了一遍：**11m18s 成功，编译日志里确实有
+     `Compiling notify-types v2.3.1`**（D375）。
+5. **`docker-compose.yaml` 还指着 `ghcr.io`**，而 CNB 发的是自己的 registry。两个
    `:latest` 各自漂移，是 D355 反对过的事，只是现在多了一个真正的第二处。
-5. **`gitsrc` 阶段最终没留在文件里。** 它真编过，但要绕四个坑（`zlib-static`、
+6. **`gitsrc` 阶段最终没留在文件里。** 它真编过，但要绕四个坑（`zlib-static`、
    `NO_REGEX=NeedsStartEnd`、`-std=gnu17`，因为 gcc 15 的 C23 把 `thread_local`
    变成关键字而 git 2.47.1 拿它当结构体名），而用 apt 的 git 就一条依赖（D372）。
    四个坑记在 D372 里，阶段本身删了——不参与构建的配方会腐。
-6. **21 条 e2e 是从源码数出来的**，不是从一次真实运行里读出来的。第一次
+7. **21 条 e2e 是从源码数出来的**，不是从一次真实运行里读出来的。第一次
    `--target e2e` 成功之后应该把这个数字写进 handoff。
-7. **`clang-sys` 会在找不到 libclang 时 panic，而本仓库不需要那东西。** 依赖树里有
+8. **`clang-sys` 会在找不到 libclang 时 panic，而本仓库不需要那东西。** 依赖树里有
    `turso_sdk_kit → bindgen → clang-sys`，报错点名 `LIBCLANG_PATH`，看起来像少装了个包。
    不是：`bindgen` 的默认 feature 含 `runtime`，clang-sys 用 `libloading` 在运行时加载。
    两边都实测了（`default-features = false` 就在同一个构建脚本里 panic）。这一段写到了
    Dockerfile 里 `rustup` 那一层旁边，因为下一个看见 warning 的人会想装 LLVM。
+9. **`--target check` 阶段现在要把整个构建上下文 COPY 进去（约 7 MB）。** 这是
+   刻意的：`dockerfile-check.py` 要验证每个 `COPY` 的源存在，看不到源码树就无法验证。
+   代价是每次检查多传几 MB，几秒钟的事。
 
 ### 六、铁律
 
@@ -6113,3 +6126,11 @@ S73 的修）。两种拼法现在都收（D350），但**两段式不会歧义*
 - **#259**：写别人的"执行环境"时，先把**命令名**列出来再写脚本。`browsers.sh` 调
   `curl` 和 `unzip`，而 base 镜像两个都没有——这三样是把命令列出来时一次找到的，
   跑一遍只能一次报一个。
+- **#260**：**一个低于依赖树要求的工具链版本，不是“保守”，是一个从未跑过的构建。**
+  `RUST_VERSION=1.90.0` 看起来是钉版本（好事），但它低于锁文件里实际解析出的
+  `notify-types@2.3.1` 所需的 1.91。开发机是 1.100.1，所以本地永远绿。
+  **看直接依赖的 `rust-version` 不够**：`notify` 说 1.88，它的传递依赖却要 1.91。
+- **#261**：**一个只会绿的检查，不能算检查。** `dockerfile-check.py` 报的那十三条
+  `COPY source does not exist` 是它**对**、位置错。所以我特意在两个目录里各跑了一次：
+  仓库根目录 `no problems`，只放 `docker/` 的临时目录报十三条并退出 1。
+  **“它不会报错”和“它不会报错是因为没错”是两件事。**
