@@ -109,8 +109,13 @@ RUN set -eu; \
     apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml unzip; \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY docker/ ./docker/
-COPY .cnb.yml Dockerfile ./
+# The whole context, not just the files the checks read. `dockerfile-check.py`
+# verifies that every `COPY` in this file names a source that exists, so from a
+# tree holding only `docker/` it correctly reported thirteen missing sources and
+# failed the stage -- the checker was right and its position was wrong. Copying
+# the context is also the more honest test: it is the same set of files the
+# twenty-minute build will see, filtered by the same .dockerignore.
+COPY . ./
 RUN set -eu; \
     python3 docker/dockerfile-check.py; \
     python3 docker/cnb-check.py; \
