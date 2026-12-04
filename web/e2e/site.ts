@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { randomBytes, createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -348,9 +348,49 @@ export class Site {
     const deadline = Date.now() + 10_000;
     let now = before;
     while (now === before || now === "") {
-      if (Date.now() > deadline) throw new Error(`the server never read the new ${file}`);
+      if (Date.now() > deadline) throw new Error(await this.why(file, route, before));
       await pause(50);
       now = await version();
     }
+  }
+
+  /**
+   * why says what the disk, the index and the server each think, for the
+   * failure that says only that the new version never arrived.
+   *
+   * A version that does not move can mean three different things, and the
+   * sentence the test reads has to tell them apart: the write did not land (the
+   * bytes on disk are unchanged), the watcher did not see it (the disk is
+   * ahead of the index), or the index was read from a place the answer did not
+   * come from (the index is current and the API still answers the old row).
+   * Printing the server's own log with them is what says which pass ran and
+   * what it counted.
+   */
+  private async why(file: string, route: string, before: string): Promise<string> {
+    const at = path.join(this.root, file);
+    let disk = "unreadable";
+    try {
+      const bytes = await readFile(at);
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      const found = await stat(at);
+      disk = `${bytes.length} bytes, mtime ${found.mtimeMs}, sha256 ${digest}`;
+    } catch (err) {
+      disk = `unreadable: ${(err as Error).message}`;
+    }
+    let answer = "no answer";
+    try {
+      const response = await this.api(route);
+      const body = await response.text();
+      answer = `${response.status} etag ${response.headers.get("ETag") ?? "none"} ${body.slice(0, 400)}`;
+    } catch (err) {
+      answer = `request failed: ${(err as Error).message}`;
+    }
+    return [
+      `the server never read the new ${file}`,
+      `  on disk: ${disk}`,
+      `  etag before: ${before}`,
+      `  ${route}: ${answer}`,
+      `  server log: ${this.log.slice(-2000)}`,
+    ].join("\n");
   }
 }

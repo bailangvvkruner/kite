@@ -7074,6 +7074,8 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D376 | 12-05 | **`include_str!` 跨出 `rust/` 的文件要 COPY 到 `/`，不是 `/src`** | `kite-index` 嵌 `../../../../internal/index/schema.sql`，`kite-cli` 嵌 `../../../../themes/default/{theme.yaml,screenshot.webp}`。从 `crates/<crate>/src` 往上数四级，在仓库里是仓库根，**在镜像里却是 `/`**，因为 `WORKDIR /src` + `COPY rust/ ./` 把原来的 `rust/` 压成了 `/src`。所以目标目录要 `COPY internal/ ../internal/`，写成 `./internal/` 会深一层、照样红。本地永远测不到：仓库里这两个目录本来就在。`dockerfile-check.py` 现在扫 `rust/crates` 的 `include_str!`，不在 `rust/` 下的就要求有对应 `COPY`（验证：删掉 `COPY themes/` 它会报两条并退 1） |
 | D377 | 12-05 | **`build.rs` 的 `../../../web/dist` 也要 COPY 到 `/`，而且它失败时不报错** | 上一轮 D376 修了四级上溯的 `include_str!`（`internal/`、`themes/`），漏了三级上溯的 `web/dist`：`CARGO_MANIFEST_DIR` 是 `/src/crates/kite-cli`，三个 `..` 是 `/`，所以 `COPY --from=admin /src/web/dist ./web/dist` 落在 `/src/web/dist`，`build.rs` 看不见。区别在于**这一条不会红**：`collect()` 里 `read_dir` 失败等于“没有后台”，`cargo build` 绿、镜像绿、`kite serve` 绿，只有浏览器看不出页面——21 条 e2e 全报 `element(s) not found`，而服务器自己的日志说 `this build has no admin`。判别式是二进制大小：38,714,184 对 50,076,160。`dockerfile-check.py` 改成**按镜像布局规范化每条跨出 `rust/` 的路径**（`rust/` = `/src`，`..` 越过 `/` 停在 `/`），再要求某条 COPY 落在该目录或其祖先上；三处路径、两个层级、`build.rs` 的 `Path::join` 同一条规则。这一条检查器本身也错了两次：`CARGO_MANIFEST_DIR\)\)?` 匹配不到 `env!("CARGO_MANIFEST_DIR")).join(`，于是它扫到零个路径、报告零个问题；`landed` 先是全局集合，`check` 阶段的 `COPY . ./` 让 `/web/dist` 看起来已被覆盖。两次都靠“把坏的 Dockerfile 放回去看它 exit 1”才发现 |
 | D378 | 12-05 | **“编译期输入”与“跨阶段产物”是两件事，检查器要分开问** | `64aba61` 的 `check` 阶段红了：`build.rs reaches for a file that is not in the tree: ../../../web/dist`。检查器问的是“构建上下文里有没有这个文件”，但 `web/dist` 在仓库里只有 `.gitkeep` 占位（`git ls-files web/dist` 只一行），设计上就该由 `admin` 阶段产出；本地绿只是因为开发机上残留着一份 `pnpm build` 结果（`index.html` + 138 个资源，从未提交）。区分：`include_str!` 的目标缺失是**硬错误**（cargo 直接报 `couldn't read`），`build.rs` 的 `Path::join` 路径缺失是**静默空嵌入**（`collect()` 把 `read_dir` 失败当空目录）。两条分开报，文案不同。另加一条**产物断言**：`build` 阶段编完 `grep -qa 'kite-route' /out/kite`，不命中就 exit 1——`kite-route` 只出现在 `build.rs` 嵌进去的 JS 里（`rust/crates` 里 0 次，`web/dist/assets` 里 9 次），本机 72 MB 的 `kite.exe` 命中、`kite-index.exe` 不命中并 exit 1 |
+| D379 | 12-05 | **一条“写成功了但版本没变”的失败，错误信息必须说清是三层里的哪一层** | `cnb-kas-1k9182076` 的 e2e 是 **16 passed / 5 failed**，四条的文案都是 `the server never read the new content/posts/.../index.md`。这句话只说“没等到”，而同一句背后是三种完全不同的事实：写入没落到盘上（字节没变）、watcher 没看见（盘比索引新）、索引是新的而 API 答的还是旧行。`site.ts` 的 `change()` 现在在超时那一刻读一遍磁盘字节算 sha256、把文件的 size/mtime 一起写进错误，再 `GET` 一次那条路由把状态码、ETag 和响应体的前 400 字节写进去，最后附上服务器日志的末尾 2000 字符。判据是**一次构建就能定性**，而不是再一次猜代码 |
+| D380 | 12-05 | **e2e 在镜像里用 `--workers=1`，并且这个数字旁边写着理由** | CNB 的 runner 是 `cpus: 4`（`.cnb.yml` 的 61–62 行），而套件每条测试都起一个真的 `kite serve` 加一个真的 Chromium：两个 worker 时，一条测试的站点 watcher 被另一条测试的浏览器饿着，写到磁盘的改动在 10 秒 deadline 之后才进索引。S73 在有 20 核的桌面上量过同一件事（4 worker 时 13 passed / 8 failed，1 worker 时 21 passed），当时的结论是“红的是机器不是代码”——**四核的镜像就是那台机器**。所以这里是 1，并且理由写进 Dockerfile 注释，不是靠重试把红抹掉 |
 ---
 
 ## 7. 未决问题
@@ -8066,3 +8068,32 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     只出现在 `build.rs` 嵌进去的那 138 个文件里（`rust/crates` 里 grep 到 0 次，
     `web/dist/assets/*.js` 里到 9 次）。两个方向都验过：本机带 admin 的
     `kite.exe`（72,435,621 字节）命中、`kite-index.exe`（无 admin）不命中并 exit 1。
+
+251. **e2e 的 5 条失败里，有 4 条是“索引没有跟上磁盘”，而日志里的数字互相矛盾（S91）**：
+    `cnb-kas-1k9182076`（`a076147`）是镜像内第一次有 e2e 通过 —— **16 passed / 5 failed**，
+    2 个 worker、1.4 分钟。4 条失败的文案是 `the server never read the new content/posts/.../index.md`
+    （`site.ts:351` 的 10 秒 deadline），1 条是新建文章后 `GET /contents/{id}: 404`（`site.ts:321`）。
+    5 条里有 4 条**重试后通过**，只有 `watching.spec.ts:92` 两次都挂。
+
+    已经读干净的代码事实：`GET /contents/{id}` 走 SQLite（`contents.rs::get` → `row_of` → `state.index`），
+    ETag 是 `row.revision`，而 `revision` 是**整个文件的 sha256**（`item.rs:130`），改一个字节就该变。
+    磁盘→索引进来的唯一通道是 `published::watch` → `keep` → `rebuild` → `site::reindex` →
+    `Writer::reconcile`；写路径另有一条 `api.rs:243` 的 `rebuild_and_wait()`（同一个 channel、同一个 builder）。
+
+    **矛盾在这里**：失败的 `kite.log` 附件里每轮都打印 `indexed 32 file(s), 0 removed, 0 problem(s)`，
+    而那个站点一共就是 32 个内容文件；`indexed` 是**本轮重写了几行**（`write.rs:187` 的 `stats.indexed += 1`），
+    不是总数。也就是说每轮 reindex 都把 32 个文件全重读了一遍（`needs_reread` 的 racy 分支：
+    `mtime_ns >= prev.indexed_at_ns - RACY_WINDOW_NS` 对刚写完的文件恒成立），revision 理应被刷新 ——
+    **可 ETag 就是不动的**。`rebuilt 46 file(s)` 也真的跑了（watcher 收到了事件）。
+
+    三个能自洽解释这个矛盾的候选，下一个构建的输出会直接排除其中两个：
+    （a）`create` 写的文件**不在 `scan` 走过的目录里**（`paths::locator_for` 用 `content/{kind.dir}/{key}`，
+    `scan` 也走 `content/{kind.dir}/`，两者同源，所以这需要 `kinds()` 在两条路径上给出不同的 `dir`）；
+    （b）`rebuild_and_wait()` 返回了 `false`（`REQUESTS` 为 `None`，或 `keep` 已退出），
+    于是 201 先回答、索引在 120ms 的 QUIET 之后才更新 —— 这与“404 只出现在没有重试的 `textOf` 上、”
+    而 10 秒 deadline 的那四条大多重试即过“吻合；”
+    （c）镜像里的 overlayfs 让 `rename` 覆盖后的 `mtime_ns` 与 `size` 都跟索引里记的一样，
+    但那会让 `indexed` 变成 0 而不是 32，与日志不符 —— 所以（c）基本可以排除。
+
+    下一轮的第一件事不是改代码，而是读 `why()` 打出来的那几行：磁盘字节的 sha256、`GET` 的状态码与 ETag、
+    服务器日志末尾。D379 就是为了让这一次构建能自己回答这个问题。

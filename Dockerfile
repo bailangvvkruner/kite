@@ -479,8 +479,19 @@ RUN sh -eu /usr/local/lib/kite/browsers.sh
 # the binary above, and copying web/src here would suggest otherwise.
 COPY web/e2e ./e2e
 COPY web/playwright.config.ts ./
+# The browser suite, against the binary this image would publish.
+#
+# One worker. The node this runs on has four cores, and the suite starts a real
+# `kite serve` and a real Chromium per test: at two workers the site watcher of
+# one test is starved by the browser of the other, and a change written to disk
+# reaches the index after the ten second deadline the suite allows it. S73
+# measured exactly this on a desktop (13 passed / 8 failed at four workers, 21
+# passed at one) and called it the machine rather than the code -- at four
+# cores this image is that machine, so the number here is one and the reason is
+# written down instead of being retried away.
 RUN set -eu; \
-    pnpm exec playwright test --reporter=line --workers=2; \
+    test -x "$KITE_BIN"; \
+    pnpm exec playwright test --reporter=line --workers=1; \
     echo "the browser suite passed against $KITE_BIN"
 
 # The runtime image.
