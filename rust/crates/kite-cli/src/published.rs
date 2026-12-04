@@ -164,6 +164,28 @@ pub fn forget() {
     *held = None;
 }
 
+/// Whether a notification is worth asking for a rebuild.
+///
+/// A read is not a change. `Access` is what inotify raises for `open`, and it
+/// is the one kind of event this has to refuse, because taking it is a loop
+/// that feeds itself: a rebuild reads the project, reading raises `Access`,
+/// `Access` asks for a rebuild. The channel between the watcher and the rebuild
+/// loop holds 64, so once that loop is running the channel stays full -- and a
+/// full channel makes `try_send` fail, which is how the notification that
+/// actually carried a write gets thrown away while a hundred reads are queued
+/// ahead of it. The index then sits at the revision it had when the storm
+/// began, which is exactly a post edited on disk and still reported at its old
+/// revision.
+///
+/// Windows never had this: `ReadDirectoryChangesW` reports writes and not
+/// opens, so the same code was quiet there and self-defeating on Linux.
+///
+/// It is a function rather than a `matches!` in the closure so that the answer
+/// can be checked without a file system that behaves either way.
+pub fn is_a_change(kind: &notify::EventKind) -> bool {
+    !matches!(kind, notify::EventKind::Access(_))
+}
+
 /// Which files of a published site a rebuild is watching, so that it can start
 /// one.
 ///
@@ -198,21 +220,42 @@ pub fn watch(
         // two places an event can die. A log written after it can only prove
         // that events arrived; this one can prove which arrived.
         //
+        // `Access` is counted and not named. On Linux a page being served
+        // raises `IN_OPEN` for every file it touches, so a suite that loads a
+        // site raises these by the hundred, and fifty lines of `Access(Open)`
+        // would bury the one `Modify` this is here to find. What is wanted is
+        // the events that mean the disk changed -- `Create`, `Modify`, `Remove`
+        // -- and `Access` says only that something was read.
+        //
         // The first fifty only: building a site raises thousands in a burst,
         // and a log nobody can scroll is a log nobody reads. Saying when the
         // limit was reached is what keeps "no more events" from being read as
         // "no more events happened".
         static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if talk {
-            let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if seen < 50 {
-                eprintln!(
-                    "  a notification arrived: {:?} for {:?}",
-                    event.kind, event.paths
-                );
-            } else if seen == 50 {
-                eprintln!("  (fifty notifications seen; the rest are quiet)");
+            let reading = !is_a_change(&event.kind);
+            if reading {
+                READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seen < 50 {
+                    eprintln!(
+                        "  a notification arrived: {:?} for {:?} (after {} reads)",
+                        event.kind,
+                        event.paths,
+                        READS.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                } else if seen == 50 {
+                    eprintln!("  (fifty changes seen; the rest are quiet)");
+                }
             }
+        }
+        // A read is not a change, and taking one is a loop that feeds itself.
+        // See `is_a_change` for why this one line is the difference between a
+        // watcher that follows the disk and one that drowns in its own reads.
+        if !is_a_change(&event.kind) {
+            return;
         }
         // Starting a recursive watch reports every folder it found, and a folder
         // that changed changed because something in it did -- and that something
@@ -239,6 +282,14 @@ pub fn watch(
             return;
         }
         let _ = changes.try_send(Changed::default());
+        // The `let _ =` above is deliberate and is not the same kind of mistake
+        // as the one in `add` further down. A full channel here means a rebuild
+        // is already queued and this notification would only ask for a second
+        // one of the same thing, so dropping it loses nothing -- as long as the
+        // channel is filled by changes. It was not: `Access` used to reach this
+        // point, so serving a page filled the channel with reads, and then a
+        // real write arriving during a rebuild found it full and was dropped.
+        // `is_a_change` is what makes this `let _ =` safe.
     })?;
     // A project that does not have one of these is a project that has none of
     // it, so a folder that is not there is not an error.
@@ -799,5 +850,40 @@ mod tests {
         // that is looked for rather than the file that is found.
         assert!(super::page_file(&published, "/x/").is_none());
         assert!(super::page_file(&published, "/elsewhere/x/").is_none());
+    }
+
+    /// A read is not a change, and taking one for a change is how the watcher
+    /// drowns the write it was waiting for.
+    ///
+    /// This was the whole bug on Linux and none of it on Windows, so it cannot
+    /// be reproduced by watching a file -- but it can be decided, which is what
+    /// this does. Access is what `IN_OPEN` becomes, and a page being served
+    /// raises one per file it touches; Create, Modify, Remove and the rename
+    /// pair are what the disk changing looks like.
+    #[test]
+    fn a_read_is_not_a_change() {
+        use notify::EventKind;
+        use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
+
+        assert!(!super::is_a_change(&EventKind::Access(AccessKind::Open(
+            AccessMode::Any
+        ))));
+        assert!(!super::is_a_change(&EventKind::Access(AccessKind::Close(
+            AccessMode::Any
+        ))));
+        assert!(!super::is_a_change(&EventKind::Access(AccessKind::Read)));
+
+        assert!(super::is_a_change(&EventKind::Create(CreateKind::File)));
+        assert!(super::is_a_change(&EventKind::Modify(ModifyKind::Any)));
+        assert!(super::is_a_change(&EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any
+        ))));
+        assert!(super::is_a_change(&EventKind::Remove(RemoveKind::File)));
+        // The rename that the suite actually performs, onto a file that is
+        // already there.
+        assert!(super::is_a_change(&EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::To
+        ))));
+        assert!(super::is_a_change(&EventKind::Any));
     }
 }

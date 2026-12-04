@@ -6853,3 +6853,103 @@ if (process.env.KITE_WATCH_LOG) env.KITE_WATCH_LOG = process.env.KITE_WATCH_LOG;
 在上一轮是绿的、这一轮是红的，所以"3 条失败"的真实含义可能是"2 条稳定 + 1 条抖动"。
 下一轮拿到事件日志后，才能把这个区分做实。
 
+## S96（2026-12-05）：读不是变化
+
+### 这一轮先确认了开关到了
+
+`cnb-l3f-1k91jqbtu`（`e85d435`，9 分）：**18 passed / 3 failed**，
+和上一轮一模一样的三条：`editor.spec.ts:83`、`list.spec.ts:57`、`watching.spec.ts:92`。
+
+但这次日志里有了我问的东西：
+
+```
+  the watcher will say what it is handed
+  a notification arrived: Access(Open(Any)) for [".../site/content/pages"]
+  dropped as folders only: [".../site/content/pages"]
+  a notification arrived...
+```
+
+第一行证明开关真的到了那个进程——上一轮的教训（加开关必须验证开关到达）
+用一个只在开关打开时必然出现的句子解决了。第二行是答案。
+
+### `Access` 是一个读
+
+inotify 对每次 `open` 都发 `IN_OPEN`，notify 把它变成 `EventKind::Access(AccessKind::Open(_))`。
+Windows 的 `ReadDirectoryChangesW` 不报打开，只报写入。所以：
+
+- 本地探测里 `(after 0 reads)` 永远是 0，我从来没见过这个事件；
+- Linux 上每服务一个页面，就有一串 `Access`。
+
+### 于是通道被读事件填满
+
+`changes` 是容量 64 的 mpsc。闭包里对每个通过过滤的事件调用
+`let _ = changes.try_send(Changed::default())`。
+
+`Access` 能通过过滤器——它不是目录。所以：
+
+1. 服务页面 → 读文件 → `Access` → `try_send` → `keep` 醒来
+2. `keep` 重建 → 重建读文件 → 又一批 `Access` → 回到 1
+
+这不是一次性的噪声，是一个**自我维持的重建风暴**。风暴期间通道长期是满的，
+`try_send` 返回 `Err`，而那一行是 `let _ =` —— 静默丢弃。
+
+真正携带写入的那个通知，排在几十个读事件后面，被丢掉了。
+索引停在风暴开始时的 revision，磁盘已经变了。这正是：
+
+```
+Error: the server never read the new content/posts/garden-note-24/index.md
+on disk: 228 bytes, atime 1796424956906.5942, sha256 d4b06afc...
+etag before: "sha256:cba023b8b81722b2487ed4f788d9fe2c93a56cec0b784d8f69232c016d36ca3d"
+```
+
+而三条失败是同一组：`editor:83`（磁盘与编辑器同时改）、`list:57`（批量冲突）、
+`watching:92`（改盘等 API），全都要"磁盘变了 → 索引跟上"。
+
+### 修法
+
+```rust
+pub fn is_a_change(kind: &notify::EventKind) -> bool {
+    !matches!(kind, notify::EventKind::Access(_))
+}
+```
+
+在闭包里、过滤目录之前返回。抽成函数不是为了好看，是为了能检查：
+这个答案不需要任何文件系统，`a_read_is_not_a_change` 直接断言
+`Access(Open/Close/Read)` 全假，`Create/Modify/Remove/Modify(Name(To))/Any` 全真。
+
+**#265：新规则对坏样本跑一次。** 把函数体临时改成 `true`：
+
+```
+assertion failed: !super::is_a_change(&EventKind::Access(AccessKind::Open(AccessMode::Any)))
+test result: FAILED. 0 passed; 1 failed
+```
+
+改回来，407 + 3 全绿。
+
+### 顺手修了诊断本身
+
+`a notification arrived` 原来把 `Access` 也逐条打。`Access` 数量是写事件的上百倍，
+前 50 条必然全是它，真正要找的 `Modify(Name(To))` 永远排在封顶线之后——
+**上一轮我把"日志里没有 rename"读成了"没有 rename"，其实是被自己的日志埋了。**
+现在 `Access` 只计数（`(after N reads)`），只有非 `Access` 才逐条打印。
+
+### 这一轮学到的
+
+- **`let _ = try_send(...)` 的安全前提是"进通道的都是真变化"。** 一旦有别的
+  东西能把它填满，这行就从"去重"变成"丢弃"。我写的时候想的是"满了说明
+  已经有一次重建在排队，丢掉不亏"——这个推理对**变化**成立，对**读**完全错误。
+- **一个跨平台的 bug，可能在一个平台上根本无法复现，而不是"没有触发"。**
+  `after 0 reads` 是结构性的：Windows 内核不报 open。这解释了为什么我在
+  本机试了五次 rename 覆盖都看不到问题——不是运气，是那个平台真没有这个事件。
+- **诊断日志会埋掉它要找的东西。** 逐条打"所有通知"，结果打印量最大的那类
+  通知把稀有的那类挤出窗口。要么分类计数、要么只打稀有的。
+- **三条不同的失败，可能是同一条链。** `editor:83` / `list:57` / `watching:92`
+  听起来是三个功能，实际都是"磁盘变了→索引跟上"的同一个时序。先找共性
+  再看个性，比逐条改快得多。
+
+### 还没验证的
+
+这一轮的修复是**推理 + 单元测试 + 本地坏样本**三者一致，但真正的判据在
+镜像里：下一轮如果 `18 passed` 变成 `21 passed`，这条链就断了；
+如果还是三条红，那说明 `Access` 只是噪声而不是根因，得回头看别的。
+

@@ -7079,6 +7079,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D381 | 2026-12-05 | `published::watch()` 挂 watch 的失败不再用 `let _ =` 吞掉；成功时打 `watching {n} place(s)`，事件回调第一次触发时打 `first change: {kind}` | `recommended_watcher()` 返回 `Ok` 不等于挂上了 watch —— 真正的 `watch()` 调用才可能失败，而 inotify 的配额（`max_user_instances` 128 / `max_user_watches` 8192）是宿主共享的，CI 节点上被其它任务分完时，服务器照样启动、照样服务、照样把每个保存答成 201，只是索引从此停在启动那一刻的版本。这种失败没有症状，只有“改了文件但 API 不说” |
 | D382 | 2026-12-05 | 新增 `KITE_WATCH_LOG` 环境变量：置位后打印每个通知（过滤前）、被目录过滤丢掉的、以及每次唤醒重建循环；不置位时什么都不打印 | “磁盘改了索引没跟上”有三种截然不同的原因（没挂上 watch / 挂上了但内核不投递 / 投递了但被过滤器吞了），而原来的日志在三种情况下**完全一样**——只有两次 `indexed`。诊断代码留在源码里、由环境变量开关，比每轮改代码加 `println!` 再等十分钟便宜，而且这一轮的坏样本证明它真的会说话 |
 | D383 | 2026-12-05 | `web/e2e/site.ts` 的 `environment()` 显式放行 `KITE_WATCH_LOG`，其余 `KITE_*` 仍挡在外面 | e2e 为了让每次运行不受机器配置影响，会剔除所有 `KITE_*` 变量；新加的诊断开关因此从来没到过 `kite serve`，上一轮的构建日志里一条事件都没有，而我差点把它读成“事件真的没到”。**加开关的那一轮必须验证开关真的到达了子进程**，否则开关比没有更糟——它让沉默看起来像证据 |
+| D384 | 2026-12-05 | 监视器丢弃 `Access` 事件：`pub fn is_a_change(kind) -> !matches!(kind, Access(_))` | inotify 对每次 `open` 都发 `IN_OPEN`，而重建本身要读项目文件——一个读事件请求一次重建，重建又产生读事件，自我维持。容量 64 的通道被读事件长期占满，`try_send` 的 `let _ =` 于是丢掉真正的写事件，索引停在风暴开始时的 revision。Windows 的 `ReadDirectoryChangesW` 不发 `Access`，所以本机探测 `after 0 reads` 永远为 0，这个 bug 在 Windows 上不可能复现——**跨平台测试的意义不在于同一份代码跑两遍，而在于两个内核告诉你的话不一样** |
 ---
 
 ## 7. 未决问题
@@ -8199,3 +8200,70 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 
     顺带记下 `18 passed` 这个事实：`editor.spec.ts:198`（文件名带空格的链接）已稳，
     `editor.spec.ts:83`（磁盘与编辑器同时改）这轮又红——它依赖的是 `Access` 之外真正的写事件。
+
+254. **读不是变化：`Access` 事件把写事件挤出了通道（S95，真根因）**：
+    `e85d435`（`cnb-l3f-1k91jqbtu`，9m）拿到**和上一轮完全相同**的 `18 passed / 3 failed`：
+    `editor.spec.ts:83`、`list.spec.ts:57`、`watching.spec.ts:92`。开关这次真的到达了服务器
+    （`the watcher will say what it is handed` 出现），于是第一次看到 watcher 收到的东西：
+    ```
+      the watcher will say what it is handed
+      a notification arrived: Access(Open(Any)) for [".../site/content/pages"]
+      dropped as folders only: [".../site/content/pages"]
+      a notification arrived...
+    ```
+    以及 Retry #1 里成片的：
+    ```
+      dropped as folders only: [".../content/posts/garden-note-21"]
+      dropped as folders only: [".../content/posts/garden-note-22"]
+      ...
+    ```
+
+    **注意第一条：`Access(Open(Any))`。** inotify 的 `IN_OPEN` —— 一个**读**事件。
+    Windows 的 `ReadDirectoryChangesW` 不发这个，所以本地探测 `after 0 reads` 永远是 0，
+    这个 bug 在本机根本不可能出现。
+
+    **机制（自我维持的重建风暴）**：
+    1. 服务一个页面 → 读 `content/` 下的文件 → inotify 发 `Access(Open)`
+    2. `Access` 过过滤器（它不是目录）→ `try_send` 成功 → `keep` 被唤醒
+    3. `keep` 重建 → 重建又读 `content/` → **又一批 `Access`** → 回到 1
+    
+    `changes` 通道容量 64。风暴开始后它**长期是满的**；`try_send` 满时返回 `Err`，
+    而那一行是 `let _ = changes.try_send(...)` —— **静默丢弃**。
+    于是真正携带写入的那个通知，排在几十个读事件后面，被丢掉了。
+    索引停在风暴开始时的 revision，而磁盘已经变了 —— 正是 `watching.spec.ts:92` 的
+    `the server never read the new content/posts/garden-note-24/index.md`。
+
+    **这也解释了为什么三条失败是一组**：`editor:83`（磁盘与编辑器同时改）、
+    `list:57`（批量报冲突）、`watching:92`（改盘等 API）都要靠“磁盘变了→索引跟上”，
+    而风暴让这条链在最关键的时刻断。`editor:198` 之所以稳，是因为它等的是渲染产物而不是索引。
+
+    **修法：`Access` 不是变化。**
+    ```rust
+    pub fn is_a_change(kind: &notify::EventKind) -> bool {
+        !matches!(kind, notify::EventKind::Access(_))
+    }
+    ```
+    在闭包里、过滤目录之前返回。抽成函数是为了能在没有（也不可能有）两种文件系统语义的
+    环境里检查这个答案——`a_read_is_not_a_change` 断言 `Access(Open/Close/Read)` 全假、
+    `Create/Modify/Remove/Modify(Name(To))/Any` 全真。
+
+    **验证（#265 铁律：新规则对坏样本跑一次）**：把 `is_a_change` 临时改成 `true`，
+    测试立刻红：`assertion failed: !is_a_change(&Access(Open(Any)))`。改回后 407 + 3 全绿。
+
+    **本地坏样本 kprobe7**（真二进制、`KITE_WATCH_LOG=1`、rename 覆盖）：
+    ```
+      a notification arrived: Create(Any) for [.../probe/index.md] (after 0 reads)
+      a notification arrived: Modify(Any) for [.../probe/index.md] (after 0 reads)
+      a change woke the rebuild loop
+      a notification arrived: Remove(Any) for [.../probe/index.md] (after 0 reads)   <- rename 覆盖
+      a change woke the rebuild loop
+    rebuilt 9 file(s) in 149.3ms
+    ```
+    `after 0 reads` 是**结构性**证据：Windows 上一个 `Access` 都没有，所以本机从没能暴露这个 bug。
+
+    **顺带纠正诊断设计**：`a notification arrived` 原来把 `Access` 一起打，`Access` 数量是写事件的
+    上百倍，前 50 条必然被它占满，真正要找的 `Modify(Name(To))` 永远排在封顶线之后。
+    现在 `Access` 只计数（`(after N reads)`），非 `Access` 才逐条打。
+
+    **教训**：`let _ = try_send(...)` 只有在“通道里装的都是真正的变化”时才安全；
+    一旦有什么东西能让通道被无意义的事件填满，这行就从“去重”变成“丢弃”。
