@@ -17,6 +17,10 @@ coverage.out
 # rust build output
 /rust/target/
 
+# python bytecode, from running the checkers in docker/
+__pycache__/
+*.pyc
+
 # check-tidy scratch
 .go.mod.check
 .go.sum.check

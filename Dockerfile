@@ -360,13 +360,24 @@ ARG DATE=unknown
 # No --target: this stage runs the target platform's own rustc, so the host
 # triple is already the one the runtime stage needs. Passing --target would only
 # add a path to a second std.
+# The admin is embedded as data, so a build without it is a successful build of
+# a smaller program -- not an error anywhere in cargo. This asks the binary
+# itself, because `kite serve` prints `this build has no admin` and keeps
+# serving, which is how twenty-one browser tests came to be the thing that
+# noticed. `kite-route` is the studio's own module name and appears only in the
+# files build.rs embeds, so a binary without the admin does not contain it.
 RUN set -eu; \
     echo "building on $(rustc -vV | grep host)"; \
     KITE_VERSION="$VERSION" KITE_COMMIT="$COMMIT" KITE_DATE="$DATE" \
     cargo build --release --locked -p kite-cli; \
     mkdir -p /out; \
     cp target/release/kite /out/kite; \
-    ls -l /out/kite
+    ls -l /out/kite; \
+    if ! grep -qa 'kite-route' /out/kite; then \
+      echo 'the binary has no admin embedded -- the studio COPY did not land' >&2; \
+      exit 1; \
+    fi; \
+    echo 'the admin is embedded'
 
 # The browser suite, in a target of its own: a test suite is not part of the
 # product, so `docker build .` builds the server and `docker build --target e2e .`

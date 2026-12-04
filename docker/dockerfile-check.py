@@ -311,12 +311,17 @@ if os.path.isdir("rust/crates"):
             except UnicodeDecodeError:
                 continue
             found = [m.group(1) for m in EMBED.finditer(source)]
-            if name == "build.rs":
-                # build.rs joins the path in pieces, so read the literal it joins.
-                found += [m.group(1) for m in BUILD_RS.finditer(source)]
+            # build.rs joins the path in pieces, so read the literal it joins.
+            # A build.rs path is a directory it walks, not a file either macro
+            # is given, and that is why a missing one is quiet -- see below.
+            walked = [m.group(1) for m in BUILD_RS.finditer(source)]
+            found += walked
             for rel in found:
+                from_build_rs = rel in walked
                 target = os.path.normpath(os.path.join(root, rel))
-                if not os.path.exists(target):
+                if not os.path.exists(target) and not from_build_rs:
+                    # A missing `include_str!` target is a hard error, so this is
+                    # a broken build context.
                     problems.append(
                         f"{os.path.relpath(path, repo)} reaches for a file that is not in "
                         f"the tree: {rel}"
@@ -324,19 +329,18 @@ if os.path.isdir("rust/crates"):
                     continue
                 if target.startswith(rust_root + os.sep):
                     continue
-                # Where it lands once `rust/` is /src, and drop the file name:
-                # a COPY has to land the directory that holds it. `rust/` itself is
-                # /src, so the base is the repository, not `rust/crates` -- a path
-                # from `crates/<crate>/src` and one from `crates/<crate>` differ by
-                # a level, which is exactly the mistake `./web/dist` was.
+                # Where it lands once `rust/` is /src. `rust/` itself is /src, so
+                # the base is the repository, not `rust/crates` -- a path from
+                # `crates/<crate>/src` and one from `crates/<crate>` differ by a
+                # level, which is exactly the mistake `./web/dist` was.
                 inside = os.path.relpath(root, os.path.join(rust_root, "..")).replace(
                     "\\", "/"
                 )
                 lands_at = image_path(inside, rel)
-                # build.rs names a directory (`web/dist`); include_str! names a
-                # file. Both are satisfied by a COPY that lands the path itself or
-                # a parent of it, so ask for `web/dist` in the first case.
-                directory = lands_at if rel.endswith("/") or name == "build.rs" else lands_at.rsplit("/", 1)[0]
+                # build.rs names a directory (`web/dist`) and `include_str!` names
+                # a file. Both are satisfied by a COPY that lands the path itself
+                # or a parent of it, so ask for the directory either way.
+                directory = lands_at if from_build_rs else lands_at.rsplit("/", 1)[0]
                 if (directory, rel) in seen:
                     continue
                 seen.add((directory, rel))
@@ -346,7 +350,22 @@ if os.path.isdir("rust/crates"):
                     directory == where or directory.startswith(where.rstrip("/") + "/")
                     for where in here
                 )
-                if not covered:
+                if covered:
+                    continue
+                if from_build_rs and not os.path.exists(target):
+                    # Not a build failure, and that is the whole point of D377:
+                    # `collect()` reads an unreadable directory as an empty one,
+                    # so the crate compiles and ships without the admin -- an
+                    # eleven-megabyte-lighter binary that says `this build has no
+                    # admin` on stderr and keeps serving. A COPY that lands the
+                    # directory is the only thing that makes it true, so say the
+                    # COPY is what is missing, not the files.
+                    problems.append(
+                        f"{os.path.relpath(path, repo)} walks {rel}, and no COPY puts "
+                        f"anything at {directory}: the build would silently embed "
+                        f"nothing there."
+                    )
+                else:
                     problems.append(
                         f"{os.path.relpath(path, repo)} reaches {rel}, which "
                         f"`rust/` being /src resolves to {lands_at}. No COPY lands "

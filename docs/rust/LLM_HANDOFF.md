@@ -7073,6 +7073,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D375 | 12-05 | **`RUST_VERSION` 跟随锁文件实际需要的版本（1.100.1，不是 1.90.0）** | 镜像里 `cargo build --release --locked` 红在 `notify-types@2.3.1 requires rustc 1.91`，退出码 101。`1.90.0` 是我自己钉的，而 `rust/Cargo.toml` 没有 `rust-version`，开发机是 `1.100.1`——所以本地两年都绿。教训不是“把版本改大”，而是：**一个低于锁文件实际要求的工具链版本，不是“保守”，是一个从未被执行过的构建**。依赖树要什么不能看直接依赖：`notify` 声明 1.88，它的 `notify-types` 却浮到 2.3.1 要 1.91。升工具链不需要改 `Cargo.lock`（里面不记 MSRV），所以 `--locked` 仍成立 |
 | D376 | 12-05 | **`include_str!` 跨出 `rust/` 的文件要 COPY 到 `/`，不是 `/src`** | `kite-index` 嵌 `../../../../internal/index/schema.sql`，`kite-cli` 嵌 `../../../../themes/default/{theme.yaml,screenshot.webp}`。从 `crates/<crate>/src` 往上数四级，在仓库里是仓库根，**在镜像里却是 `/`**，因为 `WORKDIR /src` + `COPY rust/ ./` 把原来的 `rust/` 压成了 `/src`。所以目标目录要 `COPY internal/ ../internal/`，写成 `./internal/` 会深一层、照样红。本地永远测不到：仓库里这两个目录本来就在。`dockerfile-check.py` 现在扫 `rust/crates` 的 `include_str!`，不在 `rust/` 下的就要求有对应 `COPY`（验证：删掉 `COPY themes/` 它会报两条并退 1） |
 | D377 | 12-05 | **`build.rs` 的 `../../../web/dist` 也要 COPY 到 `/`，而且它失败时不报错** | 上一轮 D376 修了四级上溯的 `include_str!`（`internal/`、`themes/`），漏了三级上溯的 `web/dist`：`CARGO_MANIFEST_DIR` 是 `/src/crates/kite-cli`，三个 `..` 是 `/`，所以 `COPY --from=admin /src/web/dist ./web/dist` 落在 `/src/web/dist`，`build.rs` 看不见。区别在于**这一条不会红**：`collect()` 里 `read_dir` 失败等于“没有后台”，`cargo build` 绿、镜像绿、`kite serve` 绿，只有浏览器看不出页面——21 条 e2e 全报 `element(s) not found`，而服务器自己的日志说 `this build has no admin`。判别式是二进制大小：38,714,184 对 50,076,160。`dockerfile-check.py` 改成**按镜像布局规范化每条跨出 `rust/` 的路径**（`rust/` = `/src`，`..` 越过 `/` 停在 `/`），再要求某条 COPY 落在该目录或其祖先上；三处路径、两个层级、`build.rs` 的 `Path::join` 同一条规则。这一条检查器本身也错了两次：`CARGO_MANIFEST_DIR\)\)?` 匹配不到 `env!("CARGO_MANIFEST_DIR")).join(`，于是它扫到零个路径、报告零个问题；`landed` 先是全局集合，`check` 阶段的 `COPY . ./` 让 `/web/dist` 看起来已被覆盖。两次都靠“把坏的 Dockerfile 放回去看它 exit 1”才发现 |
+| D378 | 12-05 | **“编译期输入”与“跨阶段产物”是两件事，检查器要分开问** | `64aba61` 的 `check` 阶段红了：`build.rs reaches for a file that is not in the tree: ../../../web/dist`。检查器问的是“构建上下文里有没有这个文件”，但 `web/dist` 在仓库里只有 `.gitkeep` 占位（`git ls-files web/dist` 只一行），设计上就该由 `admin` 阶段产出；本地绿只是因为开发机上残留着一份 `pnpm build` 结果（`index.html` + 138 个资源，从未提交）。区分：`include_str!` 的目标缺失是**硬错误**（cargo 直接报 `couldn't read`），`build.rs` 的 `Path::join` 路径缺失是**静默空嵌入**（`collect()` 把 `read_dir` 失败当空目录）。两条分开报，文案不同。另加一条**产物断言**：`build` 阶段编完 `grep -qa 'kite-route' /out/kite`，不命中就 exit 1——`kite-route` 只出现在 `build.rs` 嵌进去的 JS 里（`rust/crates` 里 0 次，`web/dist/assets` 里 9 次），本机 72 MB 的 `kite.exe` 命中、`kite-index.exe` 不命中并 exit 1 |
 ---
 
 ## 7. 未决问题
@@ -8035,3 +8036,33 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     两次都是“检查器说自己没问题”，两次都是靠**把坏的 Dockerfile 放回去看它红不红**
     发现的（`./web/dist` 必须 exit 1）。铁律 #255 说“测试断言错比脚本错更难发现”，
     这里是它的第三次现身：检查器错的时候，唯一的证据是它对着一个已知的坏样本说 OK。
+
+    第六次（`64aba61`，2026-12-05 02:52）**红在 check 阶段，而它本来应该是绿的**：
+    ```
+    problems:
+      rust/crates/kite-cli/build.rs reaches for a file that is not in the tree: ../../../web/dist
+    ```
+    上一条说对了镜像里没有 `web/dist`，但没说对**为什么本地是绿的**：
+    `web/dist` 在 git 里只有 `.gitkeep` 一个空占位（`build.rs` 的注释原话是
+    “committed empty so that a build works on a machine with no Node”），
+    而**这台开发机上有一份 `pnpm build` 的残留**——`index.html` 加 138 个资源，
+    `git ls-files web/dist` 只返回 `.gitkeep`。于是同一个脚本在本地绿、在镜像里红：
+    检查器问的是“这个文件在构建上下文里存不存在”，而 `web/dist` 的答案在设计上
+    就该是“不存在，它由 admin 阶段产出”。**我把一个跨阶段的产物当成了编译期输入。**
+
+    这条错误还解释了一个更早就该问的问题：既然 `web/dist` 在仓库里只有 `.gitkeep`，
+    那么上一轮 `COPY --from=admin /src/web/dist ../web/dist` 修好之后，
+    **本地 `dockerfile-check.py` 凭什么绿？** 答案是它绿在一个从未提交过的目录上。
+    这是铁律 #263 的又一次：判据不能来自“我这台机器上它成立”。
+
+    修法：`build.rs` 的路径**缺失不算构建错误**，因为 `collect()` 把读不到的目录
+    当空目录（这正是 D377 的静默那一半）；`include_str!` 的目标缺失才是硬错误。
+    现在两类分开报，文案也不同（“reaches for a file that is not in the tree” vs
+    “walks ..., and no COPY puts anything at ...: the build would silently embed
+    nothing there”）。
+
+    **而且加了一条产物断言**（D378）：`build` 阶段编完之后，`grep -qa 'kite-route'
+    /out/kite` 必须命中，否则 exit 1。`kite-route` 是 studio 自己的模块名，
+    只出现在 `build.rs` 嵌进去的那 138 个文件里（`rust/crates` 里 grep 到 0 次，
+    `web/dist/assets/*.js` 里到 9 次）。两个方向都验过：本机带 admin 的
+    `kite.exe`（72,435,621 字节）命中、`kite-index.exe`（无 admin）不命中并 exit 1。

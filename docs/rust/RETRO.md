@@ -6254,3 +6254,108 @@ COPY --from=admin /src/web/dist ./web/dist      # 落在 /src/web/dist
   `dockerfile-check.py` 前两版都对着坏 Dockerfile 说 OK。如果没有把
   `./web/dist` 放回去试，我会带着一个永远绿的检查去推送，然后在 CNB 上
   再花十五分钟看到同样的 21 条红。
+## S90 三续（2026-12-05）：修好的那一行，红在了检查器上看不见的地方
+
+### `64aba61` 红了，红在 check 阶段
+
+上一轮把 `COPY --from=admin /src/web/dist ./web/dist` 改成 `../web/dist`，
+又把 `dockerfile-check.py` 重写成按镜像布局规范化路径。本地三份检查全绿，
+推上去，2 分 47 秒，红在**第一步**：
+
+```
+problems:
+  rust/crates/kite-cli/build.rs reaches for a file that is not in the tree: ../../../web/dist
+```
+
+这句话来自检查器自己，而且是**上一轮就写在那里**的那一行：
+
+```python
+if not os.path.exists(target):
+    problems.append(f"... reaches for a file that is not in the tree: {rel}")
+```
+
+### 为什么本地绿、镜像红
+
+`web/dist` 在 git 里只有一个 `.gitkeep`，零字节，用来占位。`build.rs` 的注释
+把这件事写得很清楚：
+
+> `web/dist` is committed empty so that a build works on a machine with no Node.
+
+而**这台开发机上有 138 个文件**——`index.html`、`assets/index-*.js`、
+`assets/index-*.css`。它们是某次 `pnpm build` 的残留，`git ls-files web/dist`
+只返回 `.gitkeep` 一行。于是同一个脚本：
+
+- 本地：`os.path.exists("web/dist")` 为真 → 不报错 → 绿。
+- 镜像：`.dockerignore` 排除 `web/dist/`，目录不存在 → 报错 → 红。
+
+**检查器问的是一个错误的问题。** 它问“这个文件在构建上下文里存不存在”，
+而 `web/dist` 的正确答案在设计上就是“不存在，它由 admin 阶段产出”。
+我把一个**跨阶段的产物**当成了**编译期输入**。
+
+顺带解释了一个更早就该问的问题：上一轮 `../web/dist` 修好之后，
+**本地凭什么绿？** 绿在一份从未提交过的目录上。铁律 #263 说“判据不能来自
+一个不报错的失败”，这里要加半句：**判据也不能来自一台恰好有残留文件的机器。**
+
+### 两类路径，两种失败
+
+`build.rs` 里有两个不同的东西被我混成了一类：
+
+| 形态 | 缺失时 |
+|---|---|
+| `include_str!("../../../../themes/default/theme.yaml")` | **硬错误**，cargo 报 `couldn't read`，构建红 |
+| `Path::new(CARGO_MANIFEST_DIR).join("../../../web/dist")` | **静默空嵌入**，`collect()` 把 `read_dir` 失败当空目录，构建绿 |
+
+现在检查器分开报，文案也不同：
+
+```
+... reaches for a file that is not in the tree: ...        # include_str!
+... walks ..., and no COPY puts anything at /web/dist:
+    the build would silently embed nothing there.          # build.rs
+```
+
+区分标准不是“会不会报错”，而是**它在源码里长什么样**（铁律 #264 的第二次应用）。
+
+### 加了一条产物断言
+
+只有检查器还不够——它看的是 Dockerfile 和源码，看不到编出来的二进制。
+按铁律 #263，`build` 阶段编完之后直接问产物：
+
+```dockerfile
+if ! grep -qa 'kite-route' /out/kite; then
+  echo 'the binary has no admin embedded -- the studio COPY did not land' >&2
+  exit 1
+fi
+```
+
+`kite-route` 是 studio 自己的模块名（`web/src/components/kite-route.tsx`），
+编译后出现在 9 个 `dist/assets/*.js` 里，而 **`rust/crates` 的源码里出现 0 次**
+——它只可能来自 `build.rs` 嵌进去的那批文件。
+
+两个方向都验过：
+
+- 本机 `kite.exe`（72,435,621 字节，带 admin）→ 命中，`the admin is embedded`。
+- `kite-index.exe`（无 admin）→ 不命中，`the binary has no admin embedded`，exit 1。
+
+### 这一轮的账
+
+- 镜像里的二进制现在**会被自己检查一次**，不再等 21 条浏览器用例来发现。
+- 检查器现在说得清“缺的是产物还是文件”，而且两条坏样本都验过（`./web/dist`
+  → exit 1；删掉整行 COPY → exit 1 且文案变成“静默空嵌入”）。
+- **21 条 e2e 仍然一次都没在镜像里通过过。** 上一轮它们全红在“没有 admin”，
+  这一轮连编译都没走到。下一层失败还没看到。
+
+### 铁律
+
+- **#266**：**检查器要问的问题，得是构建真正会问的那个问题。**
+  “构建上下文里有没有这个文件”和“构建这一阶段会不会有这个文件”是两个问题。
+  跨阶段的产物（`--from=admin`）永远不在上下文里，把它当输入检查，就会在
+  镜像里红、在本地绿——而且方向恰好相反：**本地绿得越多，越说明检查器在看
+  一台开发机的残留。**
+- **#267**：**本地绿的判据必须能在只有 `git` 的目录里复现。**
+  `web/dist` 那 138 个文件从未被提交，所以任何依赖它们的本地验证都是假的。
+  验证之前先问一句：**这个文件在 `git ls-files` 里有吗？** 没有，那它对
+  “镜像里会怎样”这个问题就没有证据力。
+- **#268**：**静默失败的东西，要在它产生的那一刻验一次，不要留给下游。**
+  `build.rs` 嵌了个空列表，是本轮所有麻烦的源头。加一行 `grep` 就把它变成了
+  一条会红的断言——成本一行，收益是把“21 条浏览器用例全红”换成了
+  “构建第 30 步红，一句话说清楚”。
