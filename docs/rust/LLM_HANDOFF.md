@@ -7924,8 +7924,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     运行里读出来的。第一次 `--target e2e` 成功之后应该把这个数字写进这里，之后仍然是
     21 就是没漏跑、变了就是套件改了。
 
-249. **`clang-sys` 的 `LIBCLANG_PATH` 报错会让人去装 LLVM，而本仓库不需要（S90）**：
-    依赖树里有 `turso_sdk_kit → bindgen → clang-sys`，而 `clang-sys` 的 build script
+249. **`clang-sys` 的 `LIBCLANG_PATH` 报错会让人去装 LLVM，而本仓库不需要（S90）**：    依赖树里有 `turso_sdk_kit → bindgen → clang-sys`，而 `clang-sys` 的 build script
     在找不到 libclang 时会 `panic!`，报错点名 `LIBCLANG_PATH`。这一点已经写进 Dockerfile
     的 `rustup` 那一层旁边（原因：`bindgen` 的默认 feature 含 `runtime`，走 `libloading`
     在运行时加载）。但**这仍然是个只能靠注释拦住的陷阱**：如果哪天有人把 `bindgen` 的
@@ -7933,3 +7932,10 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     panic，而报错不会说“你不该装 LLVM”。触发它的症状是 `clang-sys` 的 build script
     退出码 101 加一行 `called \`Result::unwrap()\` on an \`Err\` value: "couldn't find any
     valid shared libraries matching: ['libclang.so', ...]"`。
+
+250. **S90 的这一次推送（`acb843b`，2026-12-04 20:33）是这套流水线的第一次真实运行（S90）**：
+    本机没有 Docker，所以 `docker build .` 从没被执行过，`.cnb.yml` 那六个 job 也从没
+    被 CNB 读过。这一推之前能交给它的只有三份不需要 Docker 的检查与一次完整的 release
+    构建。下一轮接手时先看这次构建：它绿了就把日志里的时长与 e2e 条数写到这里；它红了
+    就看红在哪一段（三个待盯的位置在第 245 条），**并把那个错误当成新的第一条，而不是
+    把这一轮的东西重写一遍**。
