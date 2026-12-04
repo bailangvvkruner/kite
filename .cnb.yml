@@ -38,17 +38,22 @@
 # and git are both `-j$(nproc)`-friendly and neither is short of work, and the
 # smaller node is the one that starts sooner.
 
+# A push is not a workspace. The `vscode` service is what turns a run into a
+# cloud-native development environment, and an environment waits for a person
+# to attach to it -- a push run that asks for one sits at `pending` until
+# somebody opens the workspace, which is not what a build should do. Measured:
+# a push with `services: [vscode, docker]` was still `pending` 35 minutes later,
+# with the arm64 half already `skipped`.
+#
+# So the two entry points are separate: a push builds on `docker` alone, and
+# the workspace -- the same stages, plus `vscode` -- is the `vscode` entry
+# below, which is what the cloud-native development launcher starts. That is
+# also how minihuber/nginx-docker is arranged: its push pipeline has no
+# pipeline at all, and its buttons carry `openWorkspace: true`.
 .preamble: &oneArch
   runner:
     cpus: 4
   services:
-    - name: vscode
-      options:
-        # The workspace is not closed while a build is running: a `code-server`
-        # that is killed mid-build takes the runner's own exec with it (the
-        # sample in minihuber/hugo-docker warns of this, and of the runner then
-        # hanging for up to sixteen hours waiting for a reattach).
-        keepAliveTimeout: 57600000
     - name: docker
       options:
         rootlessBuildkitd:
@@ -236,6 +241,52 @@ $:
       runner:
         tags: cnb:arch:arm64:v8
         cpus: 4
+      env:
+        BUILDKIT_PROGRESS: plain
+        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        PUBLISH: "1"
+
+  # The workspace: the same stages, run by a person in a cloud-native
+  # development environment instead of by a push. `vscode` is added here and
+  # nowhere else in the `$` entry, because an environment waits for somebody to
+  # attach and a push must not.
+  #
+  # `keepAliveTimeout` is long because a build takes twenty minutes and the
+  # workspace must not be reclaimed in the middle of one. `code-server` is never
+  # pkill'ed from a stage: killing it takes the runner's own exec with it, which
+  # is the 137 the sample in minihuber/hugo-docker warns about.
+  vscode:
+    - <<: *oneArch
+      name: 云原生开发（amd64）
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: 57600000
+        - name: docker
+          options:
+            rootlessBuildkitd:
+              enabled: true
+      env:
+        BUILDKIT_PROGRESS: plain
+        APK_MIRROR: https://repo.huaweicloud.com/alpine
+        PUBLISH: "1"
+
+    - <<: *oneArch
+      name: 云原生开发（arm64）
+      runner:
+        tags: cnb:arch:arm64:v8
+        cpus: 4
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: 57600000
+        - name: docker
+          options:
+            rootlessBuildkitd:
+              enabled: true
       env:
         BUILDKIT_PROGRESS: plain
         APK_MIRROR: https://repo.huaweicloud.com/alpine
