@@ -93,12 +93,19 @@ function frontMatter(spec: PostSpec, id: string): string {
  * environment is what kite and git run with: no account or config overrides
  * from the machine running the tests, and none of its git configuration, so
  * a signing key or a global hooks path there cannot change a result here.
+ *
+ * KITE_WATCH_LOG is the one exception, and it is let through on purpose: it
+ * does not configure kite, it asks it to narrate what its watcher was handed,
+ * which is what the log of a failing run has to be able to say. Everything
+ * else beginning with KITE_ stays out -- KITE_BIN and KITE_SERVE_IMPL are
+ * passed to the server as arguments, not as this environment.
  */
 function environment(base: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.startsWith("KITE_") && !key.startsWith("GIT_")) env[key] = value;
   }
+  if (process.env.KITE_WATCH_LOG) env.KITE_WATCH_LOG = process.env.KITE_WATCH_LOG;
   env.GIT_CONFIG_GLOBAL = path.join(base, "gitconfig");
   env.GIT_CONFIG_NOSYSTEM = "1";
   return env;

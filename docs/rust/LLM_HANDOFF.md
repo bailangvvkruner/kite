@@ -7078,6 +7078,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D380 | 12-05 | **e2e 在镜像里用 `--workers=1`，并且这个数字旁边写着理由** | CNB 的 runner 是 `cpus: 4`（`.cnb.yml` 的 61–62 行），而套件每条测试都起一个真的 `kite serve` 加一个真的 Chromium：两个 worker 时，一条测试的站点 watcher 被另一条测试的浏览器饿着，写到磁盘的改动在 10 秒 deadline 之后才进索引。S73 在有 20 核的桌面上量过同一件事（4 worker 时 13 passed / 8 failed，1 worker 时 21 passed），当时的结论是“红的是机器不是代码”——**四核的镜像就是那台机器**。所以这里是 1，并且理由写进 Dockerfile 注释，不是靠重试把红抹掉 |
 | D381 | 2026-12-05 | `published::watch()` 挂 watch 的失败不再用 `let _ =` 吞掉；成功时打 `watching {n} place(s)`，事件回调第一次触发时打 `first change: {kind}` | `recommended_watcher()` 返回 `Ok` 不等于挂上了 watch —— 真正的 `watch()` 调用才可能失败，而 inotify 的配额（`max_user_instances` 128 / `max_user_watches` 8192）是宿主共享的，CI 节点上被其它任务分完时，服务器照样启动、照样服务、照样把每个保存答成 201，只是索引从此停在启动那一刻的版本。这种失败没有症状，只有“改了文件但 API 不说” |
 | D382 | 2026-12-05 | 新增 `KITE_WATCH_LOG` 环境变量：置位后打印每个通知（过滤前）、被目录过滤丢掉的、以及每次唤醒重建循环；不置位时什么都不打印 | “磁盘改了索引没跟上”有三种截然不同的原因（没挂上 watch / 挂上了但内核不投递 / 投递了但被过滤器吞了），而原来的日志在三种情况下**完全一样**——只有两次 `indexed`。诊断代码留在源码里、由环境变量开关，比每轮改代码加 `println!` 再等十分钟便宜，而且这一轮的坏样本证明它真的会说话 |
+| D383 | 2026-12-05 | `web/e2e/site.ts` 的 `environment()` 显式放行 `KITE_WATCH_LOG`，其余 `KITE_*` 仍挡在外面 | e2e 为了让每次运行不受机器配置影响，会剔除所有 `KITE_*` 变量；新加的诊断开关因此从来没到过 `kite serve`，上一轮的构建日志里一条事件都没有，而我差点把它读成“事件真的没到”。**加开关的那一轮必须验证开关真的到达了子进程**，否则开关比没有更糟——它让沉默看起来像证据 |
 ---
 
 ## 7. 未决问题
@@ -8162,3 +8163,39 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     完全没出现，就是 overlayfs 对“rename 到已存在文件”不发 `IN_MOVED_TO`，要在 `keep` 里加兜底。
 
     Dockerfile e2e RUN 改成 `KITE_WATCH_LOG=1 pnpm exec playwright test ...`（注释写明理由）。
+
+253. **`KITE_WATCH_LOG` 被 e2e 自己吃掉了（S94）**：
+    `7ee11c4`（`cnb-icb-1k91ijsjp`，8m53s）**18 passed / 3 failed（2.2m）**——通过数历史最高
+    （`editor.spec.ts:198` 稳了），失败：`editor.spec.ts:83`、`list.spec.ts:57`、`watching.spec.ts:92`。
+
+    **但 `kite.log` 里一条 `a notification arrived` 都没有**，只有：
+    ```
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+      watching 5 place(s) under /tmp/kite-e2e-lAQKtY/site
+    serving http://127.0.0.1:33271
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+    rebuilt 46 file(s) in 4.8ms
+      indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+    rebuilt 46 file(s) in 6.7ms
+    ```
+    `watching 5` 说明 watch 挂上了、且那一行不受开关控制；`indexed` 出现三次说明**有一轮是被某次
+    事件唤醒的**。所以事件是到的，只是叙述被吞了。
+
+    **根因：`web/e2e/site.ts` 的 `environment()` 主动剔除所有 `KITE_*` 变量**：
+    ```js
+    if (!key.startsWith("KITE_") && !key.startsWith("GIT_")) env[key] = value;
+    ```
+    这是对的（`KITE_BIN`/`KITE_SERVE_IMPL` 是作为参数传的，不该从环境漏进来），
+    但它把 `KITE_WATCH_LOG` 也一并挡在门外了。Dockerfile 里 `KITE_WATCH_LOG=1 pnpm exec playwright test`
+    对 `kite serve` 无效。**这是本轮新加开关自己踩的坑：加开关时没验证它真的到达子进程。**
+
+    修：`environment()` 里显式放行这一个（注释写明为什么它是例外）。**`KITE_WATCH_LOG` 不配置 kite，
+    它只是让 kite 叙述 watcher 收到了什么**，所以它跟被挡掉的那些不是一类。
+
+    **三次构建的事件日志对比（同一段代码，`733fc5e` vs `7ee11c4`）**：
+    - `733fc5e`（`first change` 版本，无开关）：`the watcher saw its first change: Access(Open(Any))`
+    - `7ee11c4`（开关版，开关未生效）：没有任何事件行
+    - 下一轮（开关生效后）：应能看到每个 gift 的 kind 与 paths
+
+    顺带记下 `18 passed` 这个事实：`editor.spec.ts:198`（文件名带空格的链接）已稳，
+    `editor.spec.ts:83`（磁盘与编辑器同时改）这轮又红——它依赖的是 `Access` 之外真正的写事件。

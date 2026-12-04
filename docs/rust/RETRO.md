@@ -6766,3 +6766,90 @@ Linux 的 inotify 上是 `IN_MOVED_TO`，notify 映射成 `Modify(Name(To))`。
 - **过滤器的日志要打在过滤器两边。** 只在过滤之后打，日志永远说"事件都处理了"；
   只在之前打，说不清是被谁丢的。两边都打，`dropped as folders only` 就成了证据。
 
+## S95（2026-12-05）：开关没到达，比没有开关更糟
+
+### 这一轮的数字，和它的好消息
+
+`cnb-icb-1k91ijsjp`（`7ee11c4`，8 分 53 秒）：**18 passed / 3 failed（2.2m）**。
+
+18 是这条线上到目前为止最高的通过数。`editor.spec.ts:198`（文件名带空格的链接）
+上一轮还红，这一轮稳了。所以 `let _ =` 那个修复确实在起作用。
+
+剩下的三条：`editor.spec.ts:83`、`list.spec.ts:57`、`watching.spec.ts:92`——
+其中 `editor.spec.ts:83` 上一轮是绿的，这轮又红，说明它们**有时通过有时不通过**，
+而不是稳定失败。这本身就是信息：不是"功能没写"，是"某个时序偶尔不成立"。
+
+### 然后是我自己踩的坑
+
+上一轮加了 `KITE_WATCH_LOG`，Dockerfile 里写成：
+
+```sh
+KITE_WATCH_LOG=1 pnpm exec playwright test --reporter=line --workers=1
+```
+
+这一轮的 `kite.log` 里，一条 `a notification arrived` 都没有：
+
+```
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+  watching 5 place(s) under /tmp/kite-e2e-lAQKtY/site
+serving http://127.0.0.1:33271
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+rebuilt 46 file(s) in 4.8ms
+  indexed 32 file(s), 0 removed, 0 problem(s), of 32 scanned, 0 skipped
+rebuilt 46 file(s) in 6.7ms
+```
+
+`watching 5` 在（那一行不受开关控制），三次 `indexed` 也在——**三次就意味着有一轮
+是被事件唤醒的**。所以事件到了，只是没人叙述。
+
+原因在 `web/e2e/site.ts`：
+
+```js
+function environment(base: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith("KITE_") && !key.startsWith("GIT_")) env[key] = value;
+  }
+  ...
+}
+```
+
+e2e 为了让每次运行不受机器配置影响，会把所有 `KITE_*` 变量从子进程环境里剔除
+（`KITE_BIN` 和 `KITE_SERVE_IMPL` 是当参数传的，本来就不该从环境漏进来）。
+这个设计是对的。它把我的新开关一起挡住了。
+
+**这是"加了一个诊断开关，却没验证开关真的到达被诊断的进程"。** 比没有开关更糟：
+没有开关时，日志里没有事件行是正常的；有开关而日志里没有事件行，看起来像
+"事件真的没到"——一个错误的结论，而且是一条很有说服力的错误结论。
+
+### 修法
+
+`environment()` 里显式放行这一个：
+
+```js
+if (process.env.KITE_WATCH_LOG) env.KITE_WATCH_LOG = process.env.KITE_WATCH_LOG;
+```
+
+注释写明为什么它是例外：它不配置 kite，它只是让 kite 叙述 watcher 收到了什么。
+挡掉的那些是"配置"（会改变行为），这一个是"观察"（不改变结果）。
+
+### 这一轮学到的
+
+- **加开关的那一轮，必须验证开关到达了。** 验证方式很简单：让它打印的东西里
+  至少有一条在开关打开时**必然**出现（比如启动时打一行 "watching log is on"）。
+  我做的是"事件到了才打"，而事件到不到正是待测的事——用一个待测现象去证明
+  观测手段可用，是循环论证。
+- **"日志里没有"和"世界上没有"是两件事。** 这一轮我差点把"没有事件行"读成
+  "没有事件"。区别的证据是三次 `indexed`——那个数字不受开关影响，它说事件到过。
+  **找一个不受被测开关影响的量当对照**，是判断"沉默是不是真的"的唯一办法。
+- **通过数从 16 到 18，失败从 4 条到 3 条，但失败的对象换了。** 上一轮绿的
+  `editor.spec.ts:83` 这轮红了。这说明剩下的是**时序抖动**而不是稳定缺失，
+  而 `--workers=1` 已经把并发这个最大的抖动源去掉了。下一步要看的是
+  `Access` 之后那个真正的写事件到底到不到。
+
+### 还有一件事
+
+`18 passed` 意味着 21 条里 3 条红。但这 3 条里至少有一条（`editor.spec.ts:83`）
+在上一轮是绿的、这一轮是红的，所以"3 条失败"的真实含义可能是"2 条稳定 + 1 条抖动"。
+下一轮拿到事件日志后，才能把这个区分做实。
+

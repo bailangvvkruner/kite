@@ -181,6 +181,15 @@ pub fn watch(
     // by hand for one run; a server that is not being asked pays one relaxed
     // load per event and prints nothing.
     let talk = std::env::var_os("KITE_WATCH_LOG").is_some();
+    // Said once and unconditionally when the switch is on, before anything has
+    // happened to report. "No notifications arrived" and "the switch never
+    // reached this process" print the same way otherwise, and the second one
+    // is a trap: a log that is silent because it was never asked looks exactly
+    // like a watcher that is deaf. This line is what tells them apart, and it
+    // has to come from the process that does the watching.
+    if talk {
+        eprintln!("  the watcher will say what it is handed");
+    }
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else {
             return;
