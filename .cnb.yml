@@ -5,24 +5,43 @@
 # one that ran was 51e3c40, and 5de5fb7 after it was never picked up.
 #
 # The Dockerfile is the same one the GitHub workflows use, unchanged: one
-# Dockerfile, one image, Rust only (D351). What differs is where it runs, and
-# where the result goes: CNB's own registry, because ghcr.io needs a token this
-# repository does not have and cannot be pushed to from here.
+# Dockerfile, one image, Rust only (D351). What differs is where it runs, where
+# the result goes, and how the two architectures are built.
 #
-# The first stage was measured, not guessed, on a real daemon (Docker 29.9.2,
-# buildx v0.38.1): `docker buildx build --call=check` exits 1 on exactly the
-# mistake that cost this project two fifteen-minute builds -- a `RUN ... |`
-# that lost its trailing backslash, so the next line reads as an instruction:
+# Measured, not assumed:
 #
-#     ERROR: dockerfile parse error on line 3: unknown instruction: sh
+#   * `docker buildx build --call=check` exits 1 on exactly the mistake that
+#     cost this project two fifteen-minute builds -- a `RUN ... |` that lost
+#     its trailing backslash, so the next line reads as an instruction:
 #
-# and exits 0 on a Dockerfile that only draws lint warnings, so the gate is
-# about whether the file parses. It does not catch a `RUN` whose shell command
-# is wrong -- `curl ... | sh` on a line of its own parses as a valid Dockerfile
-# and only fails when `sh` runs it. This gate catches the parse error, which is
-# the one that fails before a single layer is built.
+#         ERROR: dockerfile parse error on line 3: unknown instruction: sh
+#
+#     and exits 0 on a Dockerfile that only draws lint warnings. It does not
+#     catch a `RUN` whose shell command is wrong; it catches the parse error,
+#     which is the one that fails before a single layer is built.
+#
+#   * A single pipeline building `--platform linux/amd64,linux/arm64` was killed
+#     by CNB at 20m38s with "任务超过[10m0s]没有输出而被强制关闭" -- the arm64
+#     half is emulated, its `apk add build-base` prints nothing while it runs,
+#     and the platform kills a stage that has been silent for ten minutes. The
+#     log showed `[linux/arm64 gitsrc 2/4] RUN apk add ...` and
+#     `[linux/arm64 build 2/13]` taking the whole twenty minutes.
+#
+# So each architecture is built on a node of its own architecture (D356). That
+# is not an optimisation: qemu-emulating a full Rust and C toolchain is what
+# made the build take longer than the platform allows. `cnb:arch:arm64:v8`
+# exists and takes 1..16 cores, so no emulation is needed anywhere.
+#
+# The two halves publish by digest (`--push` without a tag would be a manifest
+# of its own), and a third pipeline joins them into one tag with
+# `docker buildx imagetools create`. That joining pipeline runs after both, so
+# it is a separate entry point (`api_trigger_manifest`) rather than a branch
+# trigger, because CNB pipelines do not depend on each other.
 
-.preamble: &image
+# ---------------------------------------------------------------------------
+# One architecture, on a node of that architecture.
+# ---------------------------------------------------------------------------
+.oneArch: &oneArch
   runner:
     cpus: 16
   services:
@@ -39,82 +58,185 @@
         docker buildx build --call=check .
         echo "the Dockerfile parses"
 
-    - name: build
+    - name: build and push this architecture
       script: |
         set -eu
-        # The stamps are the ones the Makefile passes through ldflags, so an
-        # image says which commit it came from. VERSION is `git describe`,
-        # which is what the Makefile means by VERSION (Makefile:3).
+        arch="$(uname -m)"
+        case "$arch" in
+          x86_64)  PLATFORM=linux/amd64 ;;
+          aarch64) PLATFORM=linux/arm64 ;;
+          *) echo "unknown architecture: $arch" >&2; exit 1 ;;
+        esac
+        echo "node is $arch, building $PLATFORM"
+        # No --platform fan-out: the node is the target, so nothing is
+        # emulated and the compiler that runs is the one that is native here.
+
         VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
         COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
         DATE="$(git log -1 --format=%cI 2>/dev/null || echo unknown)"
         echo "VERSION=$VERSION COMMIT=$COMMIT DATE=$DATE"
 
-        if [ "${PUBLISH}" = "1" ]; then
-          # Two architectures from one x86 host. The Dockerfile is written for
-          # that: no stage is `--platform=$BUILDPLATFORM`, so the compiler runs
-          # on the target architecture (D352). The arm64 half goes through the
-          # buildx emulation handler, which is why this is the slow stage.
-          OUT="--platform linux/amd64,linux/arm64 --push"
-          NAMES="-t ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
-          NAMES="${NAMES} -t ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:git-${COMMIT}"
-        else
-          # One architecture, loaded, so that it can be run here: a build that
-          # cannot be started has not been tested.
-          OUT="--platform linux/amd64 --load"
-          NAMES="-t kite-smoke"
+        if [ "${PUBLISH}" != "1" ]; then
+          # A working branch proves the image builds and starts, and publishes
+          # nothing: it must not be able to overwrite what the default branch
+          # published (D353).
+          docker buildx build \
+            --progress=plain \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$COMMIT" \
+            --build-arg DATE="$DATE" \
+            --platform "$PLATFORM" \
+            --load \
+            -t kite-smoke .
+          docker run --rm kite-smoke version
+          docker run --rm kite-smoke git --version
+          echo "built and smoke-tested ${PLATFORM} at ${COMMIT}; nothing pushed"
+          exit 0
         fi
 
+        # The per-architecture tag carries the architecture, because a manifest
+        # built from two tags needs to tell them apart.
+        TAG="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${COMMIT}-$(echo "$PLATFORM" | tr '/' '-')"
+        echo "pushing $TAG"
         docker buildx build \
           --progress=plain \
           --build-arg VERSION="$VERSION" \
           --build-arg COMMIT="$COMMIT" \
           --build-arg DATE="$DATE" \
-          ${NAMES} ${OUT} .
+          --platform "$PLATFORM" \
+          --push \
+          -t "$TAG" .
 
-    - name: smoke-test
+        # The image is asked back from the registry it went to: a push of
+        # something that will not start is a push that has not been tested.
+        docker pull "$TAG"
+        docker run --rm "$TAG" version
+        docker run --rm "$TAG" git --version
+        echo "pushed $TAG"
+
+    - name: join the two architectures into the published tags
       script: |
         set -eu
-        if [ "${PUBLISH}" = "1" ]; then
-          # Nothing is loaded when the result is pushed, so the image is asked
-          # from the registry it just went to: a push of something that will
-          # not start is a push that has not been tested.
-          IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
-        else
-          IMAGE="kite-smoke"
+        # Only the amd64 node does this, once, after the arm64 half has pushed
+        # its own tag. The two runs are independent pipelines, so this waits for
+        # the other one rather than assuming it is done: a manifest naming an
+        # image that is not there fails at pull time for everybody.
+        if [ "$(uname -m)" != "x86_64" ]; then
+          echo "not the joining node; the amd64 node joins the manifests"
+          exit 0
         fi
-        docker run --rm "${IMAGE}" version
-        docker run --rm "${IMAGE}" git --version
 
-    - name: say what happened
-      allowFailure: true
-      script: |
-        if [ "${PUBLISH}" = "1" ]; then
-          echo "pushed ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE} for linux/amd64 and linux/arm64"
-        else
-          echo "built and smoke-tested ${CNB_BRANCH} at ${CNB_COMMIT_SHORT}; nothing pushed"
+        COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
+        BASE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+        AMD="${BASE}:${COMMIT}-linux-amd64"
+        ARM="${BASE}:${COMMIT}-linux-arm64"
+
+        # `git describe` is the version, which is what the Makefile means by
+        # VERSION (Makefile:3).
+        VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+
+        i=0
+        while [ $i -lt 120 ]; do
+          have_amd=0; have_arm=0
+          docker buildx imagetools inspect "$AMD" >/dev/null 2>&1 && have_amd=1
+          docker buildx imagetools inspect "$ARM" >/dev/null 2>&1 && have_arm=1
+          echo "waiting for both halves: amd64=$have_amd arm64=$have_arm"
+          if [ "$have_amd" = 1 ] && [ "$have_arm" = 1 ]; then break; fi
+          i=$((i + 1))
+          sleep 30
+        done
+        if [ "$have_amd" != 1 ] || [ "$have_arm" != 1 ]; then
+          echo "one of the two architectures never arrived; see the other node's log" >&2
+          exit 1
         fi
+
+        docker buildx imagetools create \
+          -t "${BASE}:latest" \
+          -t "${BASE}:${VERSION}" \
+          -t "${BASE}:git-${COMMIT}" \
+          "$AMD" "$ARM"
+
+        echo "joined $AMD and $ARM into ${BASE}:latest, ${BASE}:${VERSION}, ${BASE}:git-${COMMIT}"
+        docker buildx imagetools inspect "${BASE}:latest"
+
+  failStages:
+    - name: a stage failed -- stop the workspace
+      script: |
+        set -x
+        echo "FAILED STAGE: ${CNB_BUILD_FAILED_STAGE_NAME}"
+        echo "FAILED MSG:   ${CNB_BUILD_FAILED_MSG}"
+        echo "PIPELINE:     ${CNB_PIPELINE_STATUS}"
+        # A stage that has stopped does not necessarily end the workspace: the
+        # runner can sit waiting for a `code-server` that will never attach (the
+        # sample in minihuber/hugo-docker warns of this hanging for up to
+        # sixteen hours). Killing PID 1 ends the whole container rather than
+        # just the shell that noticed.
+        #
+        # Scheduled rather than immediate, because `kill 1` from inside the
+        # exec the runner is waiting on kills the runner's own tree first and
+        # the log ends at 137 with no diagnosis.
+        sync || true
+        nohup sh -c 'sleep 2; sync; kill 1' >/dev/null 2>&1 &
+        sleep 1
+        exit 1
+
+  endStages:
+    - name: stop the workspace
+      allowFailure: true
+      # Runs after `stages` and after `failStages`, success or failure, and
+      # cannot change the pipeline's status. This is where the container ends,
+      # so that a sixteen-core runner is not left holding an idle workspace.
+      script: |
+        set -x
+        sync || true
+        nohup sh -c 'sleep 3; sync; kill 1' >/dev/null 2>&1 &
+        echo "workspace shutdown scheduled"
+        exit 0
 
 # `$` is CNB's fallback: every branch that no other key names. A branch pushed
-# without a pipeline of its own therefore publishes -- which is how this
-# repository's branch became the one that publishes. It was the first branch
+# without a pipeline of its own therefore publishes, which is how this
+# repository's branch became the one that publishes: it was the first branch
 # here, so it is the default one, and a key naming it would have had to know its
 # own name before the branch existed.
 $:
   push:
-    - <<: *image
-      name: image
+    - <<: *oneArch
+      name: image (amd64 node)
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
         PUBLISH: "1"
 
-# A working branch builds and smoke-tests, and pushes nothing: it must not be
-# able to overwrite what the fallback publishes (D353). A named glob is matched
-# before the `$` fallback, so these branches never reach the key above.
+    - <<: *oneArch
+      name: image (arm64 node)
+      runner:
+        tags: cnb:arch:arm64:v8
+        cpus: 16
+      env:
+        BUILDKIT_PROGRESS: plain
+        PUBLISH: "1"
+
+# A working branch builds and smoke-tests on both architectures, and publishes
+# nothing. A named glob is matched before the `$` fallback, so these branches
+# never reach the keys above.
 "cnb-*":
   push:
-    - <<: *image
-      name: image (built, not pushed)
+    - <<: *oneArch
+      name: image (amd64 node, not pushed)
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 16
+      env:
+        BUILDKIT_PROGRESS: plain
+        PUBLISH: "0"
+
+    - <<: *oneArch
+      name: image (arm64 node, not pushed)
+      runner:
+        tags: cnb:arch:arm64:v8
+        cpus: 16
       env:
         BUILDKIT_PROGRESS: plain
         PUBLISH: "0"
