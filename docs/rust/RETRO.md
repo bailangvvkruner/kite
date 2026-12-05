@@ -7460,3 +7460,4 @@ arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表
   3. `POST /api/v1/import` 支持 `?restore_config=true|false`（先经 `kite_site::config::load` 校验再写盘，绝不碰 `.kite/`）和 `?conflict=skip|overwrite|rename`，按 `content/<dir>/` 精确还原各内容类型并无损保留原生 Kite Markdown。
   4. `/admin/deploy` 页同时提供「导出搬家备份包」「导出静态网站」与「导入 / 还原」标签页。
 - 踩坑记录：单测第一时间抓出 `Kind.dir` 是相对 `content/` 的子目录名（如 `"posts"` 而非 `"content/posts"`），修正前缀匹配后所有内容类型准确归位。
+- 实机回归又抓出一处 `kite-site` 原有的 UTF-8 字符边界切片 bug：`paths::is_markdown` 与 `item::is_markdown` 均用 `name[name.len() - 3..]` 切字节，导入 `content/posts/探针b`（多字节中文后跟 1 个 ASCII 字符）时 `len - 3` 切进 `'针'` 内部导致 `panic = "abort"`。两处统一改用 `name.as_bytes().last_chunk::<3>()` 并补齐中英混合回归单测，同时审计了全库所有 `.len() -` 切片。

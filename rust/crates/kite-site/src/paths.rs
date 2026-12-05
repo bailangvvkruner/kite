@@ -58,8 +58,9 @@ pub fn source_path(kind: &Kind, locator: &str) -> String {
 
 /// Whether a filename is a content source file.
 pub fn is_markdown(name: &str) -> bool {
-    name.len() >= MARKDOWN_EXT.len()
-        && name[name.len() - MARKDOWN_EXT.len()..].eq_ignore_ascii_case(MARKDOWN_EXT)
+    name.as_bytes()
+        .last_chunk::<3>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(MARKDOWN_EXT.as_bytes()))
 }
 
 /// Whether an item is kept as a bundle.
@@ -151,10 +152,20 @@ mod tests {
 
     #[test]
     fn markdown_is_recognized_by_its_extension_whatever_the_case() {
-        for name in ["a.md", "a.MD", "a.Md"] {
+        for name in ["a.md", "a.MD", "a.Md", "探针b.md", "探针b.MD"] {
             assert!(is_markdown(name), "{name}");
         }
-        for name in ["a.txt", "md", ".mdx", "a.md.bak", ""] {
+        for name in [
+            "a.txt",
+            "md",
+            ".mdx",
+            "a.md.bak",
+            "",
+            "content/posts/探针b",
+            "content/posts/编辑探针",
+            "中文1",
+            "中文12",
+        ] {
             assert!(!is_markdown(name), "{name}");
         }
     }

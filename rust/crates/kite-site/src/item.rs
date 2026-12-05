@@ -225,7 +225,9 @@ pub fn is_bundle(kind: &Kind, locator: &str) -> bool {
 
 /// The only source extension recognized today.
 pub fn is_markdown(name: &str) -> bool {
-    name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".md")
+    name.as_bytes()
+        .last_chunk::<3>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b".md"))
 }
 
 fn first_time(doc: &Document, keys: &[&str]) -> i64 {
