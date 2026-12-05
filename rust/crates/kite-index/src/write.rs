@@ -9,16 +9,16 @@
 //! side's server and vice versa, and `kite index --verify` holds both to the
 //! same bytes.
 //!
-//! What is *not* copied is the shape. The Go side walks with a prepared
-//! statement set inside one transaction and a savepoint per file; here the pass
-//! collects what changed and then says it in one place, because a `turso`
-//! connection is the only writer and a savepoint it cannot roll back into is a
-//! complication with no failure to show for it.
+//! Each pass runs inside one `BEGIN IMMEDIATE` transaction with a savepoint per
+//! file, mirroring `internal/index/reconcile.go`: readers never see a deleted
+//! row between `delete` and `insert`, and a single broken item rolls back only
+//! itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kite_site::types::Kind;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::Error;
 use crate::metajson;
@@ -78,9 +78,9 @@ impl Writer {
             std::fs::create_dir_all(parent).map_err(|err| Error::Io(parent.to_path_buf(), err))?;
         }
         let mut index = crate::Index::open(&path).await?;
-        index.apply_schema().await?;
+        index.apply_schema()?;
 
-        let recorded = index.meta(META_SCHEMA_VERSION).await?;
+        let recorded = index.meta(META_SCHEMA_VERSION)?;
         if let Some(version) = recorded
             && version != SCHEMA_VERSION.to_string()
         {
@@ -94,11 +94,9 @@ impl Writer {
                 }
             }
             index = crate::Index::open(&path).await?;
-            index.apply_schema().await?;
+            index.apply_schema()?;
         }
-        index
-            .set_meta(META_SCHEMA_VERSION, &SCHEMA_VERSION.to_string())
-            .await?;
+        index.set_meta(META_SCHEMA_VERSION, &SCHEMA_VERSION.to_string())?;
 
         Ok(Self {
             index,
@@ -119,11 +117,47 @@ impl Writer {
     /// will not parse becomes a problem and not a stop: one broken post should
     /// print a line, not hide the rest of the site.
     pub async fn reconcile(&self, kinds: &[Kind]) -> Result<(Stats, Vec<Problem>), Error> {
+        let mut conn = self.index.lock();
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = self.reconcile_in(&mut tx, kinds)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Discards every row and indexes from scratch.
+    ///
+    /// The result must be identical to an incremental reconcile; the Go side's
+    /// `kite index --verify` relies on that.
+    pub async fn rebuild(&self, kinds: &[Kind]) -> Result<(Stats, Vec<Problem>), Error> {
+        let mut conn = self.index.lock();
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for statement in [
+            "delete from terms",
+            "delete from contents",
+            "delete from files",
+        ] {
+            tx.execute(statement, [])?;
+        }
+        // The commit the old index last saw describes rows that no longer
+        // exist, so it goes before the pass reads it: a rebuild re-reads every
+        // file anyway, and a stale head left beside a full re-read would force
+        // the same diff again on the next incremental pass.
+        crate::set_meta_on(&tx, META_GIT_HEAD, "")?;
+        let result = self.reconcile_in(&mut tx, kinds)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn reconcile_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        kinds: &[Kind],
+    ) -> Result<(Stats, Vec<Problem>), Error> {
         let mut stats = Stats::default();
         let mut problems = Vec::new();
 
-        let known = self.known_files().await?;
-        let forced = self.forced_by_git().await?;
+        let known = known_files_on(tx)?;
+        let forced = self.forced_by_git_on(tx)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
@@ -176,19 +210,26 @@ impl Writer {
                 });
                 continue;
             }
-            if let Some(holder) = self.id_taken(&item.id, &item.path).await? {
+            if let Some(holder) = self.id_taken_on(tx, &item.id, &item.path)? {
                 problems.push(Problem {
                     path: item.path.clone(),
                     reason: kite_site::claim::duplicate(&holder),
                 });
                 continue;
             }
-            match self.upsert(item, size, mtime_ns, now).await {
-                Ok(()) => stats.indexed += 1,
-                Err(refused) => problems.push(Problem {
-                    path: item.path.clone(),
-                    reason: refused,
-                }),
+            let sp = tx.savepoint()?;
+            match upsert_on(&sp, item, size, mtime_ns, now) {
+                Ok(()) => {
+                    sp.commit()?;
+                    stats.indexed += 1;
+                }
+                Err(refused) => {
+                    drop(sp);
+                    problems.push(Problem {
+                        path: item.path.clone(),
+                        reason: refused,
+                    });
+                }
             }
         }
 
@@ -196,33 +237,13 @@ impl Writer {
             if seen.contains(path) {
                 continue;
             }
-            self.index.delete_by_path(path).await?;
+            crate::delete_by_path_on(tx, path)?;
             stats.removed += 1;
         }
 
         stats.problems = problems.len();
-        self.record_git_head().await?;
+        self.record_git_head_on(tx)?;
         Ok((stats, problems))
-    }
-
-    /// Discards every row and indexes from scratch.
-    ///
-    /// The result must be identical to an incremental reconcile; the Go side's
-    /// `kite index --verify` relies on that.
-    pub async fn rebuild(&self, kinds: &[Kind]) -> Result<(Stats, Vec<Problem>), Error> {
-        for statement in [
-            "delete from terms",
-            "delete from contents",
-            "delete from files",
-        ] {
-            self.index.execute(statement).await?;
-        }
-        // The commit the old index last saw describes rows that no longer
-        // exist, so it goes before the pass reads it: a rebuild re-reads every
-        // file anyway, and a stale head left beside a full re-read would force
-        // the same diff again on the next incremental pass.
-        self.index.set_meta(META_GIT_HEAD, "").await?;
-        self.reconcile(kinds).await
     }
 
     /// The content paths git says a checkout moved since the index last ran.
@@ -231,8 +252,8 @@ impl Writer {
     /// ordinary case: the tree is not a repository, or it is on the commit the
     /// index already saw, or the diff could not be read. Each of those is safe,
     /// because the stat walk is still authoritative.
-    async fn forced_by_git(&self) -> Result<BTreeSet<String>, Error> {
-        let previous = self.index.meta(META_GIT_HEAD).await?.unwrap_or_default();
+    fn forced_by_git_on(&self, conn: &Connection) -> Result<BTreeSet<String>, Error> {
+        let previous = crate::meta_on(conn, META_GIT_HEAD)?.unwrap_or_default();
         let Some(current) = crate::git::head(&self.root) else {
             return Ok(BTreeSet::new());
         };
@@ -247,30 +268,11 @@ impl Writer {
     /// Recording it only after the pass is what makes a pass that ran on a
     /// checkout it could not diff re-read those files next time, rather than
     /// storing a head whose rows were never written.
-    async fn record_git_head(&self) -> Result<(), Error> {
+    fn record_git_head_on(&self, conn: &Connection) -> Result<(), Error> {
         let Some(head) = crate::git::head(&self.root) else {
             return Ok(());
         };
-        self.index.set_meta(META_GIT_HEAD, &head).await
-    }
-
-    async fn known_files(&self) -> Result<BTreeMap<String, FileRow>, Error> {
-        let mut rows = self
-            .index
-            .query("select path, size, mtime_ns, content_sha256, indexed_at_ns from files")
-            .await?;
-        let mut out = BTreeMap::new();
-        while let Some(row) = rows.next().await? {
-            out.insert(
-                row.get::<String>(0)?,
-                FileRow {
-                    size: row.get(1)?,
-                    mtime_ns: row.get(2)?,
-                    indexed_at_ns: row.get(4)?,
-                },
-            );
-        }
-        Ok(out)
+        crate::set_meta_on(conn, META_GIT_HEAD, &head)
     }
 
     /// The path of a file that still holds this entry's id.
@@ -281,18 +283,22 @@ impl Writer {
     /// that is taken, in which case indexing it would make the first one
     /// disappear. Copying a bundle directory is an ordinary thing for an author
     /// to do, and it duplicates the id in the copy.
-    async fn id_taken(&self, id: &str, path: &str) -> Result<Option<String>, Error> {
-        let mut rows = self
-            .index
-            .query_params(
-                "select path from contents where id = ? and path <> ?",
-                vec![id.into(), path.into()],
+    fn id_taken_on(
+        &self,
+        conn: &Connection,
+        id: &str,
+        path: &str,
+    ) -> Result<Option<String>, Error> {
+        let holder: Option<String> = conn
+            .query_row(
+                "select path from contents where id = ?1 and path <> ?2",
+                params![id, path],
+                |row| row.get(0),
             )
-            .await?;
-        let Some(row) = rows.next().await? else {
+            .optional()?;
+        let Some(holder) = holder else {
             return Ok(None);
         };
-        let holder: String = row.get(0)?;
         // The incumbent is stat'd rather than assumed gone: that stat is the
         // only thing that tells a rename from a copy.
         if self.root.join(&holder).exists() {
@@ -300,120 +306,166 @@ impl Writer {
         }
         Ok(None)
     }
+}
 
-    async fn upsert(
-        &self,
-        item: &kite_site::item::Item,
-        size: i64,
-        mtime_ns: i64,
-        now_ns: i64,
-    ) -> Result<(), String> {
-        let meta = metajson::write(&item.meta).map_err(|err| err.to_string())?;
-        let aliases = json_list(&item.aliases)?;
-
-        // The summary is read from the description if there is one, which is
-        // what the Go side's `summarize` does: an author-written description
-        // always wins, because it was written to be read on its own. The word
-        // counts stay the body's either way -- they count what the article is,
-        // not what its summary says.
-        let written = excerpt_of(item);
-        let skim = kite_site::skim::skim(&item.body);
-        let images = json_list(&skim.images)?;
-
-        // A row for the same path or the same id goes first: a rename leaves an
-        // id that is now at a different path.
-        self.index
-            .execute_params(
-                "delete from contents where path = ? or id = ?",
-                vec![item.path.as_str().into(), item.id.as_str().into()],
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        // And its terms go with it, because the terms table has no cascade a
-        // SQLite delete would honour across a driver boundary.
-        self.index
-            .execute_params(
-                "delete from terms where content_id = ?",
-                vec![item.id.as_str().into()],
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-
-        self.index
-            .execute_params(
-                "insert into contents (
-                    id, kind, slug, title, status, locale, locator, path, revision,
-                    body, body_format, excerpt, word_count, cjk_count, images_json,
-                    meta_json, aliases_json, created_at, updated_at, published_at,
-                    deleted_at
-                ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                vec![
-                    item.id.as_str().into(),
-                    item.kind.as_str().into(),
-                    item.slug.as_str().into(),
-                    item.title.as_str().into(),
-                    item.status.as_str().into(),
-                    item.locale.as_str().into(),
-                    item.locator.as_str().into(),
-                    item.path.as_str().into(),
-                    item.revision.as_str().into(),
-                    item.body.as_str().into(),
-                    "markdown".into(),
-                    written.as_str().into(),
-                    skim.words.into(),
-                    skim.cjk.into(),
-                    images.as_str().into(),
-                    meta.as_str().into(),
-                    aliases.as_str().into(),
-                    item.created_at.into(),
-                    item.updated_at.into(),
-                    item.published_at.into(),
-                    item.deleted_at.into(),
-                ],
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-
-        for (taxonomy, terms) in &item.taxonomies {
-            for (position, term) in terms.iter().enumerate() {
-                self.index
-                    .execute_params(
-                        "insert or replace into terms
-                            (content_id, taxonomy, term, slug, position)
-                            values (?,?,?,?,?)",
-                        vec![
-                            item.id.as_str().into(),
-                            taxonomy.as_str().into(),
-                            term.as_str().into(),
-                            kite_site::term::slug(term).into(),
-                            (position as i64).into(),
-                        ],
-                    )
-                    .await
-                    .map_err(|err| err.to_string())?;
-            }
-        }
-
-        self.index
-            .execute_params(
-                "insert into files (path, size, mtime_ns, content_sha256, indexed_at_ns)
-                 values (?,?,?,?,?)
-                 on conflict (path) do update set
-                    size = excluded.size, mtime_ns = excluded.mtime_ns,
-                    content_sha256 = excluded.content_sha256,
-                    indexed_at_ns = excluded.indexed_at_ns",
-                vec![
-                    item.path.as_str().into(),
-                    size.into(),
-                    mtime_ns.into(),
-                    item.revision.as_str().into(),
-                    now_ns.into(),
-                ],
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        Ok(())
+fn known_files_on(conn: &Connection) -> Result<BTreeMap<String, FileRow>, Error> {
+    let mut stmt =
+        conn.prepare("select path, size, mtime_ns, content_sha256, indexed_at_ns from files")?;
+    let mut rows = stmt.query([])?;
+    let mut out = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        out.insert(
+            row.get::<_, String>(0)?,
+            FileRow {
+                size: row.get(1)?,
+                mtime_ns: row.get(2)?,
+                indexed_at_ns: row.get(4)?,
+            },
+        );
     }
+    Ok(out)
+}
+
+fn upsert_on(
+    conn: &Connection,
+    item: &kite_site::item::Item,
+    size: i64,
+    mtime_ns: i64,
+    now_ns: i64,
+) -> Result<(), String> {
+    let meta = metajson::write(&item.meta).map_err(|err| err.to_string())?;
+    let aliases = json_list(&item.aliases)?;
+
+    // The summary is read from the description if there is one, which is
+    // what the Go side's `summarize` does: an author-written description
+    // always wins, because it was written to be read on its own. The word
+    // counts stay the body's either way -- they count what the article is,
+    // not what its summary says.
+    let written = excerpt_of(item);
+    let skim = kite_site::skim::skim(&item.body);
+    let images = json_list(&skim.images)?;
+
+    // A row for the same path or the same id goes first: a rename leaves an
+    // id that is now at a different path.
+    conn.execute(
+        "delete from contents where path = ?1 or id = ?2",
+        params![item.path.as_str(), item.id.as_str()],
+    )
+    .map_err(|err| err.to_string())?;
+    // And its terms go with it, in case foreign keys are off on an older handle.
+    conn.execute(
+        "delete from terms where content_id = ?1",
+        params![item.id.as_str()],
+    )
+    .map_err(|err| err.to_string())?;
+
+    conn.execute(
+        "insert into contents (
+            id, kind, slug, title, status, locale, locator, path, revision,
+            body, body_format, excerpt, word_count, cjk_count, images_json,
+            meta_json, aliases_json, created_at, updated_at, published_at,
+            deleted_at
+        ) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+        params![
+            item.id.as_str(),
+            item.kind.as_str(),
+            item.slug.as_str(),
+            item.title.as_str(),
+            item.status.as_str(),
+            item.locale.as_str(),
+            item.locator.as_str(),
+            item.path.as_str(),
+            item.revision.as_str(),
+            item.body.as_str(),
+            "markdown",
+            written.as_str(),
+            skim.words,
+            skim.cjk,
+            images.as_str(),
+            meta.as_str(),
+            aliases.as_str(),
+            item.created_at,
+            item.updated_at,
+            item.published_at,
+            item.deleted_at,
+        ],
+    )
+    .map_err(|err| err.to_string())?;
+
+    for (taxonomy, terms) in &item.taxonomies {
+        for (position, term) in terms.iter().enumerate() {
+            conn.execute(
+                "insert or replace into terms
+                    (content_id, taxonomy, term, slug, position)
+                    values (?1,?2,?3,?4,?5)",
+                params![
+                    item.id.as_str(),
+                    taxonomy.as_str(),
+                    term.as_str(),
+                    kite_site::term::slug(term),
+                    position as i64,
+                ],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+    }
+
+    conn.execute(
+        "insert into files (path, size, mtime_ns, content_sha256, indexed_at_ns)
+         values (?1,?2,?3,?4,?5)
+         on conflict (path) do update set
+            size = excluded.size, mtime_ns = excluded.mtime_ns,
+            content_sha256 = excluded.content_sha256,
+            indexed_at_ns = excluded.indexed_at_ns",
+        params![
+            item.path.as_str(),
+            size,
+            mtime_ns,
+            item.revision.as_str(),
+            now_ns,
+        ],
+    )
+    .map_err(|err| err.to_string())?;
+    // The other half of the same sentence `contents::get` prints. A row the
+    // reader found stale is either a row this never wrote, or a row it wrote
+    // with bytes that were already old when it read them. The tail names
+    // which version this pass put in, so the two lines can be laid side by
+    // side rather than argued about.
+    if std::env::var_os("KITE_WATCH_LOG").is_some() {
+        eprintln!(
+            "  upsert {}: revision {}, body {} bytes ending {:?} (size {}, mtime {})",
+            item.path,
+            item.revision,
+            item.body.len(),
+            tail_of(&item.body, 60),
+            size,
+            mtime_ns
+        );
+    }
+    Ok(())
+}
+
+/// The last `count` characters of `text`, on a character boundary, for a log
+/// line that has to name which version of a body it wrote without printing a
+/// whole post into a build log.
+///
+/// A tail rather than a head because the two versions a watcher races against
+/// usually share the beginning: a test that appends a sentence to a paragraph
+/// leaves the first words identical, and a log that printed them would name
+/// both versions the same.
+///
+/// Public because the other half of that sentence is printed by the server
+/// when it hands the row back, and two copies of a trim would drift into two
+/// different answers to the same question.
+pub fn tail_of(text: &str, count: usize) -> &str {
+    let cut = text
+        .char_indices()
+        .rev()
+        .take(count)
+        .last()
+        .map(|(at, _)| at)
+        .unwrap_or(0);
+    &text[cut..]
 }
 
 /// The excerpt a listing shows of an item: the description when its author
@@ -466,6 +518,62 @@ mod tests {
     // reader of it looks; these say that the column this writer fills is the
     // one that rule produces, because the same slug decides a page's address.
     use kite_site::term::slug;
+
+    use super::tail_of;
+
+    #[test]
+    fn a_tail_is_the_last_characters_and_never_too_many() {
+        assert_eq!(tail_of("A day by the sea.", 60), "A day by the sea.");
+        assert_eq!(tail_of("A day by the sea.", 5), " sea.");
+        assert_eq!(tail_of("", 5), "");
+    }
+
+    // A tail cut through a multi-byte character would panic on slicing rather
+    // than print half of one, and the log line it lives in is written exactly
+    // when something else is already going wrong.
+    #[test]
+    fn a_tail_starts_on_a_character_boundary() {
+        assert_eq!(tail_of("带了外套。", 3), "外套。");
+        assert_eq!(tail_of("带了外套。", 4), "了外套。");
+        assert_eq!(tail_of("带了外套。", 1), "。");
+    }
+
+    // A savepoint per file means a failing insert (such as a unique slug
+    // collision) rolls back only itself and never leaves the old row deleted.
+    #[tokio::test]
+    async fn a_failed_upsert_rolls_back_its_savepoint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("content/posts/a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("content/posts/b")).unwrap();
+        std::fs::write(
+            dir.path().join("content/posts/a/index.md"),
+            "---\nid: 01K2AAAAAAAAAAAAAAAAAAAAAA01\ntitle: A\nslug: shared\nstatus: published\n---\n\nFirst body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("content/posts/b/index.md"),
+            "---\nid: 01K2AAAAAAAAAAAAAAAAAAAAAA02\ntitle: B\nslug: second\nstatus: published\n---\n\nSecond body.\n",
+        )
+        .unwrap();
+
+        let kinds = kite_site::types::kinds(&kite_site::config::Config::default()).unwrap();
+        let writer = super::Writer::open(dir.path()).await.unwrap();
+        let (stats, problems) = writer.reconcile(&kinds).await.unwrap();
+        assert_eq!(stats.indexed, 2, "problems: {problems:?}");
+        assert!(problems.is_empty());
+
+        // Now give B the same slug as A: its insert violates contents_kind_slug,
+        // so the savepoint must roll back and leave B's previous row intact.
+        std::fs::write(
+            dir.path().join("content/posts/b/index.md"),
+            "---\nid: 01K2AAAAAAAAAAAAAAAAAAAAAA02\ntitle: B\nslug: shared\nstatus: published\n---\n\nSecond body updated.\n",
+        )
+        .unwrap();
+        let (stats, problems) = writer.reconcile(&kinds).await.unwrap();
+        assert_eq!(stats.problems, 1, "stats: {stats:?}");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(writer.index().count("contents").await.unwrap(), 2);
+    }
 
     // A term keeps the characters a title would drop. `slugify` would answer
     // `c` for `C++`, filing it under the same slug as `C`.

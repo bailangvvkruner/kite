@@ -39,9 +39,8 @@ futures-core = "0.3"
 anyhow = { workspace = true }
 # kite.lock is YAML, and it is read with the same parser as kite.yaml.
 serde_yaml = { workspace = true }
-# The read model is the Go indexer's own SQLite file, so this reads a schema
-# neither side owns alone. Pinned exactly: it is a pre-release.
-turso = "=0.9.0-pre.6"
+# The read model is the SQLite index shared with kite-index.
+rusqlite = { workspace = true }
 # The account and the sessions it signs.
 argon2 = { workspace = true }
 hmac = { workspace = true }

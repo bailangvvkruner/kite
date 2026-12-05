@@ -44,12 +44,15 @@ async fn render_table(index: &Index, table: &Table, out: &mut impl fmt::Write) -
     writeln!(out, "rows {}", index.count(&table.name).await?)?;
 
     let sql = format!("select * from \"{}\" {}", table.name, table.order_by());
-    let mut rows = index.connection().query(&sql, ()).await?;
-    while let Some(row) = rows.next().await? {
+    let conn = index.lock();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
         out.write_str("row")?;
         for (at, column) in table.columns.iter().enumerate() {
             out.write_char(' ')?;
-            out.write_str(&token(Cell::from(row.get_value(at)?), &column.type_name))?;
+            let value: rusqlite::types::Value = row.get(at)?;
+            out.write_str(&token(Cell::from(value), &column.type_name))?;
         }
         out.write_char('\n')?;
     }
@@ -59,9 +62,9 @@ async fn render_table(index: &Index, table: &Table, out: &mut impl fmt::Write) -
 /// The token for one value, in the context of the column that holds it.
 ///
 /// A blob inside a column that declares TEXT affinity is text: SQLite stores no
-/// type with the value, so Go's driver hands it over as a string and turso hands
-/// it over as bytes. Rendering both as text is what lets the two dumps agree on
-/// a database neither side would describe differently.
+/// type with the value, so Go's driver hands it over as a string and rusqlite
+/// hands it over as bytes. Rendering both as text is what lets the two dumps
+/// agree on a database neither side would describe differently.
 fn token(cell: Cell, declared_type: &str) -> String {
     match cell {
         Cell::Blob(bytes) if declares_text(declared_type) => {

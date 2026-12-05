@@ -70,7 +70,7 @@
 | 里程碑 | 状态 | 备注 |
 |---|---|---|
 | R1 骨架入位 | **约 80%** | 编译 / fmt / clippy / test / parity 已通；差镜像（Dockerfile 多阶段）与 CI 落地确认 |
-| R2 read model | 已完成 | turso `=0.9.0-pre.6`，`kite-index` dump/verify/write 已与 Go 对拍（写侧对拍 S66 补上） |
+| R2 read model | 已完成 | **S99 起改用 `rusqlite 0.42 (bundled)`（D389，原 turso 已移除）**；`kite-index` dump/verify/write 与 Go 逐字节对拍全绿 |
 | R3 内容模型 | 已完成 | `kite-site`：config/schema/types/yaml/codec/paths/skim |
 | R4 API 对齐 | **基本完成** | 读 + 写 + 预览 + 静态层 + 主题/插件列表与详情（S59）+ 连 GitHub（S61）+ 导出（S62）+ 主题的装与删（S63）+ 插件写面与 origin 门（S64）+ 词条三条（S65）+ 钉子（S67）；剩 3 条边角 |
 | R5 主题契约 | 已完成 | 两站 67 页逐字节（1 页高亮分词差异，§7-84） |
@@ -91,11 +91,11 @@
 | `CARGO_HOME` | `D:\rust\cargo` |
 | Cargo 源 | 被 `D:\rust\cargo\config.toml` 替换为 `rsproxy.cn` |
 | **Cargo 网络** | 直接用 `cargo build` 会报 `over proxy 127.0.0.1`（幽灵代理：系统 `ProxyEnable=0`、环境变量也干净，但 cargo 仍走它）。见下方「禁止代理」 |
-| 离线构建 | 本地 cache 已有 836+ 个 crate（含 clap / serde_json / axum / tokio / turso 全套）→ `cargo build --offline` 可靠且更快 |
+| 离线构建 | 本地 cache 已有 836+ 个 crate（含 clap / serde_json / axum / tokio / **rusqlite 0.42 + libsqlite3-sys 0.40**）→ `cargo build --offline --locked` 可靠且更快 |
 | bash / make | **本机都没有**。本地一律直接调 `cargo` / `go`；`make` 目标只保证在 CI（Linux）上成立 |
 | **Node / pnpm** | Node `v26.13.1` 解压在 `D:\nodejs\node-v26.13.1-win-x64`（**不在 PATH**，用时前置），pnpm 10.11.1 装在 `D:\rust\cargo`（`npm i -g pnpm@10`）。npm 镜像设为 `registry.npmmirror.com` |
 | **网络** | 不是永久断的：S11 时 npmjs / nodejs.org 都通，`pnpm install` 与 Playwright 下载都成功。cargo 仍走离线（快且免幽灵代理） |
-| C 工具链 | `D:\rust\mingw64\bin\{gcc,cc}.exe`，已在 PATH。**现在用不上了**（turso 是纯 Rust）；留着作为 rusqlite 备选方案的路 |
+| C 工具链 | `D:\rust\mingw64\bin\{gcc,cc}.exe`，已在 PATH。**必需**：`libsqlite3-sys`（`rusqlite` `bundled`）、`zstd-sys`、`ring` 都需要它编译 C；Linux Docker 镜像中由 `build-essential` 提供 |
 
 长命令要带 `timeout`，`cargo` 的输出走 stderr，PowerShell 会当成错误（不代表失败）。
 
@@ -7084,6 +7084,9 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D386 | 2026-12-05 | e2e 阶段先跑 `docker/browsers-preflight.mjs`：**用真实启动**逐个试候选参数组（开页面 + 读回文字），把第一个能用的写进 `/tmp/kite-browser-args.json` 给 `playwright.config.ts` 读；全都不行就在这里停，并打印内核/CPU/内存/`mmap_rnd_bits` 和每组的原话 | 第一版 preflight 问的是 `--version`，**它在跑不起来的那台节点上通过了**——打印版本从不创建 GPU 进程，所以它问的不是套件要问的问题（#266 的现场）。套件照样 `21 failed`。第二版改成“能不能开一个页面”，把“能不能用”从推理变成测量：**能被问住的问题才是真问题**，而一个永远回答“OK”的检查器比没有检查器更糟 |
 | D387 | 2026-12-05 | arm64 的浏览器要 `--no-zygote --in-process-gpu --disable-gpu`；写在 `docker/browsers-preflight.mjs` 的候选表里，由它在本节点实测选出，`playwright.config.ts` 从 `/tmp/kite-browser-args.json` 读 | **根因是 zygote 派生 GPU 子进程失败**（`GPU process launch failed: error_code=1002`）。前两组候选：`--in-process-gpu` 单独用仍然 FAILED（Playwright 协议层 assert 把进程带走），`--no-zygote --in-process-gpu --disable-gpu` 0.8 秒开出页面。去掉的是**两次 fork**，不是 GPU 本身。D385 的 `--disable-gpu` 单用无效，因为它关的是“用”，而失败发生在“派生” |
 | D388 | 2026-12-05 | e2e 步骤**无论成败都打印** `test-results/**/error-context.md`，退出码先存进 `code` 再用 `test "$code" -eq 0` 判；**保留 `retries: 1`** | arm64 上重试吞掉的失败是会**累积**的：`c63c3cf` 干净 `21 passed`，`a91ed05` 是 `20 passed + 1 flaky`，`abc8fe1` 是 **`19 passed + 2 flaky`**（`editor.spec.ts:198`、`list.spec.ts:26`、`watching.spec.ts:106` 轮流中招）。退出码全是 0。**`--reporter=line` 只留断言和栈，不留下“当时页面长什么样”**，而那个快照 Playwright 本来就写了（`error-context.md`），只是构建结束容器就没了。所以让产出它的那一步自己打印。**`flaky` 不是“通过了一次”，是“失败了一次并且没被追究”** |
+| D389 | 2026-12-05 | **read model 从 `turso =0.9.0-pre.6` 替换为 `rusqlite = "0.42"`（`default-features = false, features = ["bundled"]`）**（取代 D9/D10）；`Index` 用 `Mutex<Connection>` + `busy_timeout(5s)`，`reconcile`/`rebuild` 整体跑在单次 `BEGIN IMMEDIATE` 事务 + 单文件 `SAVEPOINT` 中 | 实测拆解 PE 段与 COFF 符号表：`turso` 单库净增 **~29.5 MB**（`kite-site.exe` 2.69 MB vs `kite-index.exe` 32.23 MB），其默认 `fts` 还拉进了未使用的 Tantivy，外加 `turso_core`/ICU4X/`aegis`/`bindgen`/`mimalloc` 共 200 个 crate，且 pre-release 存在进程级 `DATABASE_MANAGER` 缓存污染与无事务 delete/insert 空窗。**为什么不换 `redb`**：`redb` 打开即持独占文件锁、不支持 `kite serve` 与 `kite list`/`index` 多进程并发，且需重写 `db.rs` 整套 SQL 筛选/排序/cursor/聚合并放弃 SQLite 格式兼容；而 `rusqlite (bundled)` 仅增 ~1.5 MB、零 SQL 改写、原生 WAL 多进程安全与真 ACID 事务，且 `Dockerfile` 原本就因 `zstd-sys`/`ring` 装了 `build-essential`。结果：依赖树 **455 → 255 crates**，`kite-index.exe` **32.23 → 2.22 MB**，Go-Rust 索引对拍全部逐字节通过 |
+| D390 | 2026-12-05 | **`[profile.release]` 开启完整体积优化**：`opt-level = "s"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `debug = false` | 旧配置只设 `strip = "symbols"` + `debug = false`，默认 `lto = false`、`codegen-units = 16`、`panic = "unwind"` 导致 `core`/`alloc`/`hashbrown` 跨 crate 泛型重复膨胀 ~9.4 MB、unwind 表 ~3.0 MB。配合 D389 后，内嵌完整 `web/dist`（3.25 MB）的 `kite.exe` 从 **69.08 MB 压到 12.87 MB**（`.text` 33.89 → 6.53 MB），比 Go 版（34.38 MB）小 2.7 倍。`cargo test` 走 `dev` profile，不受 `panic = "abort"` 影响 |
+| D391 | 2026-12-05 | **补齐索引/API 双侧诊断与等待契约**：`KITE_WATCH_LOG` 下 `upsert` 与 `contents::get` 同口径打印 `revision` + `tail_of(body, 60)`；`web/e2e/site.ts` 的 `Site::change()` 在 ETag 变化后新增 `waitedFor()` 校验正文真正落地 | S98f 现场显示 `site.edit()` 等到了 ETag 变化但页面读到旧正文——原因之一是旧 `upsert` 先 delete 后 insert 无事务导致 `before = ""` 提前放行。D389 用 `BEGIN IMMEDIATE` + `SAVEPOINT` 治本，D391 让双侧日志和测试断言把任何“索引与磁盘分叉”当场钉死 |
 ---
 
 ## 7. 未决问题
@@ -8595,3 +8598,22 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     code=0; $code              want=False got=False
     ```
     **放宽必须同时在两个方向上有样本**，否则“修检查器”就是“把检查器关掉”。
+
+
+261. **S99 切换 `rusqlite` 压体积与后续 AI 防踩坑清单（D389–D391）**：
+    本轮做了三件事，并明确后续会话**不要回退或误改**的边界：
+    - **不要把 `rusqlite` 换回 `turso`，也不要换成 `redb`（D389）**：
+      `turso =0.9.0-pre.6` 实测单库净增 ~29.5 MB（且带入未使用的 Tantivy、ICU4X、bindgen、mimalloc 共 200 个 crate，另有进程级 `DATABASE_MANAGER` 污染与无事务 delete/insert 窗口）；`redb` 打开即拿独占文件锁，与 `kite serve` 运行期间另开终端跑 `kite list`/`kite index` 的多进程用法冲突，且需重写 `db.rs` 整套 SQL 查询并放弃 SQLite 格式兼容。`rusqlite = "0.42"`（`default-features = false, features = ["bundled"]`）仅增 ~1.5 MB、零 SQL 改写、原生 WAL + `busy_timeout(5s)` + `BEGIN IMMEDIATE` / `SAVEPOINT`，且 `Dockerfile` 原本就装有 `build-essential`。
+    - **不要随意删减 `[profile.release]` 的体积选项（D390）**：
+      `opt-level = "s"` + `lto = true` + `codegen-units = 1` + `panic = "abort"` + `strip = true` 把内嵌完整前端的 `kite.exe` 从 **69.08 MB 压到 12.87 MB**（`kite-index.exe` 32.23 → 2.22 MB，比 Go 版 34.38 MB 小 2.7 倍）。
+    - **`.cnb.yml` 保持双原生 4 核节点（`cpus: 4`）**：
+      `cnb:arch:amd64` + `cnb:arch:arm64:v8` 各自原生编译并跑 e2e 后由 `docker buildx imagetools create` 合并多架构 manifest。不要照搬 `minihuber/hugo-docker/.cnb.yml` 改成单节点 `--platform` QEMU 模拟（Rust + Chromium 在 4 核 QEMU 模拟下会超时被杀，见 D356）或擅自拉高核数。
+    - **改完 `Cargo.toml` 必须保持 `--locked` 可过**：
+      `Dockerfile` 的构建阶段强制 `cargo fetch --locked` 与 `cargo build --release --locked`。本地改依赖后务必先更新 `rust/Cargo.lock` 并跑一遍 `cargo test --offline --locked --workspace` 与 `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`。
+    - **本轮本地验证基线**：
+      - `cargo test --offline --locked --workspace`：602 passed / 0 failed（含新增 `a_failed_upsert_rolls_back_its_savepoint`）
+      - `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`：0 warnings
+      - `go test -count=1 -v ./internal/index/ -run "Parity|Rust"`：全绿（`dump`/`verify`/`write` 逐字节一致）
+      - `python docker/dockerfile-check.py` & `python docker/cnb-check.py`：全绿
+      - `rust/target/release/kite.exe`：12.87 MB，`has kite-route: True`
+      - 待 CNB 验证：Linux amd64/arm64 镜像内体积、编译耗时与 21 条 Playwright e2e（含 S98f arm64 flaky 是否因事务原子性一起消失）。

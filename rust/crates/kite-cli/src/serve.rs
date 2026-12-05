@@ -138,9 +138,8 @@ pub struct Serve {
 
     /// leave the project's index to the process that started this one
     ///
-    /// Two processes over one SQLite file do not take turns, they corrupt: the
-    /// second writer is told the database is locked, and Turso has no
-    /// `busy_timeout` to back off with. So exactly one of them reconciles, and
+    /// Two processes reconciling one SQLite file do unnecessary duplicate work
+    /// and contend on the write lock. So exactly one of them reconciles, and
     /// this says which.
     ///
     /// A flag rather than a guess from `--exit-with-stdin`, because being

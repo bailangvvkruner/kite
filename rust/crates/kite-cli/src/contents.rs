@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
+use kite_index::write::tail_of;
 
 use crate::api::{self, PREFIX};
 use crate::auth::Guard;
@@ -80,10 +81,9 @@ pub struct State {
 impl State {
     /// Opens the project this server was started in.
     ///
-    /// `owns_index` is `Serve::owns_the_index`: it says that this process is
-    /// the project's indexer as well as its reader, and the read model has to
-    /// know, because the two handles Turso keeps one of per file would
-    /// otherwise disagree about which one is allowed to write.
+    /// `owns_index` is `Serve::owns_the_index`: it says whether this process is
+    /// also the project's indexer, so the read model chooses the matching open
+    /// flags when opening `.kite/cache/index.db`.
     pub async fn open(
         root: &std::path::Path,
         writable: bool,
@@ -285,6 +285,22 @@ pub async fn get(state: &State, id: &str) -> Response {
         Err(err) => return internal(err),
     };
 
+    // What this answer is about to hand out, when a server is being asked why
+    // the API and the disk disagree. Three answers look identical from the
+    // browser -- the row is the old one, the row is the new one and the page
+    // read the old one, or the row was written with a body that belongs to
+    // another file -- and only the side that produced the bytes can tell them
+    // apart. The revision says which file the row was read from; the tail of
+    // the body says which of that file's versions it holds.
+    if std::env::var_os("KITE_WATCH_LOG").is_some() {
+        eprintln!(
+            "  get {}: revision {}, body {} bytes ending {:?}",
+            id,
+            row.revision,
+            row.body.len(),
+            tail_of(&row.body, 60)
+        );
+    }
     let project = state.project().await;
     let item = wire::item_of(&row, &terms, &project.resolver);
     match api::succeed(&item) {

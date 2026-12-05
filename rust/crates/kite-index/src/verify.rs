@@ -72,16 +72,13 @@ impl fmt::Display for Verdict {
 
 /// Every file the read model remembers, in path order.
 pub async fn known_files(index: &Index) -> Result<Vec<FileRow>> {
-    let mut rows = index
-        .connection()
-        .query(
-            "select path, size, mtime_ns, indexed_at_ns from files order by path",
-            (),
-        )
-        .await?;
+    let conn = index.lock();
+    let mut stmt =
+        conn.prepare("select path, size, mtime_ns, indexed_at_ns from files order by path")?;
+    let mut rows = stmt.query([])?;
 
     let mut files = Vec::new();
-    while let Some(row) = rows.next().await? {
+    while let Some(row) = rows.next()? {
         files.push(FileRow {
             path: row.get(0)?,
             size: row.get(1)?,

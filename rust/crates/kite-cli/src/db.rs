@@ -1,42 +1,23 @@
 //! Reading the content index.
 //!
-//! The index is a SQLite file the Go indexer writes, so this is a reader of
-//! someone else's schema: the columns below are the ones `internal/reader`
-//! selects, in the same order, because a row that means one thing to the writer
-//! and another to the reader is how a studio shows a title where a slug goes.
-//!
-//! Two habits come from the fact that another program owns the file:
+//! The index is a SQLite file the indexer writes (`internal/index/schema.sql`):
+//! the columns below are the ones `internal/reader` selects, in the same order,
+//! because a row that means one thing to the writer and another to the reader
+//! is how a studio shows a title where a slug goes.
 //!
 //! * The file is opened on first use, not at startup. A project that has never
 //!   been indexed is not an error -- the first save creates the file, and a
 //!   server that cached "there is no index" would go on answering "no such
 //!   item" for the rest of its life.
-//! * Nothing is kept between reads. A kept handle does not notice another
-//!   process's writes -- the indexer runs beside this server, not inside it --
-//!   and a *writable* kept handle stops those writes from landing at all.
-//!   SQLite keeps its unflushed rows in the write-ahead log beside the
-//!   database, and a writer needs the shared-memory file beside that log to
-//!   itself for a moment. A reader holding either one is a writer that gets
-//!   `SQLITE_BUSY` -- or, on Windows, `permission denied` before it starts.
-//!   So every read opens the index, answers, and drops the handle; the open
-//!   costs a `stat` and a header read, which is nothing next to the query, and
-//!   the indexer is never made to wait for a reader that has already gone.
-//! * Read-only exactly when another process writes. Turso keeps one `Database`
-//!   per file per process and hands it to whoever opens the file next, whatever
-//!   flags they asked for. A read-only handle therefore does not just read: it
-//!   leaves behind an object that the next writable open in this process is
-//!   given instead of the writable one it asked for, and the answer to that
-//!   open is `database is readonly`. Since the writer and the reader are the
-//!   same process whenever this server keeps the index (see
-//!   `Serve::owns_the_index`), the reader opens it writable too, and the one
-//!   database is shared rather than fought over. When the Go server is the
-//!   indexer, this process never opens a writer and read-only is what keeps the
-//!   reader from even being able to.
+//! * Connections are short-lived and carry a busy timeout, so a reader and a
+//!   concurrent writer in WAL mode never block each other into `SQLITE_BUSY`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use turso::{Builder, Connection, Database, Value};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags, params_from_iter};
 
 use kite_site::term;
 
@@ -114,13 +95,7 @@ pub struct ReadModel {
 }
 
 /// An open index, alive for one query.
-///
-/// The database is held rather than just the connection because dropping the
-/// connection is not enough: Turso keeps one database object per file per
-/// process, so a handle that outlives its answer keeps the file mapped and the
-/// writer waiting. Dropping this drops both.
 pub struct Reader {
-    _db: Database,
     conn: Connection,
 }
 
@@ -131,42 +106,28 @@ impl ReadModel {
     }
 
     /// A connection for the length of one read.
-    ///
-    /// Opened, used and dropped inside the call that needed it, rather than
-    /// kept across requests. A handle -- read-only or not -- still maps the
-    /// shared-memory file beside the write-ahead log, and holding that mapping
-    /// while another process writes costs it a `SQLITE_BUSY` it cannot retry
-    /// out of: reconcile runs once per watcher settle, and a settle that loses
-    /// its write is a save that never reaches the list. Opening a local
-    /// database is a `stat` and a header read, which is the cheap half next to
-    /// the query this is about to run -- so the handle is dropped with the
-    /// answer, and the writer is never made to wait for a reader that has
-    /// already gone.
     async fn reader(&self) -> anyhow::Result<Option<Reader>> {
         // Absent until the first index is written, and a project without one
         // answers "nothing" rather than opening a database that is not there:
-        // a writable open would create one, and an index that this process
-        // invented is one the real indexer will disagree with.
+        // opening with CREATE would invent an empty database.
         if !self.path.is_file() {
             return Ok(None);
         }
-        let path = self
-            .path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("index path is not utf-8: {}", self.path.display()))?;
-        // Read only when the writer is another process, and read-write when it
-        // is this one: the registry above hands the object to whichever open
-        // comes next, so a read-only handle left alive by this server makes its
-        // own writer's open come back "database is readonly".
-        let db = Builder::new_local(path)
-            .read_only(!self.writes)
-            .build()
-            .await
-            .map_err(|err| anyhow::anyhow!("open {}: {err}", self.path.display()))?;
-        let conn = db
-            .connect()
-            .map_err(|err| anyhow::anyhow!("connect {}: {err}", self.path.display()))?;
-        Ok(Some(Reader { _db: db, conn }))
+        // Open without SQLITE_OPEN_CREATE so a missing file is never invented.
+        // Read-write allows SQLite to recover a WAL file without `-shm`, and
+        // falls back to read-only when the file sits on a read-only mount.
+        let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = if self.writes {
+            Connection::open_with_flags(&self.path, rw)
+        } else {
+            Connection::open_with_flags(&self.path, ro)
+                .or_else(|_| Connection::open_with_flags(&self.path, rw))
+        }
+        .map_err(|err| anyhow::anyhow!("open {}: {err}", self.path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|err| anyhow::anyhow!("busy_timeout {}: {err}", self.path.display()))?;
+        Ok(Some(Reader { conn }))
     }
 
     /// One item, or nothing when no such id is indexed.
@@ -175,17 +136,19 @@ impl ReadModel {
             return Ok(None);
         };
         let sql = format!("SELECT {COLUMNS} FROM contents WHERE id = ?1");
-        let mut rows = reader
+        let mut stmt = reader
             .conn
-            .query(sql, (id,))
-            .await
+            .prepare(&sql)
             .map_err(|err| anyhow::anyhow!("read {id}: {err}"))?;
-        let Some(row) = rows.next().await.map_err(db_error)? else {
+        let mut rows = stmt
+            .query([id])
+            .map_err(|err| anyhow::anyhow!("read {id}: {err}"))?;
+        let Some(row) = rows.next().map_err(db_error)? else {
             return Ok(None);
         };
 
         let mut item = Row::default();
-        for (at, column) in [
+        for (at, column_idx) in [
             ("id", 0),
             ("kind", 1),
             ("slug", 2),
@@ -201,8 +164,8 @@ impl ReadModel {
             ("meta_json", 12),
             ("aliases_json", 13),
         ] {
-            let value = row.get_value(column).map_err(db_error)?;
-            let text = text(value).map_err(|err| anyhow::anyhow!("{column} of {id}: {err}"))?;
+            let value = column(row, column_idx)?;
+            let text = text(value).map_err(|err| anyhow::anyhow!("{column_idx} of {id}: {err}"))?;
             match at {
                 "id" => item.id = text,
                 "kind" => item.kind = text,
@@ -221,10 +184,10 @@ impl ReadModel {
                 _ => unreachable!("every column above is handled"),
             }
         }
-        item.created_at = integer(row.get_value(14).map_err(db_error)?)?;
-        item.updated_at = integer(row.get_value(15).map_err(db_error)?)?;
-        item.published_at = optional_integer(row.get_value(16).map_err(db_error)?)?;
-        item.deleted_at = optional_integer(row.get_value(17).map_err(db_error)?)?;
+        item.created_at = integer(column(row, 14)?)?;
+        item.updated_at = integer(column(row, 15)?)?;
+        item.published_at = optional_integer(column(row, 16)?)?;
+        item.deleted_at = optional_integer(column(row, 17)?)?;
         Ok(Some(item))
     }
 
@@ -242,38 +205,13 @@ impl ReadModel {
         &self,
         ids: &[String],
     ) -> anyhow::Result<BTreeMap<String, BTreeMap<String, Vec<String>>>> {
-        let mut out: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
         if ids.is_empty() {
-            return Ok(out);
+            return Ok(BTreeMap::new());
         }
         let Some(reader) = self.reader().await? else {
-            return Ok(out);
+            return Ok(BTreeMap::new());
         };
-        let args = ids
-            .iter()
-            .map(|id| Value::Text(id.clone()))
-            .collect::<Vec<_>>();
-        let sql = format!(
-            "SELECT content_id, taxonomy, term FROM terms WHERE content_id IN ({}) \
-             ORDER BY content_id, taxonomy, position",
-            placeholders(ids.len())
-        );
-        let mut rows = reader
-            .conn
-            .query(sql, args)
-            .await
-            .map_err(|err| anyhow::anyhow!("read terms: {err}"))?;
-        while let Some(row) = rows.next().await.map_err(db_error)? {
-            let id = text(row.get_value(0).map_err(db_error)?)?;
-            let taxonomy = text(row.get_value(1).map_err(db_error)?)?;
-            let term = text(row.get_value(2).map_err(db_error)?)?;
-            out.entry(id)
-                .or_default()
-                .entry(taxonomy)
-                .or_default()
-                .push(term);
-        }
-        Ok(out)
+        terms_for_on(&reader.conn, ids)
     }
 
     /// One page of a listing: the rows, their taxonomies, and the cursor that
@@ -296,10 +234,12 @@ impl ReadModel {
             "SELECT {LIST_COLUMNS} FROM contents{where_sql}{} LIMIT ?",
             order_clause(&query.sort)
         );
-        let mut rows = reader
+        let mut stmt = reader
             .conn
-            .query(sql, args)
-            .await
+            .prepare(&sql)
+            .map_err(|err| anyhow::anyhow!("list contents: {err}"))?;
+        let mut rows = stmt
+            .query(params_from_iter(args))
             .map_err(|err| anyhow::anyhow!("list contents: {err}"))?;
 
         let mut page = Page {
@@ -308,9 +248,11 @@ impl ReadModel {
             next_cursor: String::new(),
             has_more: false,
         };
-        while let Some(row) = rows.next().await.map_err(db_error)? {
-            page.rows.push(list_row(&row)?);
+        while let Some(row) = rows.next().map_err(db_error)? {
+            page.rows.push(list_row(row)?);
         }
+        drop(rows);
+        drop(stmt);
 
         if page.rows.len() > query.limit {
             page.rows.truncate(query.limit);
@@ -324,7 +266,7 @@ impl ReadModel {
             .iter()
             .map(|row| row.id.clone())
             .collect::<Vec<_>>();
-        page.terms = self.terms_for(&ids).await?;
+        page.terms = terms_for_on(&reader.conn, &ids)?;
         Ok(page)
     }
 
@@ -338,15 +280,17 @@ impl ReadModel {
         };
         let (where_sql, args) = where_clause(query, false);
         let sql = format!("SELECT count(*) FROM contents{where_sql}");
-        let mut rows = reader
+        let mut stmt = reader
             .conn
-            .query(sql, args)
-            .await
+            .prepare(&sql)
             .map_err(|err| anyhow::anyhow!("count contents: {err}"))?;
-        let Some(row) = rows.next().await.map_err(db_error)? else {
+        let mut rows = stmt
+            .query(params_from_iter(args))
+            .map_err(|err| anyhow::anyhow!("count contents: {err}"))?;
+        let Some(row) = rows.next().map_err(db_error)? else {
             return Ok(0);
         };
-        integer(row.get_value(0).map_err(db_error)?)
+        integer(column(row, 0)?)
     }
 
     /// How many items of one kind the site holds.
@@ -383,15 +327,17 @@ impl ReadModel {
              (SELECT id FROM contents{where_sql}))"
         );
         args.insert(0, Value::Text(taxonomy.to_owned()));
-        let mut rows = reader
+        let mut stmt = reader
             .conn
-            .query(sql, args)
-            .await
+            .prepare(&sql)
             .map_err(|err| anyhow::anyhow!("count terms: {err}"))?;
-        let Some(row) = rows.next().await.map_err(db_error)? else {
+        let mut rows = stmt
+            .query(params_from_iter(args))
+            .map_err(|err| anyhow::anyhow!("count terms: {err}"))?;
+        let Some(row) = rows.next().map_err(db_error)? else {
             return Ok(0);
         };
-        integer(row.get_value(0).map_err(db_error)?)
+        integer(column(row, 0)?)
     }
 
     /// One taxonomy's terms, each with how many items carry it and the other
@@ -420,19 +366,21 @@ impl ReadModel {
              ON carried.slug = spelled.slug"
         );
         args.insert(0, Value::Text(taxonomy.to_owned()));
-        let mut rows = reader
+        let mut stmt = reader
             .conn
-            .query(sql, args)
-            .await
+            .prepare(&sql)
+            .map_err(|err| anyhow::anyhow!("read terms of {taxonomy}: {err}"))?;
+        let mut rows = stmt
+            .query(params_from_iter(args))
             .map_err(|err| anyhow::anyhow!("read terms of {taxonomy}: {err}"))?;
 
         // slug -> (how many items write it each way, how many carry it)
         let mut by_slug: BTreeMap<String, (BTreeMap<String, i64>, i64)> = BTreeMap::new();
-        while let Some(row) = rows.next().await.map_err(db_error)? {
-            let slug = text(row.get_value(0).map_err(db_error)?)?;
-            let term = text(row.get_value(1).map_err(db_error)?)?;
-            let spelled = integer(row.get_value(2).map_err(db_error)?)?;
-            let carried = integer(row.get_value(3).map_err(db_error)?)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let slug = text(column(row, 0)?)?;
+            let term = text(column(row, 1)?)?;
+            let spelled = integer(column(row, 2)?)?;
+            let carried = integer(column(row, 3)?)?;
             let (spellings, items) = by_slug
                 .entry(slug)
                 .or_insert_with(|| (BTreeMap::new(), carried));
@@ -460,6 +408,42 @@ impl ReadModel {
         out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.term.cmp(&b.term)));
         Ok(out)
     }
+}
+
+fn terms_for_on(
+    conn: &Connection,
+    ids: &[String],
+) -> anyhow::Result<BTreeMap<String, BTreeMap<String, Vec<String>>>> {
+    let mut out: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let args = ids
+        .iter()
+        .map(|id| Value::Text(id.clone()))
+        .collect::<Vec<_>>();
+    let sql = format!(
+        "SELECT content_id, taxonomy, term FROM terms WHERE content_id IN ({}) \
+         ORDER BY content_id, taxonomy, position",
+        placeholders(ids.len())
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| anyhow::anyhow!("read terms: {err}"))?;
+    let mut rows = stmt
+        .query(params_from_iter(args))
+        .map_err(|err| anyhow::anyhow!("read terms: {err}"))?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let id = text(column(row, 0)?)?;
+        let taxonomy = text(column(row, 1)?)?;
+        let term = text(column(row, 2)?)?;
+        out.entry(id)
+            .or_default()
+            .entry(taxonomy)
+            .or_default()
+            .push(term);
+    }
+    Ok(out)
 }
 
 /// The WHERE clause a query selects, and the values it binds.
@@ -664,7 +648,7 @@ fn placeholders(count: usize) -> String {
 }
 
 /// One row of a listing.
-fn list_row(row: &turso::Row) -> anyhow::Result<Row> {
+fn list_row(row: &rusqlite::Row<'_>) -> anyhow::Result<Row> {
     Ok(Row {
         id: text(column(row, 0)?)?,
         kind: text(column(row, 1)?)?,
@@ -687,11 +671,11 @@ fn list_row(row: &turso::Row) -> anyhow::Result<Row> {
     })
 }
 
-fn column(row: &turso::Row, at: usize) -> anyhow::Result<Value> {
-    row.get_value(at).map_err(db_error)
+fn column(row: &rusqlite::Row<'_>, at: usize) -> anyhow::Result<Value> {
+    row.get(at).map_err(db_error)
 }
 
-fn db_error(err: turso::Error) -> anyhow::Error {
+fn db_error(err: rusqlite::Error) -> anyhow::Error {
     anyhow::anyhow!("{err}")
 }
 fn text(value: Value) -> anyhow::Result<String> {
@@ -721,13 +705,8 @@ fn optional_integer(value: Value) -> anyhow::Result<Option<i64>> {
 mod tests {
     use super::*;
 
-    /// Turso hands the next open of a file the database this process already
-    /// has, whatever flags that open asked for. A server that owns the index
-    /// answers a list with a handle per query and reconciles on every watcher
-    /// settle, so the two are open at once: a reader opened read-only leaves an
-    /// object behind that the writer's open is given instead, and the pass says
-    /// `database is readonly` and never reaches the list. The reader has to be
-    /// opened the way the writer will want the file.
+    /// A reader held open alongside a writer in WAL mode must not prevent the
+    /// writer from reconciling its own index.
     #[tokio::test]
     async fn a_reader_does_not_poison_the_writer_of_its_own_index() {
         let root = tempfile::tempdir().unwrap();

@@ -227,7 +227,7 @@ RUN set -eu; \
     apt-get update
 
 # build-essential is gcc, make and the glibc headers: exactly what zstd-sys and
-# turso_core need, since both compile C. cmake is for the crates that probe for
+# libsqlite3-sys (rusqlite bundled) need, since both compile C. cmake is for the crates that probe for
 # it. pkg-config, libssl-dev and zlib1g-dev are for the -sys crates that look for
 # headers -- without them a build fails late with a message about a header
 # instead of about a missing package. git is here, and in the runtime stage,
@@ -353,9 +353,9 @@ ARG VERSION=dev
 ARG COMMIT=none
 ARG DATE=unknown
 
-# The release profile in rust/Cargo.toml sets strip = "symbols" and debug =
-# false. The image keeps them: a stripped binary is 3 MB smaller, and this one is
-# copied into a runtime stage that has no debugger in it anyway.
+# The release profile in rust/Cargo.toml sets opt-level = "s", lto = true,
+# codegen-units = 1, panic = "abort", strip = true and debug = false. The image
+# keeps them: the binary is copied into a runtime stage with no debugger.
 #
 # No --target: this stage runs the target platform's own rustc, so the host
 # triple is already the one the runtime stage needs. Passing --target would only

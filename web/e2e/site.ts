@@ -90,6 +90,27 @@ function frontMatter(spec: PostSpec, id: string): string {
 }
 
 /**
+ * bodyOfFile is the part of a file's text the API carries as an item's body:
+ * everything after the front matter, with the line breaks at either end taken
+ * off as the server takes them off.
+ *
+ * It is the reverse of `frontMatter`, and it is here rather than in a test
+ * because a wait that reads the answer has to compare the same two things the
+ * server stored and the file holds -- comparing the whole file with the body
+ * would call every write a mismatch, and comparing the trailing newline the
+ * file ends with would too: `kite_site::item::decode` trims `\r` and `\n` from
+ * both ends of the body it stores, so the same trim has to happen here.
+ */
+function bodyOfFile(text: string): string {
+  const lines = text.split("\n");
+  // The front matter opens the file and is closed by the next line that is
+  // nothing but the fence. A file with no fence has no front matter to strip.
+  const close = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
+  if (close < 0) return text.replace(/^[\r\n]+|[\r\n]+$/g, "");
+  return lines.slice(close + 1).join("\n").replace(/^[\r\n]+|[\r\n]+$/g, "");
+}
+
+/**
  * environment is what kite and git run with: no account or config overrides
  * from the machine running the tests, and none of its git configuration, so
  * a signing key or a global hooks path there cannot change a result here.
@@ -351,7 +372,8 @@ export class Site {
       return response.ok ? (response.headers.get("ETag") ?? "") : "";
     };
     const before = await version();
-    await this.write(file, change(await this.read(file)));
+    const wanted = change(await this.read(file));
+    await this.write(file, wanted);
     const deadline = Date.now() + 10_000;
     let now = before;
     while (now === before || now === "") {
@@ -359,10 +381,52 @@ export class Site {
       await pause(50);
       now = await version();
     }
+    // A version that moved is not the same thing as a version that moved past
+    // this write. The two are told apart by the only thing the test can see:
+    // the file's own words in the answer. Everything below the version wait was
+    // written assuming the edit had landed, and a run where it had not failed
+    // later, somewhere else, in a sentence about a link or a list -- so it is
+    // asked here, where the answer can still name what this write was.
+    await this.waitedFor(file, route, wanted, before);
   }
 
   /**
-   * why says what the disk, the index and the server each think, for the
+   * waitedFor holds the answer to what the file said until the API says it too.
+   *
+   * A version can move for a reason that is not this write: the pass that read
+   * the file can have read it before the write landed, and still have stamped a
+   * revision of its own. Waiting on the version alone then hands the caller a
+   * site that is a version older than the disk, and the failure surfaces in
+   * whatever ran next. This waits on the text instead, so a write that never
+   * reaches the answer fails here, with the disk, the answer and the server's
+   * log printed together.
+   *
+   * The body is what a route that answers with an item has to agree about. A
+   * route that answers with something else -- `kite.yaml` moves the settings,
+   * whose version is their own sentence and whose body is not a body -- is left
+   * to the version wait alone, and that gap is named here rather than papered
+   * over: nothing in this suite has yet watched a settings write land late.
+   */
+  private async waitedFor(file: string, route: string, wanted: string, before: string) {
+    const wantedBody = bodyOfFile(wanted);
+    const deadline = Date.now() + 10_000;
+    let last = "(no answer)";
+    while (Date.now() < deadline) {
+      const response = await this.api(route);
+      if (response.ok) {
+        const answer = (await response.json()) as { body?: unknown };
+        if (typeof answer.body !== "string") return;
+        last = `body ${answer.body.length} characters ending ${JSON.stringify(answer.body.slice(-60))}`;
+        if (answer.body === wantedBody) return;
+      } else {
+        last = `status ${response.status}`;
+      }
+      await pause(50);
+    }
+    throw new Error(`${await this.why(file, route, before)}\n  the answer held: ${last}`);
+  }
+
+  /** why says what the disk, the index and the server each think, for the
    * failure that says only that the new version never arrived.
    *
    * A version that does not move can mean three different things, and the

@@ -7380,3 +7380,41 @@ arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表
 **这一轮我没有修那个现象，我修的是"看不见那个现象"。** 这个区别要写在前面，
 因为下一轮如果绿了，也不该记成"修好了"——那只是重试没有中招。
 
+
+
+---
+
+## S99（2026-12-05）：`turso` → `rusqlite` 压体积（69 MB → 12.87 MB）+ 事务原子性与双侧诊断
+
+### 这一轮要回答的三个问题
+
+1. **为什么 Rust 二进制这么大（Linux 50.1 MB / 本地 Windows 69.08 MB），而 Go 版只有 ~34 MB？**
+   不猜，直接拆 PE 段与 COFF 符号表：
+   - `kite-site.exe` 仅 **2.69 MB**，加上 `turso` 的 `kite-index.exe` 直接涨到 **32.23 MB**——`turso =0.9.0-pre.6` 一家净增 **~29.5 MB**。
+   - `turso` 默认开了 `default = ["mimalloc", "fts", "simd"]`，把完全没用到的 Tantivy 全文搜索引擎（`.text` ~2.2 MB）、ICU4X 排序表、加密（`aegis`/`aes-gcm`）、`bindgen`、`mimalloc` 一并拖了进来；依赖树膨胀到 455 个 crate。
+   - `[profile.release]` 没开 LTO / `codegen-units = 1` / `opt-level = "s"` / `panic = "abort"`，`core`/`alloc`/`hashbrown` 跨 crate 泛型重复占了 **9.39 MB** `.text`，unwind 表又占 **2.98 MB**。
+   - 本地旧 `kite.exe` 另带着 21.7 MB 未剥离 COFF 符号与 `.debug_*`。
+
+2. **换成 `redb` 还是 `rusqlite (bundled)`？**
+   - `redb` 虽然纯 Rust 且体积小（~0.5–1 MB），但有两处硬伤：(a) 打开文件即持独占锁，不支持 `kite serve` 运行时另开终端跑 `kite list`/`kite index` 的多进程并发；(b) 必须用 Rust 重写 `db.rs` 里 12 维过滤、6 种排序、keyset cursor 分页、`LIKE` 和 `term_counts` 聚合，且放弃 SQLite 格式兼容。
+   - `rusqlite = "0.42"`（`default-features = false, features = ["bundled"]`）只比 `redb` 大 ~1 MB，零 SQL 重写，保留 Go 对拍与 `sqlite3` 排查能力，且 `Dockerfile` 原本就因 `zstd-sys`/`ring` 装了 `build-essential`（本机也有 `mingw64`），当年选 `turso` 避开 C 编译器的前提早已不存在。
+
+3. **顺带治掉 S98f 的一个并发根因**
+   - 旧 `turso` 写入路径里 `upsert` 先 `DELETE` 再 `INSERT` 且没有事务包裹，读者可以撞见空窗（导致 `Site::change()` 的 `before = ""` 提前放行），且 `turso` 有进程级 `DATABASE_MANAGER` 全局注册表污染。
+   - 换成 `rusqlite` 后，`Index` 用 `Mutex<Connection>` + `busy_timeout(5s)`，`reconcile` 和 `rebuild` 整体跑在单次 `BEGIN IMMEDIATE` 事务中、单文件使用 `SAVEPOINT`（单条失败只回滚自身，新增单测 `a_failed_upsert_rolls_back_its_savepoint` 验证）。
+   - 同时保留了本轮前半段加的双侧诊断日志（`KITE_WATCH_LOG` 下 `upsert` 与 `contents::get` 同用 `tail_of(body, 60)`）和 `web/e2e/site.ts` 的 `waitedFor()` 正文落地校验。
+
+### 实测结果
+
+- 依赖树：**455 → 255 crates**（减少 200 个 crate，彻底移除 `turso` / `tantivy` / `bindgen` / `clang-sys` / `mimalloc` / `aegis`）。
+- `kite.exe`（含 3.25 MB `web/dist`，`has kite-route: True`）：**69.08 MB → 12.87 MB**（`.text` 33.89 → 6.53 MB，比 Go 版 34.38 MB 小 2.7 倍）。
+- `kite-index.exe`：**32.23 MB → 2.22 MB**（缩小 14.5 倍）。
+- 验证：`cargo test --offline --locked --workspace`（602 passed）、`cargo clippy --offline --locked --workspace --all-targets -- -D warnings`（0 warnings）、`go test -count=1 ./internal/index/ -run "Parity|Rust"`（全绿）、`dockerfile-check.py` & `cnb-check.py`（全绿）。
+
+### `.cnb.yml` 结论
+
+- 维持双原生 **4 核**节点（`cnb:arch:amd64` + `cnb:arch:arm64:v8`，`cpus: 4`）并用 `docker buildx imagetools create` 合并多架构 manifest。不改成 `hugo-docker` 的单节点 `--platform` QEMU 模拟（D356 已证实 4 核 QEMU 模拟 Rust+Chromium 会静默超时被杀）。
+
+### 还没验证的
+
+- Linux amd64 / arm64 在 CNB 上的实际二进制大小、LTO 编译耗时，以及换成真 SQLite 事务后 arm64 e2e 的 21 条是否彻底消除了 flaky。由本轮推送到 CNB 的构建给出答案。

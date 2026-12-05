@@ -11,7 +11,7 @@ name = "kite-index"
 path = "src/main.rs"
 
 [dependencies]
-turso = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
@@ -21,3 +21,6 @@ kite-site = { path = "../kite-site" }
 # The binary is a development tool; the library is what another crate would use.
 anyhow = { workspace = true }
 clap = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

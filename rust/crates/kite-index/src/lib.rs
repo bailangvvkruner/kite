@@ -7,6 +7,10 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::OptionalExtension;
 
 pub mod dump;
 pub mod git;
@@ -22,7 +26,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("database: {0}")]
-    Db(#[from] turso::Error),
+    Db(#[from] rusqlite::Error),
 
     #[error("cannot format the dump: {0}")]
     Format(#[from] fmt::Error),
@@ -42,9 +46,9 @@ pub enum Error {
 
 /// One value as the database hands it over.
 ///
-/// This exists rather than using [`turso::Value`] directly for two reasons: the
-/// canonical text of a value is a property of the dump, and the orphan rule
-/// keeps us from implementing it on someone else's type.
+/// This exists rather than using [`rusqlite::types::Value`] directly for two
+/// reasons: the canonical text of a value is a property of the dump, and the
+/// orphan rule keeps us from implementing it on someone else's type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
     Null,
@@ -78,14 +82,14 @@ impl Cell {
     }
 }
 
-impl From<turso::Value> for Cell {
-    fn from(value: turso::Value) -> Self {
+impl From<rusqlite::types::Value> for Cell {
+    fn from(value: rusqlite::types::Value) -> Self {
         match value {
-            turso::Value::Null => Self::Null,
-            turso::Value::Integer(n) => Self::Integer(n),
-            turso::Value::Real(x) => Self::Real(x),
-            turso::Value::Text(s) => Self::Text(s),
-            turso::Value::Blob(b) => Self::Blob(b),
+            rusqlite::types::Value::Null => Self::Null,
+            rusqlite::types::Value::Integer(n) => Self::Integer(n),
+            rusqlite::types::Value::Real(x) => Self::Real(x),
+            rusqlite::types::Value::Text(s) => Self::Text(s),
+            rusqlite::types::Value::Blob(b) => Self::Blob(b),
         }
     }
 }
@@ -154,28 +158,25 @@ impl Table {
 
 /// An open read model.
 pub struct Index {
-    conn: turso::Connection,
+    conn: Mutex<rusqlite::Connection>,
 }
 
 impl Index {
-    /// Opens a database the Go side may have written.
+    /// Opens a database the Go or Rust indexer may have written.
     ///
     /// Read-write on purpose: a database left in WAL mode keeps rows in the
     /// `-wal` file, and a reader that cannot replay it would quietly answer from
     /// an older database than the one on disk.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let path = path
-            .to_str()
-            .ok_or_else(|| Error::NonUtf8Path(path.into()))?;
-        let db = turso::Builder::new_local(path).build().await?;
+        let conn = rusqlite::Connection::open(path.as_ref())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         Ok(Self {
-            conn: db.connect()?,
+            conn: Mutex::new(conn),
         })
     }
 
-    pub(crate) fn connection(&self) -> &turso::Connection {
-        &self.conn
+    pub(crate) fn lock(&self) -> MutexGuard<'_, rusqlite::Connection> {
+        self.conn.lock().expect("index mutex poisoned")
     }
 
     /// Applies the read model's schema, which is the Go side's own `schema.sql`.
@@ -183,168 +184,118 @@ impl Index {
     /// Every statement is `if not exists`, so this is safe to run on a database
     /// that already has it: opening a project's index is not the moment to
     /// decide whether it needs creating.
-    pub(crate) async fn apply_schema(&self) -> Result<()> {
-        self.conn.execute_batch(SCHEMA).await?;
+    pub(crate) fn apply_schema(&self) -> Result<()> {
+        self.lock().execute_batch(SCHEMA)?;
         Ok(())
     }
 
     /// The value recorded under a key in `meta`, or none when no key is there.
-    pub(crate) async fn meta(&self, key: &str) -> Result<Option<String>> {
-        let mut rows = self
-            .conn
-            .query("select value from meta where key = ?", params([text(key)]))
-            .await?;
-        match rows.next().await? {
-            Some(row) => Ok(Some(row.get(0)?)),
-            None => Ok(None),
-        }
+    pub(crate) fn meta(&self, key: &str) -> Result<Option<String>> {
+        meta_on(&self.lock(), key)
     }
 
-    pub(crate) async fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn
-            .execute(
-                "insert into meta (key, value) values (?, ?)
-                 on conflict (key) do update set value = excluded.value",
-                params([text(key), text(value)]),
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn execute(&self, sql: &str) -> Result<()> {
-        self.conn.execute(sql, ()).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn execute_params(&self, sql: &str, params: Vec<turso::Value>) -> Result<()> {
-        self.conn.execute(sql, params).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn query(&self, sql: &str) -> Result<turso::Rows> {
-        Ok(self.conn.query(sql, ()).await?)
-    }
-
-    pub(crate) async fn query_params(
-        &self,
-        sql: &str,
-        params: Vec<turso::Value>,
-    ) -> Result<turso::Rows> {
-        Ok(self.conn.query(sql, params).await?)
-    }
-
-    /// Removes a file's row and the item it carried.
-    pub(crate) async fn delete_by_path(&self, path: &str) -> Result<()> {
-        // The terms go first: the table is keyed by content id, so the id has
-        // to be read before the row that holds it is gone.
-        let mut rows = self
-            .conn
-            .query(
-                "select id from contents where path = ?",
-                params([text(path)]),
-            )
-            .await?;
-        let mut ids = Vec::new();
-        while let Some(row) = rows.next().await? {
-            ids.push(row.get::<String>(0)?);
-        }
-        for id in ids {
-            self.conn
-                .execute(
-                    "delete from terms where content_id = ?",
-                    params([text(&id)]),
-                )
-                .await?;
-        }
-        self.conn
-            .execute("delete from contents where path = ?", params([text(path)]))
-            .await?;
-        self.conn
-            .execute("delete from files where path = ?", params([text(path)]))
-            .await?;
-        Ok(())
+    pub(crate) fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        set_meta_on(&self.lock(), key, value)
     }
 
     /// Every table the read model defines, sorted by name.
     pub async fn tables(&self) -> Result<Vec<Table>> {
-        let mut rows = self
-            .conn
-            .query("select name from sqlite_master where type = 'table'", ())
-            .await?;
-
+        let conn = self.lock();
         let mut names = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let name: String = row.get(0)?;
-            // SQLite's own bookkeeping is not part of the read model.
-            if !name.starts_with("sqlite_") {
-                names.push(name);
+        {
+            let mut stmt = conn.prepare("select name from sqlite_master where type = 'table'")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                // SQLite's own bookkeeping is not part of the read model.
+                if !name.starts_with("sqlite_") {
+                    names.push(name);
+                }
             }
         }
         names.sort();
 
         let mut tables = Vec::with_capacity(names.len());
         for name in names {
-            let columns = self.columns(&name).await?;
+            let columns = columns_on(&conn, &name)?;
             tables.push(Table { name, columns });
         }
         Ok(tables)
     }
 
     pub async fn count(&self, table: &str) -> Result<i64> {
-        let mut rows = self
-            .conn
-            .query(&format!("select count(*) from \"{table}\""), ())
-            .await?;
-        match rows.next().await? {
-            Some(row) => Ok(row.get(0)?),
-            None => Ok(0),
-        }
-    }
-
-    async fn columns(&self, table: &str) -> Result<Vec<Column>> {
-        let mut rows = self
-            .conn
-            .query(&format!("pragma table_info(\"{table}\")"), ())
-            .await?;
-        let mut columns = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let name: String = row.get(1)?;
-            let default = match row.get_value(4)? {
-                turso::Value::Null => None,
-                turso::Value::Text(text) => Some(text),
-                other => {
-                    return Err(Error::UnprintableDefault {
-                        table: table.to_owned(),
-                        column: name,
-                        default: format!("{other:?}"),
-                    });
-                }
-            };
-            columns.push(Column {
-                name,
-                type_name: row.get(2)?,
-                not_null: row.get::<i64>(3)? != 0,
-                default,
-                pk: row.get(5)?,
-            });
-        }
-        Ok(columns)
+        let count: i64 =
+            self.lock()
+                .query_row(&format!("select count(*) from \"{table}\""), [], |row| {
+                    row.get(0)
+                })?;
+        Ok(count)
     }
 }
 
-/// A text value, spelled once so that a call site reads as the argument list
-/// it is rather than as a conversion.
-pub(crate) fn text(value: &str) -> turso::Value {
-    turso::Value::Text(value.to_owned())
+fn columns_on(conn: &rusqlite::Connection, table: &str) -> Result<Vec<Column>> {
+    let mut stmt = conn.prepare(&format!("pragma table_info(\"{table}\")"))?;
+    let mut rows = stmt.query([])?;
+    let mut columns = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let default = match row.get::<_, rusqlite::types::Value>(4)? {
+            rusqlite::types::Value::Null => None,
+            rusqlite::types::Value::Text(text) => Some(text),
+            other => {
+                return Err(Error::UnprintableDefault {
+                    table: table.to_owned(),
+                    column: name,
+                    default: format!("{other:?}"),
+                });
+            }
+        };
+        columns.push(Column {
+            name,
+            type_name: row.get(2)?,
+            not_null: row.get::<_, i64>(3)? != 0,
+            default,
+            pk: row.get(5)?,
+        });
+    }
+    Ok(columns)
 }
 
-/// An argument list.
-///
-/// The driver takes a `Vec<Value>`, which is what this is, but writing
-/// `vec![text("a")]` at every call site reads as an allocation rather than as
-/// the arguments of the statement; here the array is the call site's own.
-pub(crate) fn params<const N: usize>(values: [turso::Value; N]) -> Vec<turso::Value> {
-    values.into_iter().collect()
+pub(crate) fn meta_on(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("select value from meta where key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+pub(crate) fn set_meta_on(conn: &rusqlite::Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "insert into meta (key, value) values (?1, ?2)
+         on conflict (key) do update set value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+/// Removes a file's row and the item it carried.
+pub(crate) fn delete_by_path_on(conn: &rusqlite::Connection, path: &str) -> Result<()> {
+    // The terms go first: the table is keyed by content id, so the id has
+    // to be read before the row that holds it is gone.
+    let mut ids = Vec::new();
+    {
+        let mut stmt = conn.prepare("select id from contents where path = ?1")?;
+        let mut rows = stmt.query([path])?;
+        while let Some(row) = rows.next()? {
+            ids.push(row.get::<_, String>(0)?);
+        }
+    }
+    for id in ids {
+        conn.execute("delete from terms where content_id = ?1", [&id])?;
+    }
+    conn.execute("delete from contents where path = ?1", [path])?;
+    conn.execute("delete from files where path = ?1", [path])?;
+    Ok(())
 }
 
 /// The statements a schema file holds, in order, with comments dropped.

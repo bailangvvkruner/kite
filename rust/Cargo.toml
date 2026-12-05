@@ -9,10 +9,10 @@ license = "Apache-2.0"
 repository = "https://github.com/kite-plus/kite"
 
 [workspace.dependencies]
-# The read model's replacement engine. Pinned to an exact pre-release: turso has
-# already renamed itself once (limbo -> turso), and a caret requirement on a
-# 0.x version would follow every breaking change it makes next.
-turso = "=0.9.0-pre.6"
+# The read model's SQLite engine. Bundled libsqlite3 gives the same SQLite
+# file format as the Go side with a ~1.5 MB C footprint instead of turso's
+# ~29 MB pure-Rust rewrite (and without its pre-release global registry).
+rusqlite = { version = "0.42", default-features = false, features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 
 # The admin and the API are one program serving one port, in Rust as in Go.
@@ -72,10 +72,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # own dev dependencies, so this pins the version rather than adding one.
 tempfile = "3"
 
-# One profile for everything, so a local build and a release build differ only
-# in debug info. The Go side's promise is that a tag rebuilt later reproduces
-# the same bytes (see .goreleaser.yaml); nothing here may quietly add to that.
+# Size-optimized release profile: fat LTO + single codegen unit eliminates
+# cross-crate generic duplication, `opt-level = "s"` trims code size without
+# sacrificing vectorization, `panic = "abort"` drops unwind tables, and
+# `strip = true` removes both symbols and C debug sections.
 [profile.release]
-strip = "symbols"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 debug = false
 
