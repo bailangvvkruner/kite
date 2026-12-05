@@ -7027,3 +7027,72 @@ GET /{repo}/-/build/logs/stage/{sn}/{pipelineId}/{stageId}    -> 完整 content 
 
 这一轮的判决只能来自下一轮 CNB：`21 failed` 变成 `21 passed`，这条链才断。
 
+## S98：猜错了一次，就不该猜第二次
+
+### 我的修法没修好
+
+上一轮我从日志尾巴里读到 `GPU process isn't usable` 和 `--enable-unsafe-swiftshader`，
+判断"套件不需要 GPU，所以别要 GPU"，加了 `--disable-gpu --disable-software-rasterizer`。
+理由听起来很干净，而且它确实是容器里该有的参数。
+
+**它没有修好。** `21 failed` 照旧，`SEGV_MAPERR` 从 9 次变成 15 次。
+
+这次我做了上一轮该做的事：**先证明参数到达了子进程**。stage 日志里 argv 的尾部是
+
+```
+--no-sandbox --no-sandbox --disable-gpu --disable-software-rasterizer
+--user-data-dir=/tmp/playwright_chromiumdev_profile-UDgglA
+--remote-debugging-pipe --no-startup-window
+```
+
+到了。所以失败不是"开关没传到"（S95 那个坑），而是**传到了，猜错了**。
+这两件事长得很像，判据完全不同，混起来就会一直改错东西。
+
+### 更完整的崩溃顺序
+
+之前只看到尾巴，这次看到开头：
+
+```
+ERROR:...gpu_process_host.cc:1048] GPU process launch failed: error_code=1002
+WARNING:...gpu_process_host.cc:1506] The GPU process has crashed 3 time(s)
+FATAL:...gpu_data_manager_impl_private.cc:417] GPU process isn't usable. Goodbye.
+```
+
+`error_code=1002` 是**平台层面拒绝创建进程**。`--disable-gpu` 并没有让 Chromium
+停止索取 GPU 进程——它仍然创建、仍然失败三次、然后把整个浏览器带走。
+我上一轮的推理"不要 GPU 就不会崩"漏掉了一步：`--disable-gpu` 关的是**用**，不是**问**。
+
+### 所以这一轮改成"问"
+
+栈里还剩 `[vdso]+0x5b3` → `libc.so.6+0x8701b` → `+0x49a7c77` 这样的线索，我可以说它
+像 V8 的指针压缩预留区，可以写 sysctl 去调 `mmap_rnd_bits`。但**我没有在 arm64 上
+验证过任何一条**，那只是形态。
+
+一次猜错之后，第二次还猜就不该了。所以这次加的不是另一个 flag，而是一个
+**在跑套件之前就提问的检查器**（`docker/browsers-preflight.sh`）：
+
+1. 打印 `uname -a`、`mmap_rnd_bits`、`nproc`、`MemTotal`、`Seccomp`、`userns_clone`
+2. 用三组参数各问一次 `--version`，逐组报成功/失败并打出浏览器原话
+3. 套件那组失败就在这里停下，并明说"这不是测试失败，跑套件只会把它复现二十一次"
+
+`--version` 是最短的启动。答不上来的浏览器什么都答不上来，而且它几秒就失败。
+
+### 教训
+
+- **"参数到了"和"参数对了"是两条独立判据。** 上一轮我证明了开关到达（S95），
+  就以为自己解决了"观测"问题；这一轮才发现真正要证明的是**参数到达之后行为变没变**。
+  到达只排除了"没传到"，不排除"传错了"。
+- **`--disable-gpu` 关的是"用"不是"问"。** 一个进程被平台拒绝创建时，
+  "别用 GPU" 是无效的处方；要改的是"别问"，而 Chromium 的启动路径没给我这个开关。
+- **一次猜错之后，第二次该建的是仪器，不是另一个假设。** 我本来可以直接去调 sysctl，
+  那样会得到一轮无法归因的成功或失败。preflight 更慢，但它把"为什么"留在日志里。
+- **失败的 21 条测试只有 1 个原因。** 它们不是 21 个问题，是 1 个问题重复 21 次；
+  在它们里面找线索，就是在同一片噪音里找四次信号。
+
+### 还没验证的
+
+`docker/browsers-preflight.sh` 的逻辑我验证了（`sh -n`、好样本退出 0、
+坏样本 `find.exe` 退出 1 并打出那段话），但**它还没在 arm64 上跑过**。
+下一轮 CNB 会第一次告诉我们：那台节点的内核版本、`mmap_rnd_bits`、以及浏览器
+在三种参数下各自的回答。那时候才知道该修什么——或者是否该修。
+

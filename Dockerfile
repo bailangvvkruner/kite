@@ -479,6 +479,16 @@ RUN sh -eu /usr/local/lib/kite/browsers.sh
 # the binary above, and copying web/src here would suggest otherwise.
 COPY web/e2e ./e2e
 COPY web/playwright.config.ts ./
+# And the browser is asked whether it can start on this node before the suite is
+# asked anything at all. See docker/browsers-preflight.sh: the arm64 node failed
+# all 21 tests twice with `Received signal 11 SEGV_MAPERR 000000000000` at launch
+# -- no assertion, no page, just a browser that never came up. A failure here
+# names the kernel, its mmap randomisation and the browser's own answer, in
+# seconds, instead of in ten minutes of twenty-one identically-caused failures.
+COPY docker/browsers-preflight.sh /usr/local/lib/kite/browsers-preflight.sh
+RUN set -eu; \
+    shell="$(ls -d "$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/*/chrome-headless-shell | head -n 1)"; \
+    sh -eu /usr/local/lib/kite/browsers-preflight.sh "$shell"
 # The browser suite, against the binary this image would publish.
 #
 # One worker. The node this runs on has four cores, and the suite starts a real
