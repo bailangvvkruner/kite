@@ -109,7 +109,35 @@ docker run -d \
 - Studio: `http://<server-ip>:1717/admin/` (on first boot, an empty `/data` volume is initialized automatically; finish setup in the browser)
 - When running behind Nginx or Caddy with HTTPS, bind to localhost only with `-p 127.0.0.1:1717:1717`.
 
-### 2. Full production example (custom port + common `-e` options)
+### 2. Accessing port `1717` from other LAN devices
+
+To let other computers or phones on the same LAN open Kite (assuming the server's LAN IP is `192.168.1.100`):
+
+```bash
+docker run -d \
+  --name kite \
+  --restart unless-stopped \
+  -p 0.0.0.0:1717:1717 \
+  -e TZ=UTC \
+  -e KITE_SITE_BASEURL=http://192.168.1.100:1717 \
+  -v kite-data:/data \
+  docker.cnb.cool/minihuber/kite:latest
+```
+
+- **LAN URLs:**
+  - Site: `http://192.168.1.100:1717/`
+  - Studio: `http://192.168.1.100:1717/admin/` (open from any LAN browser to complete first-time setup if no env account is configured)
+- **Checklist:**
+  1. Publish on all interfaces with **`-p 0.0.0.0:1717:1717`** (or `-p 1717:1717`), **not** `-p 127.0.0.1:1717:1717` (which is localhost-only).
+  2. Set `-e KITE_SITE_BASEURL=http://<server-lan-ip>:1717` so feed, sitemap and canonical links do not point to `localhost:1717`.
+  3. Allow inbound TCP `1717` in your host firewall (e.g. `ufw allow 1717/tcp`, `firewall-cmd --add-port=1717/tcp --permanent && firewall-cmd --reload`, or Windows Defender Firewall).
+  4. **Running the binary directly without Docker** on a LAN: `kite run` binds only `127.0.0.1:1717`; bind all interfaces with:
+     ```bash
+     kite serve --admin --write --addr 0.0.0.0:1717
+     ```
+     (Listening on `0.0.0.0` requires `--write` for browser setup, or a preconfigured account via `kite auth set-password` or `KITE_ADMIN_USER`/`KITE_ADMIN_PASSWORD`.)
+
+### 3. Full production example (custom port + common `-e` options)
 
 ```bash
 docker run -d \
@@ -132,7 +160,7 @@ docker run -d \
 > - **Bind-mount permissions:** The container runs as unprivileged UID/GID `1717:1717`. For host bind mounts (`-v /srv/kite/data:/data`), run `mkdir -p /srv/kite/data && chown -R 1717:1717 /srv/kite/data` first. Named Docker volumes (`-v kite-data:/data`) work out of the box.
 > - **Extra serve flags:** By default the entrypoint runs `kite serve --admin --write --addr 0.0.0.0:${KITE_PORT:-1717}`. Pass extra flags after the image name such as `serve --drafts` or `serve --watch=false`.
 
-### 3. Environment variables (`-e`)
+### 4. Environment variables (`-e`)
 
 | Category | Variable | Default | Description |
 |---|---|---|---|
@@ -156,7 +184,7 @@ docker run -d \
 | | `KITE_APPS_KEY` | *(official key)* | Minisign public key for the custom app-center index |
 | **Diagnostics** | `KITE_WATCH_LOG` | *(unset)* | Set to `1` to log file-watcher notifications, index upserts and API reads |
 
-### 4. Useful container commands
+### 5. Useful container commands
 
 ```bash
 # Check Kite version inside the container

@@ -109,7 +109,35 @@ docker run -d \
 - 写作后台：`http://<服务器IP>:1717/admin/`（首次启动若 `/data` 为空会自动初始化，打开 `/admin/` 按向导设置站点与账号即可）
 - 若前方使用 Nginx / Caddy 做 HTTPS 反向代理，建议把端口映射改为 `-p 127.0.0.1:1717:1717`，避免绕过反代直连。
 
-### 2. 完整生产启动示例（自定义端口 + 常用 `-e` 环境变量）
+### 2. 局域网其他电脑访问 `1717` 端口
+
+想让同一局域网里的其他电脑 / 手机访问服务器上的 Kite（例如服务器局域网 IP 为 `192.168.1.100`）：
+
+```bash
+docker run -d \
+  --name kite \
+  --restart unless-stopped \
+  -p 0.0.0.0:1717:1717 \
+  -e TZ=Asia/Shanghai \
+  -e KITE_SITE_BASEURL=http://192.168.1.100:1717 \
+  -v kite-data:/data \
+  docker.cnb.cool/minihuber/kite:latest
+```
+
+- **局域网访问地址**：
+  - 前台站点：`http://192.168.1.100:1717/`
+  - 写作后台：`http://192.168.1.100:1717/admin/`（未设环境变量账号时，在局域网浏览器打开即可走首次设密引导）
+- **关键注意事项**：
+  1. 端口映射必须是 **`-p 0.0.0.0:1717:1717`**（或 `-p 1717:1717`），**不要**写成 `-p 127.0.0.1:1717:1717`（后者仅本机可访问）。
+  2. 建议设置 `-e KITE_SITE_BASEURL=http://<服务器局域网IP>:1717`，避免 RSS / Sitemap / 页面链接指向 `localhost:1717`。
+  3. 确保服务器防火墙已放行 TCP `1717` 端口（如 Linux `ufw allow 1717/tcp` / `firewall-cmd --add-port=1717/tcp --permanent && firewall-cmd --reload`，或 Windows 入站规则放行 TCP 1717）。
+  4. **不用 Docker、本机直接跑二进制**供局域网访问时，`kite run` 默认只监听 `127.0.0.1:1717`，需改用：
+     ```bash
+     kite serve --admin --write --addr 0.0.0.0:1717
+     ```
+     （监听 `0.0.0.0` 时必须带 `--write` 走浏览器建账号，或提前用 `kite auth set-password` / `KITE_ADMIN_USER`+`KITE_ADMIN_PASSWORD` 设好账号。）
+
+### 3. 完整生产启动示例（自定义端口 + 常用 `-e` 环境变量）
 
 ```bash
 docker run -d \
@@ -132,7 +160,7 @@ docker run -d \
 > - **宿主机目录权限**：容器以非特权用户 `1717:1717` 运行。若挂载宿主机目录（`-v /srv/kite/data:/data`），请先执行 `mkdir -p /srv/kite/data && chown -R 1717:1717 /srv/kite/data`；使用命名卷（`-v kite-data:/data`）则无需手动改权限。
 > - **传入额外启动参数**：容器默认等价执行 `kite serve --admin --write --addr 0.0.0.0:${KITE_PORT:-1717}`；如需一并展示草稿或关闭文件监听，可在镜像名后追加 `serve --drafts` 或 `serve --watch=false`。
 
-### 3. `-e` 环境变量全表
+### 4. `-e` 环境变量全表
 
 | 类别 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
@@ -156,7 +184,7 @@ docker run -d \
 | | `KITE_APPS_KEY` | *(官方公钥)* | 对应自定义应用中心索引的 Minisign 公钥 |
 | **诊断日志** | `KITE_WATCH_LOG` | *(关闭)* | 设为 `1` 时打印文件监听、索引写入与 API 读取日志，排障时开启 |
 
-### 4. 常用容器运维命令
+### 5. 常用容器运维命令
 
 ```bash
 # 查看容器内 Kite 版本
