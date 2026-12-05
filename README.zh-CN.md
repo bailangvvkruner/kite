@@ -89,17 +89,89 @@ kite run
 
 </details>
 
-<details>
-<summary><b>用 Docker</b> 在服务器上运行</summary>
+## Docker 部署（推荐）
+
+官方多架构镜像同时支持 `linux/amd64` 与 `linux/arm64`（`docker.cnb.cool/minihuber/kite:latest`），内置写作后台、默认主题、Git 与 SQLite，无需额外部署数据库或 Node 环境。
+
+### 1. 最小启动（通过浏览器完成初始化）
 
 ```bash
-docker run -d --name kite --restart unless-stopped \
-  -p 127.0.0.1:1717:1717 -v kite-data:/data ghcr.io/bailangvvkruner/kite:latest
+docker run -d \
+  --name kite \
+  --restart unless-stopped \
+  -p 1717:1717 \
+  -e TZ=Asia/Shanghai \
+  -v kite-data:/data \
+  docker.cnb.cool/minihuber/kite:latest
 ```
 
-打开[写作后台](http://localhost:1717/admin/)，按提示设置站点和账号；站点本身在 [localhost:1717](http://localhost:1717)。内容和账号保存在 `kite-data` 数据卷里。让别的机器访问之前，先放到 HTTPS 后面，做法见[部署说明](docs/reference.zh-CN.md#部署)。
+- 站点前台：`http://<服务器IP>:1717/`
+- 写作后台：`http://<服务器IP>:1717/admin/`（首次启动若 `/data` 为空会自动初始化，打开 `/admin/` 按向导设置站点与账号即可）
+- 若前方使用 Nginx / Caddy 做 HTTPS 反向代理，建议把端口映射改为 `-p 127.0.0.1:1717:1717`，避免绕过反代直连。
 
-</details>
+### 2. 完整生产启动示例（自定义端口 + 常用 `-e` 环境变量）
+
+```bash
+docker run -d \
+  --name kite \
+  --restart unless-stopped \
+  -p 8080:1717 \
+  -v /srv/kite/data:/data \
+  -e TZ=Asia/Shanghai \
+  -e KITE_SITE_BASEURL=https://blog.example.com \
+  -e KITE_SITE_TITLE="我的博客" \
+  -e KITE_SITE_LANGUAGE=zh-CN \
+  -e KITE_ADMIN_USER=admin \
+  -e KITE_ADMIN_PASSWORD="change-me-strong-password" \
+  -e KITE_GITHUB_TOKEN="ghp_xxxxxxxxxxxx" \
+  docker.cnb.cool/minihuber/kite:latest
+```
+
+> **端口与目录权限提示**
+> - **改对外端口**：直接改 `-p <宿主机端口>:1717`（如 `-p 8080:1717`）最稳妥；如果同时改容器内监听端口（`-e KITE_PORT=8080` + `-p 8080:8080`），注意镜像自带的 `HEALTHCHECK` 默认探测 `127.0.0.1:1717`，需同步加 `--health-cmd="curl -fsS -o /dev/null http://127.0.0.1:8080/ || exit 1"`。
+> - **宿主机目录权限**：容器以非特权用户 `1717:1717` 运行。若挂载宿主机目录（`-v /srv/kite/data:/data`），请先执行 `mkdir -p /srv/kite/data && chown -R 1717:1717 /srv/kite/data`；使用命名卷（`-v kite-data:/data`）则无需手动改权限。
+> - **传入额外启动参数**：容器默认等价执行 `kite serve --admin --write --addr 0.0.0.0:${KITE_PORT:-1717}`；如需一并展示草稿或关闭文件监听，可在镜像名后追加 `serve --drafts` 或 `serve --watch=false`。
+
+### 3. `-e` 环境变量全表
+
+| 类别 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| **容器与网络** | `KITE_PORT` | `1717` | 容器内 HTTP 服务监听端口（绑定 `0.0.0.0:$KITE_PORT`） |
+| | `KITE_DATA` | `/data` | 容器内站点数据与 `.kite/` 索引缓存目录 |
+| | `TZ` | `UTC` | 容器时区（如 `Asia/Shanghai`），影响文章时间、定时发布与日志 |
+| **后台认证** | `KITE_ADMIN_USER` | *(空)* | 预设管理员用户名；须与 `KITE_ADMIN_PASSWORD` 或 `KITE_ADMIN_PASSWORD_HASH` 配对，优先级高于 `.kite/account.json` |
+| | `KITE_ADMIN_PASSWORD` | *(空)* | 预设管理员明文密码（设置后将跳过浏览器建站账号向导，且后台不可修改） |
+| | `KITE_ADMIN_PASSWORD_HASH` | *(空)* | Argon2id 密码哈希，可替代明文 `KITE_ADMIN_PASSWORD` |
+| **站点配置覆盖** | `KITE_SITE_BASEURL` | *(读 `kite.yaml`)* | 站点完整公网 URL（如 `https://blog.example.com`），进入 RSS、Sitemap 与规范链接，生产建议必填 |
+| | `KITE_SITE_TITLE` | *(读 `kite.yaml`)* | 覆盖站点标题 |
+| | `KITE_SITE_LANGUAGE` | *(读 `kite.yaml`)* | 覆盖站点语言（如 `zh-CN`、`en`） |
+| | `KITE_THEME` | `default` | 覆盖启用的主题名称 |
+| | `KITE_BUILD_OUTPUT` | `public` | 覆盖 `kite build` 静态输出目录 |
+| | `KITE_BUILD_URLSTYLE` | `directory` | 覆盖 URL 风格：`directory`（`/posts/foo/`）或 `extension`（`/posts/foo.html`） |
+| | `KITE_BUILD_PAGESIZE` | *(读 `kite.yaml`)* | 覆盖列表分页每页文章数 |
+| **GitHub 与应用中心** | `KITE_GITHUB_TOKEN` | *(空)* | GitHub Token，用于后台连接仓库并自动推送发布 |
+| | `KITE_GITHUB_API` | `https://api.github.com` | 自定义 GitHub API 地址（企业版或反代） |
+| | `KITE_GITHUB_HOST` | `github.com` | 自定义 GitHub 主机名 |
+| | `KITE_APPS_URL` | *(官方索引)* | 自定义应用中心索引 URL（离线或内网镜像） |
+| | `KITE_APPS_KEY` | *(官方公钥)* | 对应自定义应用中心索引的 Minisign 公钥 |
+| **诊断日志** | `KITE_WATCH_LOG` | *(关闭)* | 设为 `1` 时打印文件监听、索引写入与 API 读取日志，排障时开启 |
+
+### 4. 常用容器运维命令
+
+```bash
+# 查看容器内 Kite 版本
+docker exec kite kite version
+
+# 手动全量重建索引 / 静态构建 / 体检
+docker exec kite kite index --rebuild
+docker exec kite kite build
+docker exec kite kite doctor
+
+# 在线重置后台密码（未使用 KITE_ADMIN_PASSWORD 环境变量时）
+docker exec -it kite kite auth set-password
+```
+
+更完整的反向代理、HTTPS 与 Docker Compose 配置见[部署说明](docs/reference.zh-CN.md#部署)。
 
 <details>
 <summary><b>从源码构建</b></summary>

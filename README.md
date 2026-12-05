@@ -89,17 +89,89 @@ A downloaded program is held back the first time it runs; `xattr -d com.apple.qu
 
 </details>
 
-<details>
-<summary><b>With Docker</b>, on a server</summary>
+## Run with Docker (recommended)
+
+Multi-arch images (`linux/amd64` and `linux/arm64`) are published at `docker.cnb.cool/minihuber/kite:latest`, bundling the writing studio, default theme, Git and SQLite with no external database or Node runtime required.
+
+### 1. Minimal startup (browser setup wizard)
 
 ```bash
-docker run -d --name kite --restart unless-stopped \
-  -p 127.0.0.1:1717:1717 -v kite-data:/data ghcr.io/bailangvvkruner/kite:latest
+docker run -d \
+  --name kite \
+  --restart unless-stopped \
+  -p 1717:1717 \
+  -e TZ=UTC \
+  -v kite-data:/data \
+  docker.cnb.cool/minihuber/kite:latest
 ```
 
-Open the [studio](http://localhost:1717/admin/) and follow the setup steps to name the site and create its account; the site itself is at [localhost:1717](http://localhost:1717). Content and the account live in the `kite-data` volume. Put it behind HTTPS before it is reachable from other machines; the [deployment guide](docs/reference.md#deploying) shows how.
+- Site: `http://<server-ip>:1717/`
+- Studio: `http://<server-ip>:1717/admin/` (on first boot, an empty `/data` volume is initialized automatically; finish setup in the browser)
+- When running behind Nginx or Caddy with HTTPS, bind to localhost only with `-p 127.0.0.1:1717:1717`.
 
-</details>
+### 2. Full production example (custom port + common `-e` options)
+
+```bash
+docker run -d \
+  --name kite \
+  --restart unless-stopped \
+  -p 8080:1717 \
+  -v /srv/kite/data:/data \
+  -e TZ=Asia/Shanghai \
+  -e KITE_SITE_BASEURL=https://blog.example.com \
+  -e KITE_SITE_TITLE="My Blog" \
+  -e KITE_SITE_LANGUAGE=en \
+  -e KITE_ADMIN_USER=admin \
+  -e KITE_ADMIN_PASSWORD="change-me-strong-password" \
+  -e KITE_GITHUB_TOKEN="ghp_xxxxxxxxxxxx" \
+  docker.cnb.cool/minihuber/kite:latest
+```
+
+> **Port & volume notes**
+> - **Changing the exposed port:** Prefer mapping `-p <host-port>:1717` (e.g. `-p 8080:1717`). If you also change the container listen port via `-e KITE_PORT=8080` and `-p 8080:8080`, override the built-in healthcheck as well: `--health-cmd="curl -fsS -o /dev/null http://127.0.0.1:8080/ || exit 1"`.
+> - **Bind-mount permissions:** The container runs as unprivileged UID/GID `1717:1717`. For host bind mounts (`-v /srv/kite/data:/data`), run `mkdir -p /srv/kite/data && chown -R 1717:1717 /srv/kite/data` first. Named Docker volumes (`-v kite-data:/data`) work out of the box.
+> - **Extra serve flags:** By default the entrypoint runs `kite serve --admin --write --addr 0.0.0.0:${KITE_PORT:-1717}`. Pass extra flags after the image name such as `serve --drafts` or `serve --watch=false`.
+
+### 3. Environment variables (`-e`)
+
+| Category | Variable | Default | Description |
+|---|---|---|---|
+| **Container & port** | `KITE_PORT` | `1717` | Container HTTP listen port (`0.0.0.0:$KITE_PORT`) |
+| | `KITE_DATA` | `/data` | Project data and `.kite/` index cache directory inside the container |
+| | `TZ` | `UTC` | Container timezone (e.g. `Asia/Shanghai`, `America/New_York`) for dates, scheduling and logs |
+| **Admin auth** | `KITE_ADMIN_USER` | *(empty)* | Admin username; pair with `KITE_ADMIN_PASSWORD` or `KITE_ADMIN_PASSWORD_HASH` (takes precedence over `.kite/account.json`) |
+| | `KITE_ADMIN_PASSWORD` | *(empty)* | Plaintext admin password (skips browser account setup; password cannot be changed in the UI while set) |
+| | `KITE_ADMIN_PASSWORD_HASH` | *(empty)* | Argon2id password hash alternative to `KITE_ADMIN_PASSWORD` |
+| **Config overrides** | `KITE_SITE_BASEURL` | *(from `kite.yaml`)* | Public base URL (e.g. `https://blog.example.com`) used in RSS, sitemap and canonical URLs |
+| | `KITE_SITE_TITLE` | *(from `kite.yaml`)* | Override site title |
+| | `KITE_SITE_LANGUAGE` | *(from `kite.yaml`)* | Override site language (e.g. `en`, `zh-CN`) |
+| | `KITE_THEME` | `default` | Override active theme name |
+| | `KITE_BUILD_OUTPUT` | `public` | Override static build output directory |
+| | `KITE_BUILD_URLSTYLE` | `directory` | Override URL style: `directory` (`/posts/foo/`) or `extension` (`/posts/foo.html`) |
+| | `KITE_BUILD_PAGESIZE` | *(from `kite.yaml`)* | Override items per page in listings |
+| **GitHub & app center** | `KITE_GITHUB_TOKEN` | *(empty)* | GitHub token for connecting a repo and pushing from the studio |
+| | `KITE_GITHUB_API` | `https://api.github.com` | Custom GitHub API base URL |
+| | `KITE_GITHUB_HOST` | `github.com` | Custom GitHub host |
+| | `KITE_APPS_URL` | *(official index)* | Custom app-center index URL (for offline or mirrored registries) |
+| | `KITE_APPS_KEY` | *(official key)* | Minisign public key for the custom app-center index |
+| **Diagnostics** | `KITE_WATCH_LOG` | *(unset)* | Set to `1` to log file-watcher notifications, index upserts and API reads |
+
+### 4. Useful container commands
+
+```bash
+# Check Kite version inside the container
+docker exec kite kite version
+
+# Rebuild the SQLite index / static output / run diagnostics
+docker exec kite kite index --rebuild
+docker exec kite kite build
+docker exec kite kite doctor
+
+# Reset the studio password (when KITE_ADMIN_PASSWORD is not set)
+docker exec -it kite kite auth set-password
+```
+
+See the [deployment guide](docs/reference.md#deploying) for reverse proxies, HTTPS and Docker Compose examples.
 
 <details>
 <summary><b>From source</b></summary>
