@@ -14,12 +14,13 @@
 //! here as plain punctuation. The page is the same page, the code the same
 //! code, and a block the grammar does not know is plain text in both.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::OnceLock;
 
 use comrak::adapters::SyntaxHighlighterAdapter;
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 /// The one adapter a renderer shares: loaded grammars never change, and
 /// loading them more than once is the only cost worth avoiding here.
@@ -49,21 +50,24 @@ impl SyntaxHighlighterAdapter for Highlight {
             return Ok(());
         }
 
-        let mut state = ParseState::new(&syntax);
+        let mut state = ParseState::new(syntax);
         let mut stack = ScopeStack::new();
-        let mut line = String::new();
+        let mut line = String::with_capacity(256);
+        let syn_set = syntaxes();
         for text in code.split_inclusive('\n') {
-            let ops = match state.parse_line(text, syntaxes()) {
+            let ops = match state.parse_line(text, syn_set) {
                 Ok(ops) => ops,
                 // A grammar that gives up halfway leaves the rest of the block
                 // as it was written, which is what a reader can still read.
                 Err(_) => return write_plain(output, code),
             };
-            let mut runs: Vec<(&'static str, String)> = Vec::new();
+            line.clear();
+            push_line_start(&mut line);
+            let mut open: Option<&'static str> = None;
             let mut pos = 0;
             for (offset, op) in ops {
                 if offset > pos {
-                    push_span(&mut runs, &text[pos..offset], &stack);
+                    write_span(&mut line, &mut open, &text[pos..offset], &stack);
                     pos = offset;
                 }
                 stack
@@ -71,15 +75,9 @@ impl SyntaxHighlighterAdapter for Highlight {
                     .map_err(|err| io::Error::other(format!("scope: {err}")))?;
             }
             if pos < text.len() {
-                push_span(&mut runs, &text[pos..], &stack);
+                write_span(&mut line, &mut open, &text[pos..], &stack);
             }
-            line.clear();
-            push_line_start(&mut line);
-            for (class, text) in runs {
-                line.push_str("<span class=\"");
-                line.push_str(class);
-                line.push_str("\">");
-                line.push_str(&escape(&text));
+            if open.is_some() {
                 line.push_str("</span>");
             }
             push_line_end(&mut line);
@@ -125,12 +123,25 @@ fn syntaxes() -> &'static SyntaxSet {
 
 /// The grammar for a fence's language: its name, or the extension a file of
 /// that kind has, which is how the fence usually spells it.
-fn syntax(lang: &str) -> Option<syntect::parsing::SyntaxReference> {
-    let syntaxes = syntaxes();
-    syntaxes
-        .find_syntax_by_token(lang)
-        .or_else(|| syntaxes.find_syntax_by_extension(lang))
-        .cloned()
+///
+/// Cached per thread as a borrowed `'static` reference so hot builds neither
+/// linearly scan the syntax table nor clone `SyntaxReference` per code block.
+fn syntax(lang: &str) -> Option<&'static SyntaxReference> {
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Option<&'static SyntaxReference>>> =
+            RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        if let Some(&found) = cache.borrow().get(lang) {
+            return found;
+        }
+        let syntaxes = syntaxes();
+        let found = syntaxes
+            .find_syntax_by_token(lang)
+            .or_else(|| syntaxes.find_syntax_by_extension(lang));
+        cache.borrow_mut().insert(lang.to_owned(), found);
+        found
+    })
 }
 
 /// A block the highlighter does not colour, written the way the Go renderer
@@ -147,19 +158,24 @@ fn push_line_end(out: &mut String) {
     out.push_str("</span></span>");
 }
 
-/// Adds a run of source to the line under the stylesheet's class for it:
-/// blanks as blanks, everything else by the innermost scope the grammar has it
-/// in. Neighbouring runs of one class become one span, so a grammar that splits
-/// its punctuation is not a page that splits it too.
-fn push_span(runs: &mut Vec<(&'static str, String)>, text: &str, stack: &ScopeStack) {
+/// Streams one run of source directly into `line`, merging neighbouring runs
+/// that share a class into one `<span>` without intermediate `Vec`/`String`
+/// allocations.
+fn write_span(line: &mut String, open: &mut Option<&'static str>, text: &str, stack: &ScopeStack) {
     if text.is_empty() {
         return;
     }
     let class = class_of(stack, text);
-    match runs.last_mut() {
-        Some((last, run)) if *last == class => run.push_str(text),
-        _ => runs.push((class, text.to_owned())),
+    if *open != Some(class) {
+        if open.is_some() {
+            line.push_str("</span>");
+        }
+        line.push_str("<span class=\"");
+        line.push_str(class);
+        line.push_str("\">");
+        *open = Some(class);
     }
+    escape_into(line, text);
 }
 
 /// Which of the theme's classes a run belongs to.
@@ -167,14 +183,29 @@ fn push_span(runs: &mut Vec<(&'static str, String)>, text: &str, stack: &ScopeSt
 /// The test is on the innermost scope, because that is the one a grammar has
 /// narrowed to the kind of thing it is; the outer ones only break ties.
 fn class_of(stack: &ScopeStack, text: &str) -> &'static str {
-    if text.chars().all(char::is_whitespace) {
+    if text.bytes().all(|b| b.is_ascii_whitespace())
+        || (!text.is_ascii() && text.chars().all(char::is_whitespace))
+    {
         return "w";
     }
-    let scope = stack.as_slice().last().map(|scope| scope.build_string());
-    let Some(scope) = scope else {
+    let Some(&scope) = stack.as_slice().last() else {
         return "p";
     };
-    let scope = scope.as_str();
+    thread_local! {
+        static SCOPE_CLASSES: RefCell<HashMap<Scope, &'static str>> =
+            RefCell::new(HashMap::with_capacity(64));
+    }
+    SCOPE_CLASSES.with(|cache| {
+        if let Some(&class) = cache.borrow().get(&scope) {
+            return class;
+        }
+        let class = classify_scope(&scope.build_string());
+        cache.borrow_mut().insert(scope, class);
+        class
+    })
+}
+
+fn classify_scope(scope: &str) -> &'static str {
     let wrapped = |needle: &str| scope.contains(needle);
     if wrapped("comment") {
         if scope.contains("comment.line") && scope.contains("double-slash") {
@@ -219,17 +250,31 @@ fn class_of(stack: &ScopeStack, text: &str) -> &'static str {
 /// the stylesheet colours the text, so a quote is a character in a page.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&#34;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
+    escape_into(&mut out, text);
     out
+}
+
+fn escape_into(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&#34;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        out.push_str(rep);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kite_site::types::Kind;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
+};
 
 use crate::Error;
 use crate::metajson;
@@ -157,14 +159,24 @@ impl Writer {
         let mut problems = Vec::new();
 
         let known = known_files_on(tx)?;
-        let forced = self.forced_by_git_on(tx)?;
+        let current_head = crate::git::head(&self.root);
+        let forced = self.forced_by_git_on(tx, current_head.as_deref())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or_default();
 
-        let (entries, unreadable) = kite_site::scan::scan(&self.root, kinds);
-        problems.extend(unreadable.into_iter().map(|p| Problem {
+        // Stat-only prefilter: unchanged files are never read or parsed.
+        let filtered = kite_site::scan::scan_filtered(&self.root, kinds, |path, stat| {
+            if forced.contains(path) {
+                return true;
+            }
+            match known.get(path) {
+                Some(prev) => needs_reread(prev, stat.size, stat.mtime_ns),
+                None => true,
+            }
+        });
+        problems.extend(filtered.problems.into_iter().map(|p| Problem {
             path: p.path,
             reason: p.reason,
         }));
@@ -172,63 +184,54 @@ impl Writer {
         // Every path the walk saw, so that a file the index knows and the tree
         // no longer has is a deletion.
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        stats.skipped = filtered.skipped.len();
+        stats.scanned = filtered.skipped.len();
+        for path in filtered.skipped {
+            seen.insert(path);
+        }
 
-        for entry in entries {
-            let item = &entry.item;
-            stats.scanned += 1;
-            seen.insert(item.path.clone());
+        if !filtered.entries.is_empty() {
+            // Prepare statements once for the entire transaction instead of
+            // re-parsing SQL per item.
+            let conn: &Connection = tx;
+            let mut stmts = UpsertStmts::prepare(conn)?;
 
-            // The stat a skip is decided from, which the scanner has already
-            // paid for.
-            let Ok(stat) = std::fs::metadata(self.root.join(&item.path)) else {
-                problems.push(Problem {
-                    path: item.path.clone(),
-                    reason: "cannot stat".to_owned(),
-                });
-                continue;
-            };
-            let size = stat.len() as i64;
-            let mtime_ns = stat
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or_default();
+            for (entry, stat) in filtered.entries {
+                let item = &entry.item;
+                stats.scanned += 1;
+                seen.insert(item.path.clone());
 
-            if !forced.contains(&item.path)
-                && let Some(prev) = known.get(&item.path)
-                && !needs_reread(prev, size, mtime_ns)
-            {
-                stats.skipped += 1;
-                continue;
-            }
-
-            if item.id.is_empty() {
-                problems.push(Problem {
-                    path: item.path.clone(),
-                    reason: kite_site::claim::NO_ID.to_owned(),
-                });
-                continue;
-            }
-            if let Some(holder) = self.id_taken_on(tx, &item.id, &item.path)? {
-                problems.push(Problem {
-                    path: item.path.clone(),
-                    reason: kite_site::claim::duplicate(&holder),
-                });
-                continue;
-            }
-            let sp = tx.savepoint()?;
-            match upsert_on(&sp, item, size, mtime_ns, now) {
-                Ok(()) => {
-                    sp.commit()?;
-                    stats.indexed += 1;
-                }
-                Err(refused) => {
-                    drop(sp);
+                if item.id.is_empty() {
                     problems.push(Problem {
                         path: item.path.clone(),
-                        reason: refused,
+                        reason: kite_site::claim::NO_ID.to_owned(),
                     });
+                    continue;
+                }
+                if let Some(holder) =
+                    id_taken_with(&self.root, &mut stmts.id_taken, &item.id, &item.path)?
+                {
+                    problems.push(Problem {
+                        path: item.path.clone(),
+                        reason: kite_site::claim::duplicate(&holder),
+                    });
+                    continue;
+                }
+                conn.execute_batch("SAVEPOINT kite_item")?;
+                match upsert_with(&mut stmts, item, stat.size, stat.mtime_ns, now) {
+                    Ok(()) => {
+                        conn.execute_batch("RELEASE SAVEPOINT kite_item")?;
+                        stats.indexed += 1;
+                    }
+                    Err(refused) => {
+                        conn.execute_batch(
+                            "ROLLBACK TO SAVEPOINT kite_item; RELEASE SAVEPOINT kite_item",
+                        )?;
+                        problems.push(Problem {
+                            path: item.path.clone(),
+                            reason: refused,
+                        });
+                    }
                 }
             }
         }
@@ -242,7 +245,9 @@ impl Writer {
         }
 
         stats.problems = problems.len();
-        self.record_git_head_on(tx)?;
+        if let Some(head) = current_head.as_deref() {
+            crate::set_meta_on(tx, META_GIT_HEAD, head)?;
+        }
         Ok((stats, problems))
     }
 
@@ -252,60 +257,78 @@ impl Writer {
     /// ordinary case: the tree is not a repository, or it is on the commit the
     /// index already saw, or the diff could not be read. Each of those is safe,
     /// because the stat walk is still authoritative.
-    fn forced_by_git_on(&self, conn: &Connection) -> Result<BTreeSet<String>, Error> {
+    fn forced_by_git_on(
+        &self,
+        conn: &Connection,
+        current: Option<&str>,
+    ) -> Result<BTreeSet<String>, Error> {
         let previous = crate::meta_on(conn, META_GIT_HEAD)?.unwrap_or_default();
-        let Some(current) = crate::git::head(&self.root) else {
+        let Some(current) = current else {
             return Ok(BTreeSet::new());
         };
         if previous.is_empty() || previous == current {
             return Ok(BTreeSet::new());
         }
-        Ok(crate::git::changed(&self.root, &previous, &current).unwrap_or_default())
+        Ok(crate::git::changed(&self.root, &previous, current).unwrap_or_default())
     }
+}
 
-    /// Remembers the commit the rows just written were read from.
-    ///
-    /// Recording it only after the pass is what makes a pass that ran on a
-    /// checkout it could not diff re-read those files next time, rather than
-    /// storing a head whose rows were never written.
-    fn record_git_head_on(&self, conn: &Connection) -> Result<(), Error> {
-        let Some(head) = crate::git::head(&self.root) else {
-            return Ok(());
-        };
-        crate::set_meta_on(conn, META_GIT_HEAD, &head)
-    }
+struct UpsertStmts<'conn> {
+    id_taken: Statement<'conn>,
+    delete_contents: Statement<'conn>,
+    delete_terms: Statement<'conn>,
+    insert_contents: Statement<'conn>,
+    insert_term: Statement<'conn>,
+    upsert_file: Statement<'conn>,
+}
 
-    /// The path of a file that still holds this entry's id.
-    ///
-    /// An id already sitting at another path means one of two things, and they
-    /// must not be confused: the file was renamed, in which case the old path is
-    /// gone and its row should go with it, or a second file now claims an id
-    /// that is taken, in which case indexing it would make the first one
-    /// disappear. Copying a bundle directory is an ordinary thing for an author
-    /// to do, and it duplicates the id in the copy.
-    fn id_taken_on(
-        &self,
-        conn: &Connection,
-        id: &str,
-        path: &str,
-    ) -> Result<Option<String>, Error> {
-        let holder: Option<String> = conn
-            .query_row(
-                "select path from contents where id = ?1 and path <> ?2",
-                params![id, path],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(holder) = holder else {
-            return Ok(None);
-        };
-        // The incumbent is stat'd rather than assumed gone: that stat is the
-        // only thing that tells a rename from a copy.
-        if self.root.join(&holder).exists() {
-            return Ok(Some(holder));
-        }
-        Ok(None)
+impl<'conn> UpsertStmts<'conn> {
+    fn prepare(conn: &'conn Connection) -> Result<Self, Error> {
+        Ok(Self {
+            id_taken: conn.prepare("select path from contents where id = ?1 and path <> ?2")?,
+            delete_contents: conn.prepare("delete from contents where path = ?1 or id = ?2")?,
+            delete_terms: conn.prepare("delete from terms where content_id = ?1")?,
+            insert_contents: conn.prepare(
+                "insert into contents (
+                    id, kind, slug, title, status, locale, locator, path, revision,
+                    body, body_format, excerpt, word_count, cjk_count, images_json,
+                    meta_json, aliases_json, created_at, updated_at, published_at,
+                    deleted_at
+                ) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+            )?,
+            insert_term: conn.prepare(
+                "insert or replace into terms
+                    (content_id, taxonomy, term, slug, position)
+                    values (?1,?2,?3,?4,?5)",
+            )?,
+            upsert_file: conn.prepare(
+                "insert into files (path, size, mtime_ns, content_sha256, indexed_at_ns)
+                 values (?1,?2,?3,?4,?5)
+                 on conflict (path) do update set
+                    size = excluded.size, mtime_ns = excluded.mtime_ns,
+                    content_sha256 = excluded.content_sha256,
+                    indexed_at_ns = excluded.indexed_at_ns",
+            )?,
+        })
     }
+}
+
+fn id_taken_with(
+    root: &Path,
+    stmt: &mut Statement<'_>,
+    id: &str,
+    path: &str,
+) -> Result<Option<String>, Error> {
+    let holder: Option<String> = stmt
+        .query_row(params![id, path], |row| row.get(0))
+        .optional()?;
+    let Some(holder) = holder else {
+        return Ok(None);
+    };
+    if root.join(&holder).exists() {
+        return Ok(Some(holder));
+    }
+    Ok(None)
 }
 
 fn known_files_on(conn: &Connection) -> Result<BTreeMap<String, FileRow>, Error> {
@@ -326,8 +349,8 @@ fn known_files_on(conn: &Connection) -> Result<BTreeMap<String, FileRow>, Error>
     Ok(out)
 }
 
-fn upsert_on(
-    conn: &Connection,
+fn upsert_with(
+    stmts: &mut UpsertStmts<'_>,
     item: &kite_site::item::Item,
     size: i64,
     mtime_ns: i64,
@@ -336,37 +359,22 @@ fn upsert_on(
     let meta = metajson::write(&item.meta).map_err(|err| err.to_string())?;
     let aliases = json_list(&item.aliases)?;
 
-    // The summary is read from the description if there is one, which is
-    // what the Go side's `summarize` does: an author-written description
-    // always wins, because it was written to be read on its own. The word
-    // counts stay the body's either way -- they count what the article is,
-    // not what its summary says.
     let written = excerpt_of(item);
     let skim = kite_site::skim::skim(&item.body);
     let images = json_list(&skim.images)?;
 
-    // A row for the same path or the same id goes first: a rename leaves an
-    // id that is now at a different path.
-    conn.execute(
-        "delete from contents where path = ?1 or id = ?2",
-        params![item.path.as_str(), item.id.as_str()],
-    )
-    .map_err(|err| err.to_string())?;
-    // And its terms go with it, in case foreign keys are off on an older handle.
-    conn.execute(
-        "delete from terms where content_id = ?1",
-        params![item.id.as_str()],
-    )
-    .map_err(|err| err.to_string())?;
+    stmts
+        .delete_contents
+        .execute(params![item.path.as_str(), item.id.as_str()])
+        .map_err(|err| err.to_string())?;
+    stmts
+        .delete_terms
+        .execute(params![item.id.as_str()])
+        .map_err(|err| err.to_string())?;
 
-    conn.execute(
-        "insert into contents (
-            id, kind, slug, title, status, locale, locator, path, revision,
-            body, body_format, excerpt, word_count, cjk_count, images_json,
-            meta_json, aliases_json, created_at, updated_at, published_at,
-            deleted_at
-        ) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
-        params![
+    stmts
+        .insert_contents
+        .execute(params![
             item.id.as_str(),
             item.kind.as_str(),
             item.slug.as_str(),
@@ -388,49 +396,35 @@ fn upsert_on(
             item.updated_at,
             item.published_at,
             item.deleted_at,
-        ],
-    )
-    .map_err(|err| err.to_string())?;
+        ])
+        .map_err(|err| err.to_string())?;
 
     for (taxonomy, terms) in &item.taxonomies {
         for (position, term) in terms.iter().enumerate() {
-            conn.execute(
-                "insert or replace into terms
-                    (content_id, taxonomy, term, slug, position)
-                    values (?1,?2,?3,?4,?5)",
-                params![
+            stmts
+                .insert_term
+                .execute(params![
                     item.id.as_str(),
                     taxonomy.as_str(),
                     term.as_str(),
                     kite_site::term::slug(term),
                     position as i64,
-                ],
-            )
-            .map_err(|err| err.to_string())?;
+                ])
+                .map_err(|err| err.to_string())?;
         }
     }
 
-    conn.execute(
-        "insert into files (path, size, mtime_ns, content_sha256, indexed_at_ns)
-         values (?1,?2,?3,?4,?5)
-         on conflict (path) do update set
-            size = excluded.size, mtime_ns = excluded.mtime_ns,
-            content_sha256 = excluded.content_sha256,
-            indexed_at_ns = excluded.indexed_at_ns",
-        params![
+    stmts
+        .upsert_file
+        .execute(params![
             item.path.as_str(),
             size,
             mtime_ns,
             item.revision.as_str(),
             now_ns,
-        ],
-    )
-    .map_err(|err| err.to_string())?;
-    // The other half of the same sentence `contents::get` prints. A row the
-    // reader found stale is either a row this never wrote, or a row it wrote
-    // with bytes that were already old when it read them. The tail names
-    // which version this pass put in, so the two lines can be laid side by
-    // side rather than argued about.
+        ])
+        .map_err(|err| err.to_string())?;
+
     if std::env::var_os("KITE_WATCH_LOG").is_some() {
         eprintln!(
             "  upsert {}: revision {}, body {} bytes ending {:?} (size {}, mtime {})",

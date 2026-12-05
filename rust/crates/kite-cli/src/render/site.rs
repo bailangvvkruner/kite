@@ -535,7 +535,7 @@ impl Site {
             .map(|problem| format!("{}: {}", problem.path, problem.reason))
             .collect();
         let mut next_due: Option<i64> = None;
-        let mut pages: Vec<Page> = Vec::with_capacity(entries.len());
+        let mut visible: Vec<Item> = Vec::with_capacity(entries.len());
         // The ids of the files read so far, so that two files claiming one id
         // is refused here too. The build is the other reader of these files, and
         // publishing a site the index would refuse is publishing half of it.
@@ -562,16 +562,53 @@ impl Site {
             if !shown(&item, drafts, instant) {
                 continue;
             }
-            pages.push(page(
-                &config,
-                &kinds,
-                &prefix,
-                style,
-                theme.words(),
-                build_year,
-                item,
-            ));
+            visible.push(item);
         }
+
+        let words = theme.words();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mut pages: Vec<Page> = if visible.len() < 16 || workers <= 1 {
+            visible
+                .into_iter()
+                .map(|item| page(&config, &kinds, &prefix, style, words, build_year, item))
+                .collect()
+        } else {
+            let chunk_size = visible.len().div_ceil(workers);
+            let mut chunks: Vec<Vec<Item>> = Vec::with_capacity(workers);
+            let mut iter = visible.into_iter();
+            loop {
+                let chunk: Vec<Item> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            let mut out = Vec::new();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        let config = &config;
+                        let kinds = &kinds;
+                        let prefix = &prefix;
+                        s.spawn(move || {
+                            chunk
+                                .into_iter()
+                                .map(|item| {
+                                    page(config, kinds, prefix, style, words, build_year, item)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    out.extend(handle.join().expect("page worker panicked"));
+                }
+            });
+            out
+        };
         pages.sort_by(|a, b| {
             b.item
                 .published_at

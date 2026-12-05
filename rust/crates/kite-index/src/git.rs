@@ -23,8 +23,50 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The commit `HEAD` names, or `None` when the tree is not a repository and
 /// when git is not installed.
+///
+/// Fast-paths the common case (no `.git` ancestor, or a plain `.git/HEAD`
+/// pointing to a loose ref or detached commit) without spawning a `git`
+/// subprocess, falling back to `git rev-parse HEAD` for packed refs, worktrees,
+/// or submodules.
 pub fn head(root: &Path) -> Option<String> {
+    let git_entry = find_git_entry(root)?;
+    if git_entry.is_dir()
+        && let Some(oid) = read_head_fast(&git_entry)
+    {
+        return Some(oid);
+    }
     run(root, &["rev-parse", "HEAD"]).filter(|head| !head.is_empty())
+}
+
+fn find_git_entry(root: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = Some(root);
+    while let Some(dir) = cur {
+        let candidate = dir.join(".git");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn read_head_fast(git_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = raw.trim();
+    if is_commit_hex(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let rel = trimmed.strip_prefix("ref:")?.trim();
+    if rel.is_empty() || rel.contains("..") {
+        return None;
+    }
+    let target = std::fs::read_to_string(git_dir.join(rel)).ok()?;
+    let oid = target.trim();
+    is_commit_hex(oid).then(|| oid.to_owned())
+}
+
+fn is_commit_hex(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The content paths that differ between two commits.
@@ -81,10 +123,14 @@ fn run(root: &Path, args: &[&str]) -> Option<String> {
     });
 
     let deadline = Instant::now() + TIMEOUT;
+    let mut poll = Duration::from_millis(1);
     let finished = loop {
         match child.try_wait() {
             Ok(Some(_)) => break true,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(25));
+            }
             _ => break false,
         }
     };
@@ -121,5 +167,19 @@ mod tests {
         );
         assert!(parse("").is_empty());
         assert!(parse("\n \n").is_empty());
+    }
+
+    #[test]
+    fn fast_head_reads_loose_ref_and_detached_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+        assert_eq!(read_head_fast(&git_dir).as_deref(), Some(sha));
+
+        std::fs::write(git_dir.join("HEAD"), format!("{sha}\n")).unwrap();
+        assert_eq!(read_head_fast(&git_dir).as_deref(), Some(sha));
     }
 }

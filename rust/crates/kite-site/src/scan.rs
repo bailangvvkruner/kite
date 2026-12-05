@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::item::{self, Item};
 use crate::types::{Kind, Layout};
@@ -30,40 +31,232 @@ pub struct Problem {
     pub reason: String,
 }
 
+/// File metadata collected once during a stat-aware scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub size: i64,
+    pub mtime_ns: i64,
+}
+
+/// Output of [`scan_filtered`]: decoded entries that needed reading, paths that
+/// were skipped without reading, and any files that failed to stat or parse.
+pub struct Filtered {
+    pub entries: Vec<(Entry, Stat)>,
+    pub skipped: Vec<String>,
+    pub problems: Vec<Problem>,
+}
+
+struct Candidate<'a> {
+    kind: &'a Kind,
+    path: PathBuf,
+    locator: String,
+    relative: String,
+}
+
 /// Reads every item under `root`, in path order, and reports what it could not
 /// read. A file that will not parse does not stop the others: one broken post
 /// should print a line, not hide the rest of the site.
 pub fn scan(root: &Path, kinds: &[Kind]) -> (Vec<Entry>, Vec<Problem>) {
-    let mut entries = Vec::new();
-    let mut problems = Vec::new();
+    let mut candidates = Vec::new();
     for kind in kinds {
         let dir = root.join(CONTENT_DIR).join(&kind.dir);
         if !dir.is_dir() {
             continue;
         }
-        walk(root, kind, &dir, &mut entries, &mut problems);
+        collect_candidates(root, kind, &dir, false, &mut candidates);
     }
+
+    let (mut entries, mut problems) = decode_candidates(&candidates);
     entries.sort_by(|a, b| a.item.path.cmp(&b.item.path));
     problems.sort_by(|a, b| a.path.cmp(&b.path));
     (entries, problems)
 }
 
-fn walk(
+/// Walks the content tree with a stat-only prefilter so unchanged files are
+/// never opened or parsed.
+pub fn scan_filtered<F>(root: &Path, kinds: &[Kind], mut should_read: F) -> Filtered
+where
+    F: FnMut(&str, Stat) -> bool,
+{
+    let mut candidates = Vec::new();
+    for kind in kinds {
+        let dir = root.join(CONTENT_DIR).join(&kind.dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        collect_candidates(root, kind, &dir, false, &mut candidates);
+    }
+
+    let mut to_read: Vec<(Candidate<'_>, Stat)> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut problems = Vec::new();
+
+    for cand in candidates {
+        let Ok(meta) = fs::metadata(&cand.path) else {
+            problems.push(Problem {
+                path: cand.relative,
+                reason: "cannot stat".to_owned(),
+            });
+            continue;
+        };
+        let stat = Stat {
+            size: meta.len() as i64,
+            mtime_ns: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or_default(),
+        };
+        if !should_read(&cand.relative, stat) {
+            skipped.push(cand.relative);
+            continue;
+        }
+        to_read.push((cand, stat));
+    }
+
+    let (mut entries, read_problems) = decode_candidates_with_stat(&to_read);
+    problems.extend(read_problems);
+    entries.sort_by(|a, b| a.0.item.path.cmp(&b.0.item.path));
+    skipped.sort();
+    problems.sort_by(|a, b| a.path.cmp(&b.path));
+    Filtered {
+        entries,
+        skipped,
+        problems,
+    }
+}
+
+fn decode_candidates(candidates: &[Candidate<'_>]) -> (Vec<Entry>, Vec<Problem>) {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if candidates.len() < 32 || workers <= 1 {
+        let mut entries = Vec::with_capacity(candidates.len());
+        let mut problems = Vec::new();
+        for cand in candidates {
+            match decode_one(cand) {
+                Ok(entry) => entries.push(entry),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        return (entries, problems);
+    }
+
+    let chunk_size = candidates.len().div_ceil(workers);
+    let mut entries = Vec::with_capacity(candidates.len());
+    let mut problems = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local_entries = Vec::with_capacity(chunk.len());
+                    let mut local_problems = Vec::new();
+                    for cand in chunk {
+                        match decode_one(cand) {
+                            Ok(entry) => local_entries.push(entry),
+                            Err(problem) => local_problems.push(problem),
+                        }
+                    }
+                    (local_entries, local_problems)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let (e, p) = handle.join().expect("scan worker panicked");
+            entries.extend(e);
+            problems.extend(p);
+        }
+    });
+    (entries, problems)
+}
+
+fn decode_candidates_with_stat(
+    candidates: &[(Candidate<'_>, Stat)],
+) -> (Vec<(Entry, Stat)>, Vec<Problem>) {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if candidates.len() < 32 || workers <= 1 {
+        let mut entries = Vec::with_capacity(candidates.len());
+        let mut problems = Vec::new();
+        for (cand, stat) in candidates {
+            match decode_one(cand) {
+                Ok(entry) => entries.push((entry, *stat)),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        return (entries, problems);
+    }
+
+    let chunk_size = candidates.len().div_ceil(workers);
+    let mut entries = Vec::with_capacity(candidates.len());
+    let mut problems = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local_entries = Vec::with_capacity(chunk.len());
+                    let mut local_problems = Vec::new();
+                    for (cand, stat) in chunk {
+                        match decode_one(cand) {
+                            Ok(entry) => local_entries.push((entry, *stat)),
+                            Err(problem) => local_problems.push(problem),
+                        }
+                    }
+                    (local_entries, local_problems)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let (e, p) = handle.join().expect("scan worker panicked");
+            entries.extend(e);
+            problems.extend(p);
+        }
+    });
+    (entries, problems)
+}
+
+fn decode_one(cand: &Candidate<'_>) -> Result<Entry, Problem> {
+    match fs::read(&cand.path) {
+        Ok(data) => match item::decode(cand.kind, &cand.locator, &cand.relative, &data) {
+            Ok(item) => Ok(Entry { item }),
+            Err(reason) => Err(Problem {
+                path: cand.relative.clone(),
+                reason,
+            }),
+        },
+        Err(err) => Err(Problem {
+            path: cand.relative.clone(),
+            reason: err.to_string(),
+        }),
+    }
+}
+
+fn collect_candidates<'a>(
     root: &Path,
-    kind: &Kind,
+    kind: &'a Kind,
     dir: &Path,
-    entries: &mut Vec<Entry>,
-    problems: &mut Vec<Problem>,
+    in_bundle: bool,
+    out: &mut Vec<Candidate<'a>>,
 ) {
-    let bundled = is_bundled(dir, root);
-    for entry in sorted_entries(dir) {
-        let name = entry.name.clone();
+    let dir_entries = sorted_entries(dir);
+    let has_bundle_index = !in_bundle
+        && dir_entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == BUNDLE_INDEX);
+    let bundled = in_bundle || has_bundle_index;
+
+    for entry in dir_entries {
+        let name = entry.name;
         let path = entry.path;
         if entry.is_dir {
             if name.starts_with('.') {
                 continue;
             }
-            walk(root, kind, &path, entries, problems);
+            collect_candidates(root, kind, &path, bundled, out);
             continue;
         }
         if !item::is_markdown(&name) || name.starts_with('.') {
@@ -85,36 +278,13 @@ fn walk(
         };
 
         let relative = slash(&path, root);
-        match fs::read(&path) {
-            Ok(data) => match item::decode(kind, &locator, &relative, &data) {
-                Ok(item) => entries.push(Entry { item }),
-                Err(reason) => problems.push(Problem {
-                    path: relative,
-                    reason,
-                }),
-            },
-            Err(err) => problems.push(Problem {
-                path: relative,
-                reason: err.to_string(),
-            }),
-        }
+        out.push(Candidate {
+            kind,
+            path,
+            locator,
+            relative,
+        });
     }
-}
-
-/// Whether a directory is a bundle or sits inside one, which decides whether
-/// the markdown in it belongs to an item or is an item.
-fn is_bundled(dir: &Path, type_root: &Path) -> bool {
-    let mut current = Some(dir);
-    while let Some(candidate) = current {
-        if candidate.join(BUNDLE_INDEX).is_file() {
-            return true;
-        }
-        if candidate == type_root {
-            return false;
-        }
-        current = candidate.parent();
-    }
-    false
 }
 
 /// One thing a directory holds, before anything is read.

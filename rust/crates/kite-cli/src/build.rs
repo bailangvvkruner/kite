@@ -10,7 +10,7 @@
 //! The bytes are the point: what this writes is what the Go implementation
 //! writes, so that a site can be built by either and deployed the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -237,9 +237,37 @@ fn render(site: &Site, staging: &mut Staging) -> anyhow::Result<Stats> {
 
     let planned = site.planned();
     let mut targets = planned.len();
-    for page in &planned {
-        let html = site.answer(&page.url).html;
-        staging.write(&page.output, html.as_bytes())?;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if planned.len() < 32 || workers <= 1 {
+        for page in &planned {
+            let html = site.answer(&page.url).html;
+            staging.write(&page.output, html.as_bytes())?;
+        }
+    } else {
+        let chunk_size = planned.len().div_ceil(workers);
+        let rendered: Vec<(&str, String)> = std::thread::scope(|s| {
+            let handles: Vec<_> = planned
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|page| (page.output.as_str(), site.answer(&page.url).html))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(planned.len());
+            for handle in handles {
+                out.extend(handle.join().expect("render worker panicked"));
+            }
+            out
+        });
+        for (output, html) in rendered {
+            staging.write(output, html.as_bytes())?;
+        }
     }
     // A host serves the site's own page for whatever the site does not have.
     if site.draws_404() {
@@ -581,6 +609,7 @@ struct Staging {
     out: PathBuf,
     stage: PathBuf,
     written: Vec<String>,
+    created_dirs: HashSet<PathBuf>,
 }
 
 impl Staging {
@@ -597,10 +626,13 @@ impl Staging {
         }
         std::fs::create_dir_all(&stage)
             .map_err(|err| anyhow::anyhow!("build: create staging directory: {err}"))?;
+        let mut created_dirs = HashSet::new();
+        created_dirs.insert(stage.clone());
         Ok(Staging {
             out,
             stage,
             written: Vec::new(),
+            created_dirs,
         })
     }
 
@@ -617,8 +649,11 @@ impl Staging {
         let target = self
             .stage
             .join(clean.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = target.parent()
+            && !self.created_dirs.contains(parent)
+        {
             std::fs::create_dir_all(parent)?;
+            self.created_dirs.insert(parent.to_path_buf());
         }
         std::fs::File::create(&target)
             .and_then(|mut file| file.write_all(data))
@@ -1003,20 +1038,7 @@ fn commit(root: &Path) -> Option<String> {
             }
         }
     }
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .to_ascii_lowercase();
+    let sha = kite_index::git::head(root)?.to_ascii_lowercase();
     is_commit(&sha).then_some(sha)
 }
 
