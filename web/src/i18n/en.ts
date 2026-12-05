@@ -1048,4 +1048,8 @@ export const en = {
   "import.skippedTitle": "Skipped files ({count})",
   "import.importedTitle": "Imported ({count})",
   "import.close": "Done",
+  "import.kindLabel": "Import as",
+  "import.viewList": "View {kind}",
+  "deploy.methodImport": "Import content",
+  "deploy.import": "Import Markdown or ZIP",
 } as const;

@@ -1024,4 +1024,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   "import.skippedTitle": "已跳过的文件（{count}）",
   "import.importedTitle": "已导入（{count}）",
   "import.close": "完成",
+  "import.kindLabel": "导入到类型",
+  "import.viewList": "去查看{kind}",
+  "deploy.methodImport": "导入内容",
+  "deploy.import": "导入 Markdown 或 zip",
 };

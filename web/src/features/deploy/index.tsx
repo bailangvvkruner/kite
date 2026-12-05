@@ -6,6 +6,7 @@ import {
   CheckCircleIcon,
   CloudArrowUpIcon,
   DownloadSimpleIcon,
+  FileArrowUpIcon,
   ArrowCircleUpIcon,
   ArrowRightIcon,
   ArrowSquareOutIcon,
@@ -22,8 +23,9 @@ import { toast } from "sonner";
 
 import { ApiError } from "@/api/client";
 import { useI18n, useProblem, type Key } from "@/i18n";
-import { useSite, useWritable } from "@/hooks/useContents";
+import { useContentTypes, useSite, useWritable } from "@/hooks/useContents";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
+import { useKindLabel } from "@/hooks/useKindLabel";
 import { saveFile, useExportSite } from "@/hooks/useExport";
 import { GitHubRefusal, useConnectGitHub, useDisconnectGitHub, useGitHub } from "@/hooks/useGitHub";
 import { usePinKite } from "@/hooks/useKite";
@@ -47,8 +49,9 @@ import { SectionCard } from "@/components/section-card";
 import { checkedAgo, DeliveryProgress, PublishProblems } from "@/components/publish/Delivery";
 import { PublishDialog } from "@/components/publish/PublishDialog";
 import { PublishBar } from "@/features/settings/components/publish-bar";
+import { ImportPanel } from "@/features/contents/components/import-dialog";
 
-type Method = "push" | "export";
+type Method = "push" | "export" | "import";
 
 /**
  * Deploying is how a site written here gets online. A static site has two
@@ -61,6 +64,7 @@ export function Deploy() {
   const { t } = useI18n();
   useDocumentTitle(t("nav.deploy"));
   const delivery = useDelivery();
+  const writable = useWritable();
   const [chosen, setChosen] = useState<Method | null>(null);
   const inGit = canPublish(delivery.data);
   const method = chosen ?? (inGit ? "push" : "export");
@@ -80,12 +84,15 @@ export function Deploy() {
               options={[
                 { value: "push", label: t("deploy.methodPush"), icon: GitBranchIcon },
                 { value: "export", label: t("deploy.methodExport"), icon: FileZipIcon },
+                ...(writable ? [{ value: "import" as const, label: t("deploy.methodImport"), icon: FileArrowUpIcon }] : []),
               ]}
             />
             {delivery.isPending && !chosen ? (
               <Skeleton className="h-40 w-full rounded-xl" />
             ) : method === "export" ? (
               <ExportCard />
+            ) : method === "import" ? (
+              <ImportCard />
             ) : (
               // Laid out from the answer rather than around it. The delivery
               // state is the only thing that decides whether the GitHub card
@@ -149,6 +156,48 @@ function ExportCard() {
             {t(exporting.isPending ? "deploy.exporting" : "deploy.exportAction")}
           </Button>
         </div>
+      </div>
+    </SectionCard>
+  );
+}
+
+function ImportCard() {
+  const { t } = useI18n();
+  const types = useContentTypes();
+  const kindLabel = useKindLabel();
+  const kinds = types.data?.items ?? [];
+  const [selectedKind, setSelectedKind] = useState("post");
+  const kind = kinds.some((k) => k.kind === selectedKind)
+    ? selectedKind
+    : (kinds[0]?.kind ?? "post");
+
+  return (
+    <SectionCard
+      icon={FileArrowUpIcon}
+      title={t("deploy.import")}
+      description={t("import.description")}
+      aside={
+        <Button variant="outline" size="sm" asChild>
+          <Link to="/content/$kind" params={{ kind }}>
+            {t("import.viewList", { kind: kindLabel.many(kind) })}
+            <ArrowRightIcon />
+          </Link>
+        </Button>
+      }
+    >
+      <div className="grid gap-4 text-sm">
+        {kinds.length > 1 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-muted-foreground">{t("import.kindLabel")}</span>
+            <FilterChips
+              label={t("import.kindLabel")}
+              value={kind}
+              onChange={setSelectedKind}
+              options={kinds.map((k) => ({ value: k.kind, label: kindLabel.many(k.kind) }))}
+            />
+          </div>
+        )}
+        <ImportPanel kind={kind} />
       </div>
     </SectionCard>
   );
