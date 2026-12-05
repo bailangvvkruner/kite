@@ -8636,3 +8636,9 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     - `e2e` 阶段改为 `FROM node AS e2e`（Debian + Chromium 原生 glibc，零 `gcompat`）并通过 `COPY --from=build /out/kite /usr/local/bin/kite` 直接驱动同一份 Alpine 编译出的静态 musl 二进制跑完 21 条 Playwright 浏览器测试。
     - 最终运行阶段改为 `busybox:musl`，仅拷入静态 `/usr/local/bin/kite`、Alpine 的 `git`（含 `git-remote-https` 及其 `ldd` 收集的 musl 动态库与 `ld-musl`）、`zoneinfo`、`ca-certificates.crt` 与 `entrypoint.sh`；`HEALTHCHECK` 与 `.cnb.yml` 冒烟测试改用 BusyBox 内置 `wget`。
     - `.cnb.yml` 与 `docker/cnb-check.py` 补齐 `ALPINE_MIRROR`，仍保持双原生 4 核（`amd64` + `arm64`）。
+
+264. **S102 站点搬家级导入/导出（Markdown + 配置备份包 + `.tar`/`.tar.gz` 兼容，D395）**：
+    - **导出升级（`POST /api/v1/export?format=backup`）**：保留默认 `?format=site` 静态 HTML 导出，新增 `?format=backup`（含 `kite.yaml`、`kite.lock`、`content/**`、`static/**`、`themes/**`、`plugins/**` 与 `kite-backup.json`，支持 UTF-8 中文文件名，严格排除 `.kite/` 密码/密钥/索引、`public/`、`.git/`）。
+    - **归档解包升级（`archive::unpack_archive`）**：零新增 crate（复用已有 `flate2`），新增 POSIX USTAR + GNU LongName + PAX UTF-8 长路径 `.tar` / `.tar.gz` / `.tgz` 解析，并支持单层嵌套归档（兼容 Docker 卷导出的 `posts.tar.gz.tar`）。
+    - **导入升级（`POST /api/v1/import?kind=&restore_config=&conflict=`）**：自动剥离 `data/` 等外层目录、按 `content/<dir>/` 路由全部内容类型、对原生 Kite Markdown 字节级无损保留 front matter（含 `id`/`slug`/`created_at`/`published_at`/`deleted_at`/`aliases`/注释），支持 `restore_config` 校验并还原 `kite.yaml` + `static/` + `themes/` + `plugins/`（绝不覆盖 `.kite/` 密码）和 `conflict=skip|overwrite|rename`。
+    - **Web Studio UI**：`/admin/deploy` 页「导出 zip」卡片拆分为「导出搬家备份包（Markdown + 配置）」与「导出静态网站（HTML zip）」，新增并列「导入 / 还原」标签页（与 `/admin/content/$kind` 共用 `ImportPanel`）。

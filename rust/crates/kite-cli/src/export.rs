@@ -48,8 +48,23 @@ impl std::fmt::Debug for Stop {
     }
 }
 
-/// Builds the site and answers with it as an archive.
-pub async fn post(state: &State) -> Response {
+/// Builds the site (default `format=site`) or packages a portable Markdown +
+/// configuration backup (`format=backup` / `format=markdown`) and answers with
+/// it as a zip archive.
+pub async fn post(state: &State, query: &str) -> Response {
+    let format = query_format(query);
+    let backup = match format.as_deref() {
+        None | Some("") | Some("site") => false,
+        Some("backup") | Some("markdown") => true,
+        Some(other) => {
+            return api::fail(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("unknown export format {other:?} (expected site or backup)"),
+            );
+        }
+    };
+
     let root = state.live.root().to_path_buf();
     // The name comes from where the site says it lives, so the archive sits
     // beside the other exports in a downloads folder under a name its owner
@@ -57,7 +72,15 @@ pub async fn post(state: &State) -> Response {
     let base_url = state.project().await.config.site.base_url.clone();
     let at = Local::now();
 
-    let packed = match tokio::task::spawn_blocking(move || pack(&root, at)).await {
+    let packed = match tokio::task::spawn_blocking(move || {
+        if backup {
+            pack_backup(&root, at)
+        } else {
+            pack(&root, at)
+        }
+    })
+    .await
+    {
         Ok(Ok(packed)) => packed,
         Ok(Err(Stop::Build(message))) => {
             return api::fail(StatusCode::CONFLICT, "build_failed", &message);
@@ -82,7 +105,11 @@ pub async fn post(state: &State) -> Response {
         }
     };
 
-    let name = export_name(&base_url, at);
+    let name = if backup {
+        backup_name(&base_url, at)
+    } else {
+        export_name(&base_url, at)
+    };
     let mut response = send(packed);
     let headers = response.headers_mut();
     headers.insert(
@@ -172,6 +199,238 @@ fn pack(root: &Path, at: DateTime<Local>) -> Result<Packed, Stop> {
         target.flush().map_err(Stop::Machine)?;
     }
     Ok(Packed { file, scratch })
+}
+
+/// Packages a portable backup of the site's Markdown source, assets,
+/// configuration (`kite.yaml`, `kite.lock`), custom themes and plugins, while
+/// strictly excluding server secrets (`.kite/`), git history (`.git/`), and
+/// derived build output (`public/`).
+fn pack_backup(root: &Path, at: DateTime<Local>) -> Result<Packed, Stop> {
+    let scratch = Scratch::new().map_err(Stop::Machine)?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for top_file in ["kite.yaml", "kite.lock"] {
+        let p = root.join(top_file);
+        if p.is_file() {
+            let bytes = std::fs::read(&p).map_err(Stop::Machine)?;
+            entries.push((top_file.to_owned(), bytes));
+        }
+    }
+
+    let mut content_files = 0usize;
+    let mut static_files = 0usize;
+    let mut theme_files = 0usize;
+    let mut plugin_files = 0usize;
+
+    for (dir, counter) in [
+        ("content", &mut content_files),
+        ("static", &mut static_files),
+        ("themes", &mut theme_files),
+        ("plugins", &mut plugin_files),
+    ] {
+        let base = root.join(dir);
+        if !base.is_dir() {
+            continue;
+        }
+        let rels = backup_files_under(&base).map_err(Stop::Machine)?;
+        for rel in rels {
+            let full = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let bytes = std::fs::read(&full).map_err(Stop::Machine)?;
+            entries.push((format!("{dir}/{rel}"), bytes));
+            *counter += 1;
+        }
+    }
+
+    let manifest = serde_json::json!({
+        "format": "kite-backup/v1",
+        "exported_at": at.to_rfc3339(),
+        "kite_version": kite_core::VERSION,
+        "counts": {
+            "content_files": content_files,
+            "static_files": static_files,
+            "theme_files": theme_files,
+            "plugin_files": plugin_files,
+        }
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| Stop::Machine(std::io::Error::other(e)))?;
+    entries.push(("kite-backup.json".to_owned(), manifest_bytes));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let file = scratch.path().join("backup.zip");
+    {
+        let mut target = std::fs::File::create(&file).map_err(Stop::Machine)?;
+        write_zip_entries(&mut target, &entries, at).map_err(Stop::Machine)?;
+        target.flush().map_err(Stop::Machine)?;
+    }
+    Ok(Packed { file, scratch })
+}
+
+fn backup_files_under(root: &Path) -> std::io::Result<Vec<String>> {
+    fn walk(at: &Path, under: &str, out: &mut Vec<String>) -> std::io::Result<()> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(at)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.is_empty()
+                || name == ".git"
+                || name == ".kite"
+                || name == ".DS_Store"
+                || name == "Thumbs.db"
+                || name == "node_modules"
+            {
+                continue;
+            }
+            let rel = if under.is_empty() {
+                name
+            } else {
+                format!("{under}/{name}")
+            };
+            if meta.is_dir() {
+                walk(&path, &rel, out)?;
+            } else if meta.is_file() {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn write_zip_entries(
+    to: &mut impl Write,
+    entries: &[(String, Vec<u8>)],
+    at: DateTime<Local>,
+) -> std::io::Result<()> {
+    use chrono::{Datelike as _, Timelike as _};
+
+    let (date, time) = (
+        (at.day() + at.month() * 32 + (at.year() as u32 - 1980) * 512) as u16,
+        ((at.second() / 2) + at.minute() * 32 + at.hour() * 2048) as u16,
+    );
+    let mut extra = vec![0x55u8, 0x54];
+    extra.extend_from_slice(&5u16.to_le_bytes());
+    extra.push(0x01);
+    extra.extend_from_slice(&(at.timestamp() as u32).to_le_bytes());
+
+    struct Central {
+        name: Vec<u8>,
+        flags: u16,
+        crc: u32,
+        method: u16,
+        compressed: u32,
+        uncompressed: u32,
+        offset: u32,
+    }
+    let mut central = Vec::with_capacity(entries.len());
+    let mut offset = 0u32;
+
+    for (name, data) in entries {
+        let crc = crc32fast::hash(data);
+        let (method, body) = match stored(name) {
+            true => (0u16, data.clone()),
+            false => (8u16, deflate(data)),
+        };
+        let name_bytes = name.as_bytes();
+        // Bit 3: data descriptor follows; Bit 11 (0x0800): UTF-8 filename.
+        let flags = if name.is_ascii() {
+            0x0008u16
+        } else {
+            0x0808u16
+        };
+
+        put32(to, 0x0403_4b50)?;
+        put16(to, 20)?;
+        put16(to, flags)?;
+        put16(to, method)?;
+        put16(to, time)?;
+        put16(to, date)?;
+        put32(to, 0)?;
+        put32(to, 0)?;
+        put32(to, 0)?;
+        put16(to, name_bytes.len() as u16)?;
+        put16(to, extra.len() as u16)?;
+        to.write_all(name_bytes)?;
+        to.write_all(&extra)?;
+        to.write_all(&body)?;
+
+        put32(to, 0x0807_4b50)?;
+        put32(to, crc)?;
+        put32(to, body.len() as u32)?;
+        put32(to, data.len() as u32)?;
+
+        central.push(Central {
+            name: name_bytes.to_vec(),
+            flags,
+            crc,
+            method,
+            compressed: body.len() as u32,
+            uncompressed: data.len() as u32,
+            offset,
+        });
+        offset += (30 + name_bytes.len() + extra.len() + body.len() + 16) as u32;
+    }
+
+    let start = offset;
+    let mut cd_size = 0u32;
+    for one in &central {
+        put32(to, 0x0201_4b50)?;
+        put16(to, 0x0314)?;
+        put16(to, 20)?;
+        put16(to, one.flags)?;
+        put16(to, one.method)?;
+        put16(to, time)?;
+        put16(to, date)?;
+        put32(to, one.crc)?;
+        put32(to, one.compressed)?;
+        put32(to, one.uncompressed)?;
+        put16(to, one.name.len() as u16)?;
+        put16(to, extra.len() as u16)?;
+        put16(to, 0)?;
+        put16(to, 0)?;
+        put16(to, 0)?;
+        put32(to, 0o100_644 << 16)?;
+        put32(to, one.offset)?;
+        to.write_all(&one.name)?;
+        to.write_all(&extra)?;
+        cd_size += (46 + one.name.len() + extra.len()) as u32;
+    }
+
+    put32(to, 0x0605_4b50)?;
+    put16(to, 0)?;
+    put16(to, 0)?;
+    put16(to, central.len() as u16)?;
+    put16(to, central.len() as u16)?;
+    put32(to, cd_size)?;
+    put32(to, start)?;
+    put16(to, 0)?;
+    Ok(())
+}
+
+fn query_format(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "format"
+        {
+            return Some(v.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Every file below `root`, as sorted, slash separated paths.
@@ -439,6 +698,14 @@ fn export_name(base_url: &str, at: DateTime<Local>) -> String {
         _ => "site".to_owned(),
     };
     format!("{name}-{}.zip", at.format("%Y%m%d-%H%M"))
+}
+
+fn backup_name(base_url: &str, at: DateTime<Local>) -> String {
+    let name = match hostname(base_url) {
+        Some(host) if host != "localhost" && host.parse::<std::net::IpAddr>().is_err() => host,
+        _ => "site".to_owned(),
+    };
+    format!("{name}-backup-{}.zip", at.format("%Y%m%d-%H%M"))
 }
 
 /// The host a base URL names, as Go's `url.URL.Hostname` reads one.
@@ -831,5 +1098,38 @@ mod tests {
         )
         .expect("a page");
         root
+    }
+
+    #[test]
+    fn backup_export_packs_markdown_config_and_excludes_secrets() {
+        let root = project("backup");
+        std::fs::create_dir_all(root.join("content/posts/探针b")).unwrap();
+        std::fs::write(
+            root.join("content/posts/探针b/index.md"),
+            "---\nid: 01J8KQ2P3R4S5T6V7W8X9YZ002\ntitle: 探针b\nslug: 探针b\nstatus: draft\n---\n\n内容\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("static")).unwrap();
+        std::fs::write(root.join("static/robots.txt"), "User-agent: *\n").unwrap();
+        std::fs::create_dir_all(root.join(".kite/secrets")).unwrap();
+        std::fs::write(root.join(".kite/secrets/account.json"), "secret").unwrap();
+        std::fs::create_dir_all(root.join("public")).unwrap();
+        std::fs::write(root.join("public/index.html"), "<html>").unwrap();
+
+        let packed = pack_backup(&root, Local::now()).expect("backup packs");
+        let raw = std::fs::read(&packed.file).unwrap();
+        let files = crate::archive::unpack_any(&raw, 16 << 20, 200).expect("backup unpacks");
+
+        assert!(files.contains_key("kite.yaml"));
+        assert!(files.contains_key("kite-backup.json"));
+        assert!(files.contains_key("content/posts/a/index.md"));
+        assert!(files.contains_key("content/posts/hidden/index.md"));
+        assert!(files.contains_key("content/posts/探针b/index.md"));
+        assert!(files.contains_key("content/pages/about.md"));
+        assert!(files.contains_key("static/robots.txt"));
+        assert!(!files.keys().any(|k| k.starts_with(".kite/")));
+        assert!(!files.keys().any(|k| k.starts_with("public/")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

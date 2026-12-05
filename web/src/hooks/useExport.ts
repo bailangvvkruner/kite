@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 
-import { ApiError, api } from "@/api/client";
+import { ApiError, api, heard, type ErrorBody } from "@/api/client";
 
 /** An exported site: the archive, and the name the server gave it. */
 export interface Exported {
@@ -21,6 +21,39 @@ export function useExportSite() {
       return {
         archive: data as unknown as Blob,
         name: attachmentName(response.headers.get("Content-Disposition")) ?? "site.zip",
+      };
+    },
+  });
+}
+
+/**
+ * useExportBackup downloads a portable Markdown + kite.yaml + assets/themes/plugins
+ * backup zip that can be imported directly on another Kite server.
+ */
+export function useExportBackup() {
+  return useMutation({
+    mutationFn: async (): Promise<Exported> => {
+      const response = await fetch("/api/v1/export?format=backup", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      heard(response.status);
+      if (!response.ok) {
+        let parsed: ErrorBody | undefined;
+        try {
+          parsed = (await response.json()) as ErrorBody;
+        } catch {
+          // non-JSON error
+        }
+        if (parsed?.error) {
+          throw new ApiError(parsed.error.code, parsed.error.message, parsed.error.field);
+        }
+        throw new ApiError("internal", `HTTP ${response.status}`);
+      }
+      const archive = await response.blob();
+      return {
+        archive,
+        name: attachmentName(response.headers.get("Content-Disposition")) ?? "kite-backup.zip",
       };
     },
   });

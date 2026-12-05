@@ -26,7 +26,7 @@ import { useI18n, useProblem, type Key } from "@/i18n";
 import { useContentTypes, useSite, useWritable } from "@/hooks/useContents";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useKindLabel } from "@/hooks/useKindLabel";
-import { saveFile, useExportSite } from "@/hooks/useExport";
+import { saveFile, useExportBackup, useExportSite } from "@/hooks/useExport";
 import { GitHubRefusal, useConnectGitHub, useDisconnectGitHub, useGitHub } from "@/hooks/useGitHub";
 import { usePinKite } from "@/hooks/useKite";
 import { canPublish, useDelivery, usePublish } from "@/hooks/usePublish";
@@ -119,9 +119,18 @@ function ExportCard() {
   const { t } = useI18n();
   const problem = useProblem();
   const exporting = useExportSite();
+  const backingUp = useExportBackup();
 
   const start = () =>
     exporting.mutate(undefined, {
+      onSuccess: ({ archive, name }) => {
+        saveFile(archive, name);
+        toast.success(t("deploy.exported", { name, size: sizeOf(archive.size) }));
+      },
+    });
+
+  const startBackup = () =>
+    backingUp.mutate(undefined, {
       onSuccess: ({ archive, name }) => {
         saveFile(archive, name);
         toast.success(t("deploy.exported", { name, size: sizeOf(archive.size) }));
@@ -136,28 +145,60 @@ function ExportCard() {
         ? { title: t("deploy.exportFailed"), detail: String(failure) }
         : null;
 
+  const backupFailure = backingUp.error;
+  const backupSaid =
+    backupFailure instanceof ApiError
+      ? problem(backupFailure.code, backupFailure.message)
+      : backupFailure
+        ? { title: t("deploy.exportFailed"), detail: String(backupFailure) }
+        : null;
+
   return (
-    <SectionCard icon={FileZipIcon} title={t("deploy.export")} description={t("deploy.exportNote")}>
-      <div className="grid gap-4 text-sm">
-        <p className="flex items-start gap-2 text-muted-foreground">
-          <InfoIcon className="mt-0.5 size-4 shrink-0" />
-          {t("deploy.draftsNote")}
-        </p>
-        {said && (
-          <Alert variant="destructive">
-            <XCircleIcon />
-            <AlertTitle>{said.title}</AlertTitle>
-            {said.detail && <AlertDescription className="break-all">{said.detail}</AlertDescription>}
-          </Alert>
-        )}
-        <div>
-          <Button onClick={start} disabled={exporting.isPending}>
-            {exporting.isPending ? <Spinner /> : <DownloadSimpleIcon />}
-            {t(exporting.isPending ? "deploy.exporting" : "deploy.exportAction")}
-          </Button>
+    <div className="grid gap-4">
+      <SectionCard icon={FileZipIcon} title={t("deploy.backup")} description={t("deploy.backupNote")}>
+        <div className="grid gap-4 text-sm">
+          <p className="flex items-start gap-2 text-muted-foreground">
+            <InfoIcon className="mt-0.5 size-4 shrink-0" />
+            {t("deploy.backupSafetyNote")}
+          </p>
+          {backupSaid && (
+            <Alert variant="destructive">
+              <XCircleIcon />
+              <AlertTitle>{backupSaid.title}</AlertTitle>
+              {backupSaid.detail && <AlertDescription className="break-all">{backupSaid.detail}</AlertDescription>}
+            </Alert>
+          )}
+          <div>
+            <Button onClick={startBackup} disabled={backingUp.isPending}>
+              {backingUp.isPending ? <Spinner /> : <DownloadSimpleIcon />}
+              {t(backingUp.isPending ? "deploy.backingUp" : "deploy.backupAction")}
+            </Button>
+          </div>
         </div>
-      </div>
-    </SectionCard>
+      </SectionCard>
+
+      <SectionCard icon={FileZipIcon} title={t("deploy.export")} description={t("deploy.exportNote")}>
+        <div className="grid gap-4 text-sm">
+          <p className="flex items-start gap-2 text-muted-foreground">
+            <InfoIcon className="mt-0.5 size-4 shrink-0" />
+            {t("deploy.draftsNote")}
+          </p>
+          {said && (
+            <Alert variant="destructive">
+              <XCircleIcon />
+              <AlertTitle>{said.title}</AlertTitle>
+              {said.detail && <AlertDescription className="break-all">{said.detail}</AlertDescription>}
+            </Alert>
+          )}
+          <div>
+            <Button variant="outline" onClick={start} disabled={exporting.isPending}>
+              {exporting.isPending ? <Spinner /> : <DownloadSimpleIcon />}
+              {t(exporting.isPending ? "deploy.exporting" : "deploy.exportAction")}
+            </Button>
+          </div>
+        </div>
+      </SectionCard>
+    </div>
   );
 }
 

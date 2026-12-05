@@ -568,7 +568,7 @@ async fn answer(
     // build: a page elsewhere must not be able to make a studio do one by
     // linking here.
     if method == Method::POST && path == "/export" {
-        return crate::export::post(&state).await;
+        return crate::export::post(&state, query).await;
     }
     if method == Method::POST && path == "/import" {
         return crate::import::post(&state, headers, query, body).await;

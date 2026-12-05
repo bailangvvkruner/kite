@@ -33,10 +33,10 @@ use crate::init;
 use crate::multipart;
 use crate::settings::write_atomically;
 
-/// Maximum total size of an uploaded batch or zip archive (64 MiB).
-const MAX_IMPORT_BYTES: usize = 64 << 20;
-const MAX_ZIP_UNPACKED: u64 = 64 << 20;
-const MAX_ZIP_FILES: usize = 2000;
+/// Maximum total size of an uploaded batch or archive (128 MiB).
+const MAX_IMPORT_BYTES: usize = 128 << 20;
+const MAX_ZIP_UNPACKED: u64 = 128 << 20;
+const MAX_ZIP_FILES: usize = 5000;
 
 /// Front matter keys already owned by Kite's top-level `Item` fields.
 const CONSUMED: &[&str] = &[
@@ -111,11 +111,27 @@ pub fn run(cmd: ImportCmd, json: bool) -> ExitCode {
 // API: POST /api/v1/import
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictMode {
+    Skip,
+    Overwrite,
+    Rename,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RestoredExtras {
+    config: bool,
+    static_files: usize,
+    theme_files: usize,
+    plugin_files: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct ApiImportReport {
     imported: Vec<ApiImportedItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    updated: Vec<ApiImportedItem>,
     skipped: Vec<Skip>,
+    restored: RestoredExtras,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,8 +140,9 @@ struct ApiImportedItem {
     kind: String,
     slug: String,
     title: String,
-    path: String,
-    files: usize,
+    status: String,
+    locator: String,
+    assets: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -134,12 +151,60 @@ pub struct Skip {
     pub reason: String,
 }
 
-/// `POST /api/v1/import?kind=post`.
+#[derive(Debug)]
+enum ImportOutcome {
+    Imported(ApiImportedItem),
+    Updated(ApiImportedItem),
+    Skipped(String),
+}
+
+#[derive(Default)]
+struct Inventory {
+    by_id: HashMap<String, (String, String, String)>, // id -> (kind, slug, locator)
+    by_kind_slug: HashMap<(String, String), (String, String)>, // (kind, slug) -> (id, locator)
+    locators: HashSet<String>,
+}
+
+impl Inventory {
+    fn from_site(root: &Path, kinds: &[Kind]) -> Self {
+        let (entries, _) = scan::scan(root, kinds);
+        let mut inv = Self::default();
+        for e in entries {
+            inv.register(
+                e.item.id.clone(),
+                e.item.kind.clone(),
+                e.item.slug.clone(),
+                e.item.locator.clone(),
+            );
+        }
+        inv
+    }
+
+    fn register(&mut self, id: String, kind: String, slug: String, locator: String) {
+        self.by_id
+            .insert(id.clone(), (kind.clone(), slug.clone(), locator.clone()));
+        self.by_kind_slug
+            .insert((kind, slug), (id, locator.clone()));
+        self.locators.insert(locator);
+    }
+
+    fn slugs_for(&self, kind: &str) -> HashSet<String> {
+        self.by_kind_slug
+            .keys()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+}
+
+/// `POST /api/v1/import?kind=post&restore_config=true&conflict=skip`.
 ///
 /// Accepts `multipart/form-data` with one or more `file` parts (`.md`,
-/// `.markdown`, or `.zip`). Writes each imported item under the requested
-/// content kind, copies sibling bundle assets when present, and immediately
-/// reconciles the SQLite index so the studio list reflects the import.
+/// `.markdown`, `.zip`, `.tar`, `.tar.gz`, `.tgz`, including nested Docker
+/// backups like `posts.tar.gz.tar`). Supports both loose Markdown uploads and
+/// full portable Kite site backup archives (restoring `kite.yaml`, `static/`,
+/// `themes/`, `plugins/`, and multi-kind `content/` without touching `.kite/`
+/// credentials).
 pub async fn post(state: &State, headers: &HeaderMap, query: &str, body: Body) -> Response {
     if !state.writable {
         return api::fail(
@@ -151,7 +216,7 @@ pub async fn post(state: &State, headers: &HeaderMap, query: &str, body: Body) -
 
     let project = state.project().await;
     let asked_kind = query_param(query, "kind").unwrap_or_else(|| "post".to_owned());
-    let Some(kind) = project.kinds.iter().find(|k| k.kind == asked_kind).cloned() else {
+    let Some(default_kind) = project.kinds.iter().find(|k| k.kind == asked_kind).cloned() else {
         return api::fail_field(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -160,36 +225,57 @@ pub async fn post(state: &State, headers: &HeaderMap, query: &str, body: Body) -
         );
     };
 
+    let restore_config = match query_param(query, "restore_config").as_deref() {
+        None | Some("") | Some("true") | Some("1") => true,
+        Some("false") | Some("0") => false,
+        Some(other) => {
+            return api::fail_field(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "restore_config",
+                &format!("expected true or false, got {other:?}"),
+            );
+        }
+    };
+
+    let conflict = match query_param(query, "conflict").as_deref() {
+        None | Some("") | Some("skip") => ConflictMode::Skip,
+        Some("overwrite") => ConflictMode::Overwrite,
+        Some("rename") => ConflictMode::Rename,
+        Some(other) => {
+            return api::fail_field(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "conflict",
+                &format!("expected skip, overwrite, or rename, got {other:?}"),
+            );
+        }
+    };
+
     let uploads = match multipart::parts(headers, body, "file", MAX_IMPORT_BYTES).await {
         Ok(parts) => parts,
         Err(multipart::Why::TooLarge) => {
             return api::fail(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request",
-                "upload is too large (max 64 MB)",
+                "upload is too large (max 128 MB)",
             );
         }
         Err(multipart::Why::NoPart) => {
             return api::fail(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "upload one or more .md, .markdown, or .zip files in the 'file' field",
+                "upload one or more .md, .markdown, .zip, .tar, or .tar.gz files in the 'file' field",
             );
         }
     };
 
-    let (entries, _) = scan::scan(&project.root, &project.kinds);
-    let mut taken_slugs: HashSet<String> = entries
-        .iter()
-        .filter(|e| e.item.kind == kind.kind)
-        .map(|e| e.item.slug.clone())
-        .collect();
-    let mut taken_ids: HashSet<String> = entries.iter().map(|e| e.item.id.clone()).collect();
-    let mut taken_locators: HashSet<String> =
-        entries.iter().map(|e| e.item.locator.clone()).collect();
-
+    let mut kinds = project.kinds.clone();
+    let mut inv = Inventory::from_site(&project.root, &kinds);
     let mut imported = Vec::new();
+    let mut updated = Vec::new();
     let mut skipped = Vec::new();
+    let mut restored = RestoredExtras::default();
     let mut now_ms = now_millis();
 
     for (raw_name, bytes) in uploads {
@@ -198,9 +284,8 @@ pub async fn post(state: &State, headers: &HeaderMap, query: &str, body: Body) -
             .next()
             .unwrap_or(raw_name.as_str())
             .to_owned();
-        let lower = base_name.to_ascii_lowercase();
-        if lower.ends_with(".zip") {
-            let unpacked = match archive::unpack_any(&bytes, MAX_ZIP_UNPACKED, MAX_ZIP_FILES) {
+        if is_archive_name(&base_name) {
+            let unpacked = match archive::unpack_archive(&bytes, MAX_ZIP_UNPACKED, MAX_ZIP_FILES) {
                 Ok(files) => files,
                 Err(reason) => {
                     skipped.push(Skip {
@@ -210,31 +295,42 @@ pub async fn post(state: &State, headers: &HeaderMap, query: &str, body: Body) -
                     continue;
                 }
             };
-            import_zip_tree(
+            import_archive_tree(
                 &project.root,
-                &kind,
+                &mut kinds,
+                &default_kind,
                 &unpacked,
-                &mut taken_slugs,
-                &mut taken_ids,
-                &mut taken_locators,
+                restore_config,
+                conflict,
+                &mut inv,
                 &mut now_ms,
                 &mut imported,
+                &mut updated,
                 &mut skipped,
+                &mut restored,
             );
         } else if is_markdown(&base_name) {
             let stem = strip_md_ext(&base_name);
+            let active_kind = kinds
+                .iter()
+                .find(|k| k.kind == default_kind.kind)
+                .unwrap_or(&default_kind);
             match import_one_markdown(
                 &project.root,
-                &kind,
+                active_kind,
                 stem,
                 &bytes,
                 &[],
-                &mut taken_slugs,
-                &mut taken_ids,
-                &mut taken_locators,
+                conflict,
+                &mut inv,
                 &mut now_ms,
             ) {
-                Ok(one) => imported.push(one),
+                Ok(ImportOutcome::Imported(one)) => imported.push(one),
+                Ok(ImportOutcome::Updated(one)) => updated.push(one),
+                Ok(ImportOutcome::Skipped(reason)) => skipped.push(Skip {
+                    path: base_name,
+                    reason,
+                }),
                 Err(reason) => skipped.push(Skip {
                     path: base_name,
                     reason,
@@ -243,34 +339,257 @@ pub async fn post(state: &State, headers: &HeaderMap, query: &str, body: Body) -
         } else {
             skipped.push(Skip {
                 path: base_name,
-                reason: "unsupported file type (expected .md, .markdown, or .zip)".to_owned(),
+                reason: "unsupported file type (expected .md, .markdown, .zip, .tar, or .tar.gz)"
+                    .to_owned(),
             });
         }
     }
 
-    if !imported.is_empty()
-        && let Err(err) = crate::site::reindex(&project.root).await
-    {
-        return internal(err);
+    let changed = !imported.is_empty()
+        || !updated.is_empty()
+        || restored.config
+        || restored.static_files > 0
+        || restored.theme_files > 0
+        || restored.plugin_files > 0;
+    if changed {
+        if let Err(err) = crate::site::reindex(&project.root).await {
+            return internal(err);
+        }
+        // Force live project snapshot to observe restored kite.yaml / themes / plugins.
+        let _ = state.project().await;
     }
 
-    let report = ApiImportReport { imported, skipped };
+    let report = ApiImportReport {
+        imported,
+        updated,
+        skipped,
+        restored,
+    };
     match api::succeed(&report) {
         Ok(resp) => resp,
         Err(err) => internal(err.into()),
     }
 }
 
+fn is_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+}
+
+/// Strips outer wrapper directories (such as a backup root folder or Docker's
+/// `data/` prefix) when they enclose a Kite site layout (`kite.yaml`,
+/// `kite-backup.json`, or `content/`).
+fn normalize_archive_tree(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    let mut current: BTreeMap<String, Vec<u8>> = files.clone();
+    for _ in 0..3 {
+        let Some(first) = current.keys().next() else {
+            break;
+        };
+        let Some((top, _)) = first.split_once('/') else {
+            break;
+        };
+        let prefix = format!("{top}/");
+        if !current.keys().all(|k| k.starts_with(&prefix)) {
+            break;
+        }
+        let has_site_marker = current.keys().any(|k| {
+            let rest = k.strip_prefix(&prefix).unwrap_or(k);
+            rest == "kite.yaml"
+                || rest == "kite-backup.json"
+                || rest.starts_with("content/")
+                || rest.starts_with("static/")
+                || rest.starts_with("themes/")
+                || rest.starts_with("plugins/")
+        });
+        if !has_site_marker {
+            break;
+        }
+        current = current
+            .into_iter()
+            .map(|(k, v)| (k.strip_prefix(&prefix).unwrap_or(&k).to_owned(), v))
+            .collect();
+    }
+    current
+}
+
+fn validate_config_yaml(bytes: &[u8]) -> Result<kite_site::config::Config, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let probe = std::env::temp_dir().join(format!("kite-cfg-probe-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&probe).map_err(|e| format!("create temp dir: {e}"))?;
+    let res = std::fs::write(probe.join("kite.yaml"), bytes)
+        .map_err(|e| format!("write temp kite.yaml: {e}"))
+        .and_then(|()| kite_site::config::load(&probe).map_err(|e| e.0));
+    let _ = std::fs::remove_dir_all(&probe);
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
-fn import_zip_tree(
+fn import_archive_tree(
+    root: &Path,
+    kinds: &mut Vec<Kind>,
+    default_kind: &Kind,
+    raw_files: &BTreeMap<String, Vec<u8>>,
+    restore_config: bool,
+    conflict: ConflictMode,
+    inv: &mut Inventory,
+    now_ms: &mut u64,
+    imported: &mut Vec<ApiImportedItem>,
+    updated: &mut Vec<ApiImportedItem>,
+    skipped: &mut Vec<Skip>,
+    restored: &mut RestoredExtras,
+) {
+    let files = normalize_archive_tree(raw_files);
+
+    // 1. Optionally restore site configuration, static assets, custom themes and plugins.
+    // Never touch `.kite/`, `.git/`, or `public/`.
+    if restore_config {
+        if let Some(cfg_bytes) = files.get("kite.yaml") {
+            match validate_config_yaml(cfg_bytes) {
+                Ok(parsed_cfg) => {
+                    if let Err(err) = write_atomically(root, "kite.yaml", cfg_bytes) {
+                        skipped.push(Skip {
+                            path: "kite.yaml".to_owned(),
+                            reason: format!("write kite.yaml: {err}"),
+                        });
+                    } else {
+                        restored.config = true;
+                        if let Ok(new_kinds) = kite_site::types::kinds(&parsed_cfg) {
+                            *kinds = new_kinds;
+                            *inv = Inventory::from_site(root, kinds);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    skipped.push(Skip {
+                        path: "kite.yaml".to_owned(),
+                        reason: format!("invalid kite.yaml: {reason}"),
+                    });
+                }
+            }
+        }
+        if let Some(lock_bytes) = files.get("kite.lock") {
+            let _ = write_atomically(root, "kite.lock", lock_bytes);
+        }
+    }
+
+    let mut content_buckets: HashMap<String, BTreeMap<String, Vec<u8>>> = HashMap::new();
+    let mut loose_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for (path, data) in &files {
+        if path == "kite.yaml"
+            || path == "kite.lock"
+            || path == "kite-backup.json"
+            || path.starts_with(".kite/")
+            || path.starts_with(".git/")
+            || path.starts_with("public/")
+        {
+            continue;
+        }
+
+        if path.starts_with("static/") {
+            if restore_config && archive::valid_path(path) {
+                match write_atomically(root, path, data) {
+                    Ok(()) => restored.static_files += 1,
+                    Err(err) => skipped.push(Skip {
+                        path: path.clone(),
+                        reason: format!("write {path}: {err}"),
+                    }),
+                }
+            }
+            continue;
+        }
+        if path.starts_with("themes/") {
+            if restore_config && archive::valid_path(path) {
+                match write_atomically(root, path, data) {
+                    Ok(()) => restored.theme_files += 1,
+                    Err(err) => skipped.push(Skip {
+                        path: path.clone(),
+                        reason: format!("write {path}: {err}"),
+                    }),
+                }
+            }
+            continue;
+        }
+        if path.starts_with("plugins/") {
+            if restore_config && archive::valid_path(path) {
+                match write_atomically(root, path, data) {
+                    Ok(()) => restored.plugin_files += 1,
+                    Err(err) => skipped.push(Skip {
+                        path: path.clone(),
+                        reason: format!("write {path}: {err}"),
+                    }),
+                }
+            }
+            continue;
+        }
+
+        // Route `content/<dir>/...` to the matching declared content kind.
+        let mut matched_kind: Option<(String, String)> = None;
+        for k in kinds.iter() {
+            let dir = k.dir.trim_matches('/');
+            let prefix = if dir.starts_with("content/") {
+                format!("{dir}/")
+            } else {
+                format!("content/{dir}/")
+            };
+            if let Some(rel) = path.strip_prefix(&prefix) {
+                matched_kind = Some((k.kind.clone(), rel.to_owned()));
+                break;
+            }
+        }
+        if let Some((kind_name, rel)) = matched_kind {
+            content_buckets
+                .entry(kind_name)
+                .or_default()
+                .insert(rel, data.clone());
+        } else {
+            loose_files.insert(path.clone(), data.clone());
+        }
+    }
+
+    for k in kinds.iter() {
+        if let Some(bucket) = content_buckets.get(&k.kind) {
+            import_content_tree(
+                root, k, bucket, conflict, inv, now_ms, imported, updated, skipped,
+            );
+        }
+    }
+
+    if !loose_files.is_empty() {
+        let fallback = kinds
+            .iter()
+            .find(|k| k.kind == default_kind.kind)
+            .unwrap_or(default_kind);
+        import_content_tree(
+            root,
+            fallback,
+            &loose_files,
+            conflict,
+            inv,
+            now_ms,
+            imported,
+            updated,
+            skipped,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_content_tree(
     root: &Path,
     kind: &Kind,
     files: &BTreeMap<String, Vec<u8>>,
-    taken_slugs: &mut HashSet<String>,
-    taken_ids: &mut HashSet<String>,
-    taken_locators: &mut HashSet<String>,
+    conflict: ConflictMode,
+    inv: &mut Inventory,
     now_ms: &mut u64,
     imported: &mut Vec<ApiImportedItem>,
+    updated: &mut Vec<ApiImportedItem>,
     skipped: &mut Vec<Skip>,
 ) {
     // Identify markdown sources first:
@@ -310,7 +629,6 @@ fn import_zip_tree(
         if md_paths.iter().any(|m| m == path) {
             continue;
         }
-        // Check if inside a bundle dir (`<dir>/index.md`)
         let mut matched_owner: Option<(String, String)> = None;
         for bdir in &bundle_dirs {
             let prefix = format!("{bdir}/");
@@ -320,7 +638,6 @@ fn import_zip_tree(
                 break;
             }
         }
-        // Otherwise check if inside a flat post's asset folder (`<stem>/...`)
         if matched_owner.is_none() {
             for (adir, owner) in &flat_asset_dirs {
                 let prefix = format!("{adir}/");
@@ -339,7 +656,6 @@ fn import_zip_tree(
         }
     }
 
-    // Skip markdown files that live inside another bundle's folder (except its own index.md)
     let mut effective_mds = Vec::new();
     for path in &md_paths {
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -371,18 +687,13 @@ fn import_zip_tree(
             .get(&md_path)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        match import_one_markdown(
-            root,
-            kind,
-            stem,
-            bytes,
-            assets,
-            taken_slugs,
-            taken_ids,
-            taken_locators,
-            now_ms,
-        ) {
-            Ok(one) => imported.push(one),
+        match import_one_markdown(root, kind, stem, bytes, assets, conflict, inv, now_ms) {
+            Ok(ImportOutcome::Imported(one)) => imported.push(one),
+            Ok(ImportOutcome::Updated(one)) => updated.push(one),
+            Ok(ImportOutcome::Skipped(reason)) => skipped.push(Skip {
+                path: md_path,
+                reason,
+            }),
             Err(reason) => skipped.push(Skip {
                 path: md_path,
                 reason,
@@ -407,14 +718,14 @@ fn import_one_markdown(
     fallback_stem: &str,
     bytes: &[u8],
     assets: &[(String, &[u8])],
-    taken_slugs: &mut HashSet<String>,
-    taken_ids: &mut HashSet<String>,
-    taken_locators: &mut HashSet<String>,
+    conflict: ConflictMode,
+    inv: &mut Inventory,
     now_ms: &mut u64,
-) -> Result<ApiImportedItem, String> {
+) -> Result<ImportOutcome, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_owned())?;
     let (fm, raw_body) = parse_front_matter(text)?;
     let body = convert_asset_tags(&raw_body);
+    let body_changed = body != raw_body;
 
     let title = first_non_empty(&[
         fm.string("title").as_deref(),
@@ -427,75 +738,152 @@ fn import_one_markdown(
     let fm_slug = fm.string("slug");
     let raw_slug = first_non_empty(&[fm_slug.as_deref(), Some(fallback_stem), Some(&title)])
         .unwrap_or("untitled");
-    let slug = claim_slug(&slugify_or_clean(raw_slug), taken_slugs);
-
+    let desired_slug = slugify_or_clean(raw_slug);
     let raw_id = fm.string("id").unwrap_or_default();
-    let id = if !raw_id.is_empty() && !taken_ids.contains(&raw_id) {
-        raw_id
+
+    // Detect whether this item already exists (by id, or by (kind, slug)).
+    let existing_by_id = if !raw_id.is_empty() {
+        inv.by_id.get(&raw_id).cloned()
     } else {
-        *now_ms += 1;
-        new_id(*now_ms)
+        None
     };
-    taken_ids.insert(id.clone());
+    let existing_by_slug = inv
+        .by_kind_slug
+        .get(&(kind.kind.clone(), desired_slug.clone()))
+        .cloned();
+    let has_conflict = existing_by_id.is_some() || existing_by_slug.is_some();
 
-    let status = resolve_status(&fm);
-    let now_sec = (*now_ms / 1000) as i64;
-    let published_at = fm
-        .raw("published_at")
-        .or_else(|| fm.raw("date"))
-        .and_then(|s| parse_date_unix(&s));
-    let created_at = fm
-        .raw("created_at")
-        .and_then(|s| parse_date_unix(&s))
-        .or(published_at)
-        .unwrap_or(now_sec);
-    let updated_at = fm
-        .raw("updated_at")
-        .or_else(|| fm.raw("lastmod"))
-        .or_else(|| fm.raw("updated"))
-        .and_then(|s| parse_date_unix(&s))
-        .unwrap_or(created_at);
-
-    let mut taxonomies = Vec::new();
-    for tax in &kind.taxonomies {
-        let vals = fm.strings(tax);
-        if !vals.is_empty() {
-            taxonomies.push((tax.clone(), vals));
+    let (id, slug, locator, is_update, rewritten_identity) = if has_conflict {
+        match conflict {
+            ConflictMode::Skip => {
+                return Ok(ImportOutcome::Skipped(format!(
+                    "already exists ({})",
+                    if !raw_id.is_empty() && existing_by_id.is_some() {
+                        &raw_id
+                    } else {
+                        &desired_slug
+                    }
+                )));
+            }
+            ConflictMode::Overwrite => {
+                if let Some((_ex_kind, ex_slug, ex_loc)) = existing_by_id {
+                    let keep_slug = if !desired_slug.is_empty() {
+                        desired_slug.clone()
+                    } else {
+                        ex_slug
+                    };
+                    (raw_id.clone(), keep_slug, ex_loc, true, false)
+                } else {
+                    let (ex_id, ex_loc) = existing_by_slug.unwrap();
+                    let keep_id = if !raw_id.is_empty() {
+                        raw_id.clone()
+                    } else {
+                        ex_id
+                    };
+                    (
+                        keep_id,
+                        desired_slug.clone(),
+                        ex_loc,
+                        true,
+                        raw_id.is_empty(),
+                    )
+                }
+            }
+            ConflictMode::Rename => {
+                let mut taken_slugs = inv.slugs_for(&kind.kind);
+                let new_slug = claim_slug(&desired_slug, &mut taken_slugs);
+                *now_ms += 1;
+                let fresh_id = new_id(*now_ms);
+                let loc = claim_locator(root, kind, &new_slug, &mut inv.locators);
+                (fresh_id, new_slug, loc, false, true)
+            }
         }
-    }
-
-    let aliases = fm.strings("aliases");
-    let meta = fm.meta_entries(&kind.kind, &kind.taxonomies);
-
-    let locator = claim_locator(root, kind, &slug, taken_locators);
-    let source = paths::source_path(kind, &locator);
-
-    let item = Item {
-        path: source.clone(),
-        locator: locator.clone(),
-        kind: kind.kind.clone(),
-        id: id.clone(),
-        slug: slug.clone(),
-        title: title.clone(),
-        status: status.clone(),
-        locale: fm.string("locale").unwrap_or_default(),
-        aliases,
-        taxonomies,
-        meta,
-        created_at,
-        updated_at,
-        published_at: if status == "published" || status == "scheduled" {
-            published_at.or(Some(created_at))
+    } else {
+        let mut taken_slugs = inv.slugs_for(&kind.kind);
+        let claimed_slug = claim_slug(&desired_slug, &mut taken_slugs);
+        let (final_id, minted) = if !raw_id.is_empty() {
+            (raw_id.clone(), false)
         } else {
-            published_at
-        },
-        published_at_nanos: 0,
-        deleted_at: None,
-        body: body.trim_matches(['\r', '\n']).to_owned(),
-        revision: String::new(),
+            *now_ms += 1;
+            (new_id(*now_ms), true)
+        };
+        let loc = claim_locator(root, kind, &claimed_slug, &mut inv.locators);
+        let identity_changed = minted || claimed_slug != desired_slug;
+        (final_id, claimed_slug, loc, false, identity_changed)
     };
 
-    let encoded = codec::encode_new(&item, &kind.taxonomies);
+    let source = paths::source_path(kind, &locator);
+    let status = resolve_status(&fm);
+
+    // If the file is already native Kite Markdown (has id + slug, parses cleanly
+    // through `kite_site::codec`, no identity rewrite and no Hexo tag rewrite),
+    // write the original UTF-8 bytes verbatim so YAML comments, custom keys and
+    // formatting survive a site migration with zero loss.
+    let native_roundtrip = !rewritten_identity
+        && !body_changed
+        && !raw_id.is_empty()
+        && fm_slug.is_some()
+        && kite_site::item::decode(kind, &locator, &source, bytes).is_ok();
+
+    let encoded: Vec<u8> = if native_roundtrip {
+        bytes.to_vec()
+    } else {
+        let now_sec = (*now_ms / 1000) as i64;
+        let published_at = fm
+            .raw("published_at")
+            .or_else(|| fm.raw("date"))
+            .and_then(|s| parse_date_unix(&s));
+        let created_at = fm
+            .raw("created_at")
+            .and_then(|s| parse_date_unix(&s))
+            .or(published_at)
+            .unwrap_or(now_sec);
+        let updated_at = fm
+            .raw("updated_at")
+            .or_else(|| fm.raw("lastmod"))
+            .or_else(|| fm.raw("updated"))
+            .and_then(|s| parse_date_unix(&s))
+            .unwrap_or(created_at);
+        let deleted_at = fm.raw("deleted_at").and_then(|s| parse_date_unix(&s));
+
+        let mut taxonomies = Vec::new();
+        for tax in &kind.taxonomies {
+            let vals = fm.strings(tax);
+            if !vals.is_empty() {
+                taxonomies.push((tax.clone(), vals));
+            }
+        }
+
+        let aliases = fm.strings("aliases");
+        let meta = fm.meta_entries(&kind.kind, &kind.taxonomies);
+
+        let item = Item {
+            path: source.clone(),
+            locator: locator.clone(),
+            kind: kind.kind.clone(),
+            id: id.clone(),
+            slug: slug.clone(),
+            title: title.clone(),
+            status: status.clone(),
+            locale: fm.string("locale").unwrap_or_default(),
+            aliases,
+            taxonomies,
+            meta,
+            created_at,
+            updated_at,
+            published_at: if status == "published" || status == "scheduled" {
+                published_at.or(Some(created_at))
+            } else {
+                published_at
+            },
+            published_at_nanos: 0,
+            deleted_at,
+            body: body.trim_matches(['\r', '\n']).to_owned(),
+            revision: String::new(),
+        };
+        codec::encode_new(&item, &kind.taxonomies)
+    };
+
     write_atomically(root, &source, &encoded).map_err(|err| format!("write {source}: {err}"))?;
 
     let mut written_files = 0usize;
@@ -510,14 +898,22 @@ fn import_one_markdown(
         }
     }
 
-    Ok(ApiImportedItem {
+    inv.register(id.clone(), kind.kind.clone(), slug.clone(), locator.clone());
+
+    let entry = ApiImportedItem {
         id,
         kind: kind.kind.clone(),
         slug,
         title,
-        path: source,
-        files: written_files,
-    })
+        status,
+        locator,
+        assets: written_files,
+    };
+    if is_update {
+        Ok(ImportOutcome::Updated(entry))
+    } else {
+        Ok(ImportOutcome::Imported(entry))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1765,7 +2161,7 @@ mod tests {
     }
 
     #[test]
-    fn api_import_handles_plain_md_and_zip_bundle() {
+    fn api_import_handles_plain_md_zip_bundle_and_full_site_restore() {
         let dir = tempfile::tempdir().unwrap();
         let plan = init::Plan {
             root: dir.path().to_path_buf(),
@@ -1783,57 +2179,135 @@ mod tests {
         init::scaffold(&plan).unwrap();
 
         let config = kite_site::config::load(dir.path()).unwrap();
-        let kinds = kite_site::types::kinds(&config).unwrap();
+        let mut kinds = kite_site::types::kinds(&config).unwrap();
         let post_kind = kinds.iter().find(|k| k.kind == "post").unwrap().clone();
 
-        let mut slugs = HashSet::new();
-        let mut ids = HashSet::new();
-        let mut locators = HashSet::new();
+        let mut inv = Inventory::from_site(dir.path(), &kinds);
         let mut now_ms = now_millis();
 
-        // Plain markdown without front matter derives title from # Heading
-        let one = import_one_markdown(
+        // 1. Plain markdown without front matter derives title from # Heading
+        let outcome = import_one_markdown(
             dir.path(),
             &post_kind,
             "my-note",
             b"# Hello World\n\nJust markdown.\n",
             &[],
-            &mut slugs,
-            &mut ids,
-            &mut locators,
+            ConflictMode::Skip,
+            &mut inv,
             &mut now_ms,
         )
         .unwrap();
+        let ImportOutcome::Imported(one) = outcome else {
+            panic!("expected Imported");
+        };
         assert_eq!(one.title, "Hello World");
         assert_eq!(one.slug, "my-note");
-        assert!(dir.path().join(&one.path).is_file());
-
-        // Zip bundle with index.md + image
-        let mut zip_entries = BTreeMap::new();
-        zip_entries.insert(
-            "trip/index.md".to_owned(),
-            b"---\ntitle: Sea Trip\ntags: [travel]\n---\n\n![view](sea.png)\n".to_vec(),
+        assert!(
+            dir.path()
+                .join(paths::source_path(&post_kind, &one.locator))
+                .is_file()
         );
-        zip_entries.insert("trip/sea.png".to_owned(), b"fake-png".to_vec());
-        let zipped = archive::pack("bundle", &zip_entries).unwrap();
-        let unpacked = archive::unpack_any(&zipped, MAX_ZIP_UNPACKED, MAX_ZIP_FILES).unwrap();
+
+        // 2. Full portable backup (with wrapper `data/` prefix, kite.yaml, Chinese post, page, static)
+        let mut backup_entries = BTreeMap::new();
+        backup_entries.insert(
+            "data/kite.yaml".to_owned(),
+            b"site:\n  title: Moved Blog\n  baseURL: https://moved.example.com\n".to_vec(),
+        );
+        backup_entries.insert(
+            "data/content/posts/019cacb9/index.md".to_owned(),
+            "---\nid: 01M4TTTWQ0SH40XHCKTR88EGGQ\ntitle: DDOS防护\nslug: 019cacb9\nstatus: published\ncreated_at: 2026-10-13T14:32:02Z\npublished_at: 2024-10-04T20:46:00Z\naliases:\n  - /archives/019cacb9\ncover: https://example.com/c.png\n---\n\n正文内容\n"
+                .as_bytes()
+                .to_vec(),
+        );
+        backup_entries.insert(
+            "data/content/posts/019cacb9/pic.png".to_owned(),
+            b"png".to_vec(),
+        );
+        backup_entries.insert(
+            "data/content/pages/about.md".to_owned(),
+            b"---\nid: 01M4TTTWQ0SH40XHCKTR88EGGR\ntitle: About Me\nslug: about\nstatus: published\n---\n\nHi\n"
+                .to_vec(),
+        );
+        backup_entries.insert(
+            "data/static/robots.txt".to_owned(),
+            b"User-agent: *\n".to_vec(),
+        );
 
         let mut imported = Vec::new();
+        let mut updated = Vec::new();
         let mut skipped = Vec::new();
-        import_zip_tree(
+        let mut restored = RestoredExtras::default();
+        import_archive_tree(
             dir.path(),
+            &mut kinds,
             &post_kind,
-            &unpacked,
-            &mut slugs,
-            &mut ids,
-            &mut locators,
+            &backup_entries,
+            true,
+            ConflictMode::Skip,
+            &mut inv,
             &mut now_ms,
             &mut imported,
+            &mut updated,
             &mut skipped,
+            &mut restored,
         );
-        assert_eq!(imported.len(), 1);
-        assert_eq!(imported[0].title, "Sea Trip");
-        assert_eq!(imported[0].files, 1);
-        assert!(dir.path().join("content/posts/trip/sea.png").is_file());
+
+        assert!(restored.config);
+        assert_eq!(restored.static_files, 1);
+        assert_eq!(imported.len(), 2);
+        assert!(updated.is_empty());
+        assert!(skipped.is_empty());
+        assert!(dir.path().join("content/posts/019cacb9/pic.png").is_file());
+        assert!(dir.path().join("content/pages/about.md").is_file());
+        assert!(dir.path().join("static/robots.txt").is_file());
+        let restored_cfg = std::fs::read_to_string(dir.path().join("kite.yaml")).unwrap();
+        assert!(restored_cfg.contains("Moved Blog"));
+
+        // 3. Re-importing same backup with ConflictMode::Skip is idempotent (0 duplicates)
+        let mut imported2 = Vec::new();
+        let mut updated2 = Vec::new();
+        let mut skipped2 = Vec::new();
+        let mut restored2 = RestoredExtras::default();
+        import_archive_tree(
+            dir.path(),
+            &mut kinds,
+            &post_kind,
+            &backup_entries,
+            false,
+            ConflictMode::Skip,
+            &mut inv,
+            &mut now_ms,
+            &mut imported2,
+            &mut updated2,
+            &mut skipped2,
+            &mut restored2,
+        );
+        assert!(imported2.is_empty());
+        assert!(updated2.is_empty());
+        assert_eq!(skipped2.len(), 2);
+
+        // 4. Re-importing with ConflictMode::Overwrite updates existing items cleanly
+        let mut imported3 = Vec::new();
+        let mut updated3 = Vec::new();
+        let mut skipped3 = Vec::new();
+        let mut restored3 = RestoredExtras::default();
+        import_archive_tree(
+            dir.path(),
+            &mut kinds,
+            &post_kind,
+            &backup_entries,
+            false,
+            ConflictMode::Overwrite,
+            &mut inv,
+            &mut now_ms,
+            &mut imported3,
+            &mut updated3,
+            &mut skipped3,
+            &mut restored3,
+        );
+        assert!(imported3.is_empty());
+        assert_eq!(updated3.len(), 2);
+        assert!(skipped3.is_empty());
     }
 }

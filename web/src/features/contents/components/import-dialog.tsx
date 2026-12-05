@@ -13,8 +13,10 @@ import { toast } from "sonner";
 
 import { ApiError, heard, type ErrorBody } from "@/api/client";
 import { useI18n, useProblem } from "@/i18n";
+import { FilterChips } from "@/components/filter-chips";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogClose,
@@ -24,7 +26,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
+
+export type ConflictMode = "skip" | "overwrite" | "rename";
 
 export interface ImportedItem {
   id: string;
@@ -41,9 +46,18 @@ export interface ImportSkipped {
   reason: string;
 }
 
+export interface ImportRestored {
+  config: boolean;
+  static_files: number;
+  theme_files: number;
+  plugin_files: number;
+}
+
 export interface ImportResult {
   imported: ImportedItem[];
+  updated: ImportedItem[];
   skipped: ImportSkipped[];
+  restored: ImportRestored;
 }
 
 function formatBytes(bytes: number): string {
@@ -56,8 +70,22 @@ function fileKey(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`;
 }
 
+function isArchiveFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tar") ||
+    lower.endsWith(".tar.gz") ||
+    lower.endsWith(".tgz")
+  );
+}
+
 export interface ImportPanelProps {
   kind: string;
+  /** Whether to show the "restore site config/themes/plugins" checkbox (default true). */
+  showRestoreOption?: boolean;
+  /** Default value of restore_config (default true). */
+  defaultRestoreConfig?: boolean;
   /** Called after a clean import with zero skipped files (used by dialogs to close). */
   onCleanSuccess?: (result: ImportResult) => void;
   /** Optional footer renderer; if omitted, renders a standalone submit button. */
@@ -69,7 +97,13 @@ export interface ImportPanelProps {
   }) => React.ReactNode;
 }
 
-export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelProps) {
+export function ImportPanel({
+  kind,
+  showRestoreOption = true,
+  defaultRestoreConfig = true,
+  onCleanSuccess,
+  renderFooter,
+}: ImportPanelProps) {
   const { t } = useI18n();
   const problem = useProblem();
   const queryClient = useQueryClient();
@@ -77,6 +111,8 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
 
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [restoreConfig, setRestoreConfig] = useState(defaultRestoreConfig);
+  const [conflict, setConflict] = useState<ConflictMode>("skip");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
@@ -116,7 +152,12 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
       for (const file of files) {
         form.append("file", file, file.name);
       }
-      const response = await fetch(`/api/v1/import?kind=${encodeURIComponent(kind)}`, {
+      const params = new URLSearchParams({
+        kind,
+        restore_config: String(restoreConfig),
+        conflict,
+      });
+      const response = await fetch(`/api/v1/import?${params.toString()}`, {
         method: "POST",
         credentials: "same-origin",
         body: form,
@@ -136,19 +177,52 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
         throw new ApiError("internal", `HTTP ${response.status}`);
       }
 
-      const data = (await response.json()) as ImportResult;
+      const raw = (await response.json()) as Partial<ImportResult>;
+      const data: ImportResult = {
+        imported: raw.imported ?? [],
+        updated: raw.updated ?? [],
+        skipped: raw.skipped ?? [],
+        restored: raw.restored ?? {
+          config: false,
+          static_files: 0,
+          theme_files: 0,
+          plugin_files: 0,
+        },
+      };
 
-      if (data.imported.length > 0) {
+      const restoredAny =
+        data.restored.config ||
+        data.restored.static_files > 0 ||
+        data.restored.theme_files > 0 ||
+        data.restored.plugin_files > 0;
+      const wroteItems = data.imported.length + data.updated.length;
+
+      if (wroteItems > 0 || restoredAny) {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["contents"] }),
           queryClient.invalidateQueries({ queryKey: ["site"] }),
+          queryClient.invalidateQueries({ queryKey: ["settings"] }),
+          queryClient.invalidateQueries({ queryKey: ["themes"] }),
+          queryClient.invalidateQueries({ queryKey: ["plugins"] }),
+          queryClient.invalidateQueries({ queryKey: ["content-types"] }),
           queryClient.invalidateQueries({ queryKey: ["taxonomies"] }),
           queryClient.invalidateQueries({ queryKey: ["terms"] }),
         ]);
       }
 
-      if (data.imported.length > 0 && data.skipped.length === 0) {
-        toast.success(t("import.done", { count: data.imported.length }));
+      if ((wroteItems > 0 || restoredAny) && data.skipped.length === 0) {
+        if (data.updated.length > 0) {
+          toast.success(
+            t("import.doneUpdated", {
+              imported: data.imported.length,
+              updated: data.updated.length,
+            }),
+          );
+        } else if (data.imported.length > 0) {
+          toast.success(t("import.done", { count: data.imported.length }));
+        } else {
+          toast.success(t("import.doneConfigOnly"));
+        }
         setFiles([]);
         if (inputRef.current) inputRef.current.value = "";
         if (onCleanSuccess) {
@@ -159,10 +233,11 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
         return;
       }
 
-      if (data.imported.length > 0) {
+      if (wroteItems > 0 || restoredAny) {
         toast.success(
           t("import.doneWithSkipped", {
             imported: data.imported.length,
+            updated: data.updated.length,
             skipped: data.skipped.length,
           }),
         );
@@ -184,6 +259,20 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
   }
 
   const problemText = error ? problem(error.code, error.message) : null;
+  const restoredSummary = result
+    ? [
+        result.restored.config ? t("import.restoredConfig") : null,
+        result.restored.static_files > 0
+          ? t("import.restoredStatic", { count: result.restored.static_files })
+          : null,
+        result.restored.theme_files > 0
+          ? t("import.restoredThemes", { count: result.restored.theme_files })
+          : null,
+        result.restored.plugin_files > 0
+          ? t("import.restoredPlugins", { count: result.restored.plugin_files })
+          : null,
+      ].filter((v): v is string => v !== null)
+    : [];
 
   return (
     <div className="flex flex-col gap-3">
@@ -191,7 +280,7 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
         ref={inputRef}
         type="file"
         multiple
-        accept=".md,.markdown,.zip"
+        accept=".md,.markdown,.zip,.tar,.gz,.tgz"
         className="hidden"
         onChange={(e) => {
           if (e.target.files) addFiles(e.target.files);
@@ -238,39 +327,69 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
             </button>
           </div>
           <ul className="max-h-44 overflow-y-auto rounded-md border divide-y text-sm">
-            {files.map((file) => {
-              const isZip = file.name.toLowerCase().endsWith(".zip");
-              return (
-                <li
-                  key={fileKey(file)}
-                  className="flex items-center justify-between gap-2 px-3 py-1.5"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    {isZip ? (
-                      <FileZipIcon className="size-4 shrink-0 text-muted-foreground" />
-                    ) : (
-                      <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
-                    )}
-                    <span className="truncate">{file.name}</span>
-                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                      {formatBytes(file.size)}
-                    </span>
+            {files.map((file) => (
+              <li
+                key={fileKey(file)}
+                className="flex items-center justify-between gap-2 px-3 py-1.5"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  {isArchiveFile(file.name) ? (
+                    <FileZipIcon className="size-4 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="truncate">{file.name}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                    {formatBytes(file.size)}
                   </span>
-                  <button
-                    type="button"
-                    disabled={pending}
-                    aria-label={t("import.removeFile", { name: file.name })}
-                    onClick={() => removeFile(file)}
-                    className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                </li>
-              );
-            })}
+                </span>
+                <button
+                  type="button"
+                  disabled={pending}
+                  aria-label={t("import.removeFile", { name: file.name })}
+                  onClick={() => removeFile(file)}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <XIcon className="size-3.5" />
+                </button>
+              </li>
+            ))}
           </ul>
         </div>
       )}
+
+      <div className="flex flex-col gap-3 rounded-md border bg-muted/20 p-3 text-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground">{t("import.conflictLabel")}</span>
+          <FilterChips
+            label={t("import.conflictLabel")}
+            value={conflict}
+            onChange={setConflict}
+            options={[
+              { value: "skip", label: t("import.conflictSkip") },
+              { value: "overwrite", label: t("import.conflictOverwrite") },
+              { value: "rename", label: t("import.conflictRename") },
+            ]}
+          />
+        </div>
+
+        {showRestoreOption && (
+          <div className="flex items-start gap-2">
+            <Checkbox
+              id="import-restore-config"
+              checked={restoreConfig}
+              disabled={pending}
+              onCheckedChange={(checked) => setRestoreConfig(checked === true)}
+            />
+            <div className="grid gap-0.5 leading-snug">
+              <Label htmlFor="import-restore-config" className="font-normal">
+                {t("import.restoreConfig")}
+              </Label>
+              <p className="text-xs text-muted-foreground">{t("import.restoreConfigHint")}</p>
+            </div>
+          </div>
+        )}
+      </div>
 
       {problemText && (
         <Alert variant="destructive">
@@ -282,7 +401,15 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
 
       {result && (
         <div className="flex flex-col gap-2">
-          {result.imported.length > 0 ? (
+          {restoredSummary.length > 0 && (
+            <Alert>
+              <CheckCircleIcon />
+              <AlertTitle>{t("import.restoredTitle")}</AlertTitle>
+              <AlertDescription>{restoredSummary.join(" · ")}</AlertDescription>
+            </Alert>
+          )}
+
+          {result.imported.length > 0 && (
             <Alert>
               <CheckCircleIcon />
               <AlertTitle>{t("import.importedTitle", { count: result.imported.length })}</AlertTitle>
@@ -296,12 +423,32 @@ export function ImportPanel({ kind, onCleanSuccess, renderFooter }: ImportPanelP
                 </ul>
               </AlertDescription>
             </Alert>
-          ) : (
-            <Alert variant="destructive">
-              <WarningCircleIcon />
-              <AlertTitle>{t("import.noneImported")}</AlertTitle>
+          )}
+
+          {result.updated.length > 0 && (
+            <Alert>
+              <CheckCircleIcon />
+              <AlertTitle>{t("import.updatedTitle", { count: result.updated.length })}</AlertTitle>
+              <AlertDescription>
+                <ul className="max-h-28 list-inside list-disc overflow-y-auto">
+                  {result.updated.map((item) => (
+                    <li key={item.id} className="truncate">
+                      {item.title}
+                    </li>
+                  ))}
+                </ul>
+              </AlertDescription>
             </Alert>
           )}
+
+          {result.imported.length === 0 &&
+            result.updated.length === 0 &&
+            restoredSummary.length === 0 && (
+              <Alert variant="destructive">
+                <WarningCircleIcon />
+                <AlertTitle>{t("import.noneImported")}</AlertTitle>
+              </Alert>
+            )}
 
           {result.skipped.length > 0 && (
             <Alert variant="destructive">
@@ -368,6 +515,8 @@ export function ImportDialog({ kind, kindMany, open, onOpenChange }: DialogProps
         <ImportPanel
           key={sessionKey}
           kind={kind}
+          showRestoreOption={false}
+          defaultRestoreConfig={false}
           onCleanSuccess={() => {
             setSessionKey((k) => k + 1);
             onOpenChange(false);

@@ -7448,3 +7448,15 @@ arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表
 - 改成 **`build` 基于 `alpine:3.21`**（产出 rustup 默认 `+crt-static` 的纯静态 musl 二进制，用 `readelf -l` 强制断言无 `PT_INTERP`）+ **`e2e` 基于 `node`（Debian）并 `COPY --from=build /out/kite`** 后，Chromium 继续原生跑在 glibc 上，却测试着与最终镜像逐字节相同的 musl 静态二进制。
 - 最终运行镜像基于 **`busybox:musl`**，通过 `tar` + `ldd` 直接从 Alpine `build` 阶段收集 `git`（含 `git-remote-https` 完整 HTTPS 推送能力，免去从 GitHub 拉源码编译 git 且不再丢 `NO_CURL`），并在镜像构建期现场执行 `kite version`、`git --version`、`git init` 与 `git-remote-https` 链接检查。
 - 同步将 `HEALTHCHECK` 与 `.cnb.yml` 冒烟测试从 `curl` 切为 BusyBox 内置 `wget`，并在 `.cnb.yml` 与 `docker/cnb-check.py` 加入 `ALPINE_MIRROR`。
+
+---
+
+## S102（2026-12-05）：博客一键搬家（Markdown + 配置导出与 `.tar`/`.tar.gz`/`.zip` 全能导入还原）
+
+### 需求与设计
+- 对比真实导出静态包（`kite.zipimg.cn-*.zip`，纯 HTML）与真实 Docker 卷备份（`posts.tar.gz.tar`，嵌套 `.tar.gz` 内含 `data/content/posts/<slug>/index.md`），补齐完整的站点可迁移备份闭环：
+  1. `POST /api/v1/export?format=backup` 导出含 `kite.yaml`、全部 Markdown 源码/草稿/页面/图片、`static/`、`themes/`、`plugins/` 和 `kite-backup.json` 的 UTF-8 ZIP（排除 `.kite/` 敏感凭据与 `public/`）。
+  2. `archive::unpack_archive` 零新增依赖实现 `.tar` / `.tar.gz` / `.tgz`（含 PAX UTF-8 中文路径）与单层嵌套归档自动解包。
+  3. `POST /api/v1/import` 支持 `?restore_config=true|false`（先经 `kite_site::config::load` 校验再写盘，绝不碰 `.kite/`）和 `?conflict=skip|overwrite|rename`，按 `content/<dir>/` 精确还原各内容类型并无损保留原生 Kite Markdown。
+  4. `/admin/deploy` 页同时提供「导出搬家备份包」「导出静态网站」与「导入 / 还原」标签页。
+- 踩坑记录：单测第一时间抓出 `Kind.dir` 是相对 `content/` 的子目录名（如 `"posts"` 而非 `"content/posts"`），修正前缀匹配后所有内容类型准确归位。

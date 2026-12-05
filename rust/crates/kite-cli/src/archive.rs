@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use flate2::read::DeflateDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 
 /// Reads a theme or a plugin, `kind`, out of a zip archive: from its top, or
 /// from the one folder everything in it sits in, as an archive of a repository
@@ -152,6 +152,279 @@ pub fn unpack_any(
         }
         files.insert(name, bytes);
     }
+    if files.is_empty() {
+        return Err("the archive is empty".to_owned());
+    }
+    Ok(files)
+}
+
+/// Unpacks any supported archive (`.zip`, `.tar`, `.tar.gz` / `.tgz`, including
+/// a single nested archive such as a Docker volume export `posts.tar.gz.tar`)
+/// with identical path-traversal, symlink, macOS-junk, file-count and total-size
+/// guards.
+pub fn unpack_archive(
+    data: &[u8],
+    max_size: u64,
+    max_files: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    unpack_archive_depth(data, max_size, max_files, 0)
+}
+
+fn unpack_archive_depth(
+    data: &[u8],
+    max_size: u64,
+    max_files: usize,
+    depth: u8,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let files = if is_zip(data) {
+        unpack_any(data, max_size, max_files)?
+    } else if is_gzip(data) {
+        let mut decoder = GzDecoder::new(data).take(max_size.saturating_add(1));
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|err| format!("the gzip archive cannot be read: {err}"))?;
+        if decompressed.len() as u64 > max_size {
+            return Err(format!(
+                "the archive may take at most {} MB unpacked",
+                max_size >> 20
+            ));
+        }
+        unpack_tar(&decompressed, max_size, max_files)?
+    } else if is_tar(data) {
+        unpack_tar(data, max_size, max_files)?
+    } else {
+        return Err(
+            "unsupported archive format (expected .zip, .tar, .tar.gz, or .tgz)".to_owned(),
+        );
+    };
+
+    // Unwrap a single nested archive once (e.g. Docker backup `posts.tar.gz.tar`
+    // wrapping `posts.tar.gz`).
+    if depth == 0 && files.len() == 1 {
+        let (only_name, only_bytes) = files.iter().next().unwrap();
+        let lower = only_name.to_ascii_lowercase();
+        let looks_archive = lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".tar")
+            || lower.ends_with(".zip");
+        if looks_archive && (is_zip(only_bytes) || is_gzip(only_bytes) || is_tar(only_bytes)) {
+            return unpack_archive_depth(only_bytes, max_size, max_files, depth + 1);
+        }
+    }
+
+    Ok(files)
+}
+
+fn is_zip(data: &[u8]) -> bool {
+    data.len() >= 4
+        && (data.starts_with(b"PK\x03\x04")
+            || data.starts_with(b"PK\x05\x06")
+            || data.starts_with(b"PK\x07\x08"))
+}
+
+fn is_gzip(data: &[u8]) -> bool {
+    data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b
+}
+
+fn is_tar(data: &[u8]) -> bool {
+    if data.len() < 512 {
+        return false;
+    }
+    if data[257..262] == *b"ustar" {
+        return true;
+    }
+    tar_header_checksum_ok(&data[..512])
+}
+
+fn tar_header_checksum_ok(header: &[u8]) -> bool {
+    let Some(expected) = parse_tar_octal(&header[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum = 0u64;
+    let mut signed_sum = 0i64;
+    for (i, &b) in header.iter().enumerate() {
+        let v = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned_sum += v as u64;
+        signed_sum += (v as i8) as i64;
+    }
+    unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected)
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    // Support GNU base-256 binary encoding for large values.
+    if let Some(&first) = field.first()
+        && (first & 0x80) != 0
+    {
+        let mut val = (first & 0x7f) as u64;
+        for &b in &field[1..] {
+            val = val.checked_shl(8)?.checked_add(b as u64)?;
+        }
+        return Some(val);
+    }
+    let trimmed: Vec<u8> = field
+        .iter()
+        .copied()
+        .skip_while(|&b| b == b' ' || b == 0)
+        .take_while(|&b| b != 0 && b != b' ')
+        .collect();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let mut out = 0u64;
+    for b in trimmed {
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        out = out.checked_mul(8)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(out)
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn parse_pax_records(data: &[u8]) -> (Option<String>, Option<u64>) {
+    let mut path = None;
+    let mut size = None;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(sp) = data[pos..].iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&data[pos..pos + sp]) else {
+            break;
+        };
+        let Ok(rec_len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if rec_len == 0 || pos + rec_len > data.len() {
+            break;
+        }
+        let record = &data[pos + sp + 1..pos + rec_len];
+        let record = record.strip_suffix(b"\n").unwrap_or(record);
+        if let Ok(text) = std::str::from_utf8(record)
+            && let Some((k, v)) = text.split_once('=')
+        {
+            match k {
+                "path" => path = Some(v.to_owned()),
+                "size" => size = v.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        pos += rec_len;
+    }
+    (path, size)
+}
+
+fn unpack_tar(
+    data: &[u8],
+    max_size: u64,
+    max_files: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = BTreeMap::new();
+    let mut total = 0u64;
+    let mut pos = 0usize;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_long_name: Option<String> = None;
+
+    while pos + 512 <= data.len() {
+        let header = &data[pos..pos + 512];
+        pos += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !tar_header_checksum_ok(header) {
+            return Err("the tar archive has a corrupt header checksum".to_owned());
+        }
+        let header_size = parse_tar_octal(&header[124..136])
+            .ok_or_else(|| "the tar archive has an unreadable entry size".to_owned())?;
+        let typeflag = header[156];
+        let size = pax_size.take().unwrap_or(header_size);
+        let size_usize =
+            usize::try_from(size).map_err(|_| "the tar archive entry is too large".to_owned())?;
+        let padded = size_usize.checked_add(511).map(|n| n & !511);
+        let Some(padded) = padded else {
+            return Err("the tar archive entry size overflowed".to_owned());
+        };
+        if pos + size_usize > data.len() {
+            return Err("the tar archive is truncated".to_owned());
+        }
+        let body = &data[pos..pos + size_usize];
+        pos = pos.saturating_add(padded);
+
+        match typeflag {
+            b'x' => {
+                let (p, s) = parse_pax_records(body);
+                if p.is_some() {
+                    pax_path = p;
+                }
+                if s.is_some() {
+                    pax_size = s;
+                }
+                continue;
+            }
+            b'g' => continue,
+            b'L' => {
+                let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                gnu_long_name = Some(String::from_utf8_lossy(&body[..end]).into_owned());
+                continue;
+            }
+            b'K' => continue,
+            b'5' => {
+                pax_path = None;
+                gnu_long_name = None;
+                continue;
+            }
+            b'0' | 0 => {}
+            other => {
+                pax_path = None;
+                gnu_long_name = None;
+                if matches!(other, b'1' | b'2') {
+                    return Err("the tar archive holds a link, which is not allowed".to_owned());
+                }
+                continue;
+            }
+        }
+
+        let raw_name = if let Some(p) = pax_path.take() {
+            gnu_long_name = None;
+            p
+        } else if let Some(p) = gnu_long_name.take() {
+            p
+        } else {
+            let name = parse_tar_cstr(&header[0..100]);
+            let prefix = parse_tar_cstr(&header[345..500]);
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        let name = archived(&raw_name);
+        if name.is_empty() || name.ends_with('/') {
+            continue;
+        }
+        if !valid_path(&name) {
+            return Err(format!("the archive holds an unsafe path: {raw_name}"));
+        }
+        if files.len() == max_files {
+            return Err(format!("the archive may hold at most {max_files} files"));
+        }
+        total += body.len() as u64;
+        if total > max_size {
+            return Err(format!(
+                "the archive may take at most {} MB unpacked",
+                max_size >> 20
+            ));
+        }
+        files.insert(name, body.to_vec());
+    }
+
     if files.is_empty() {
         return Err("the archive is empty".to_owned());
     }
@@ -784,5 +1057,74 @@ mod tests {
         // And the order the files were handed over in is not part of it.
         let reversed: BTreeMap<String, Vec<u8>> = files.into_iter().rev().collect();
         assert_eq!(pack("paper", &reversed).expect("packs"), once);
+    }
+
+    fn tar_entry(name: &str, body: &[u8], typeflag: u8) -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        let copy_len = name_bytes.len().min(100);
+        hdr[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", body.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+
+        let mut out = Vec::from(hdr);
+        out.extend_from_slice(body);
+        let rem = body.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn unpack_archive_reads_nested_tar_gz_tar_and_pax_utf8_paths() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let utf8_path = "data/content/posts/探针b/index.md";
+        let pax_line = format!("path={utf8_path}\n");
+        let pax_rec = format!("{} {pax_line}", pax_line.len() + 4);
+        // Adjust exact PAX record length (length includes itself and space).
+        let mut pax_len = pax_line.len() + 2;
+        loop {
+            let candidate = format!("{pax_len} {pax_line}");
+            if candidate.len() == pax_len {
+                break;
+            }
+            pax_len = candidate.len();
+        }
+        let _ = pax_rec;
+        let pax_body = format!("{pax_len} {pax_line}");
+
+        let mut inner_tar = Vec::new();
+        inner_tar.extend_from_slice(&tar_entry("PaxHeader", pax_body.as_bytes(), b'x'));
+        inner_tar.extend_from_slice(&tar_entry("short", b"# hello\n", b'0'));
+        inner_tar.resize(inner_tar.len() + 1024, 0);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&inner_tar).unwrap();
+        let tar_gz = gz.finish().unwrap();
+
+        let mut outer_tar = Vec::new();
+        outer_tar.extend_from_slice(&tar_entry("posts.tar.gz", &tar_gz, b'0'));
+        outer_tar.resize(outer_tar.len() + 1024, 0);
+
+        let files = unpack_archive(&outer_tar, 16 << 20, 100).expect("nested tar.gz.tar unpacks");
+        assert_eq!(
+            files.get(utf8_path).map(Vec::as_slice),
+            Some(b"# hello\n".as_slice())
+        );
     }
 }
