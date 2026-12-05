@@ -26,5 +26,40 @@ export default defineConfig({
     timezoneId: "UTC",
     trace: "retain-on-failure",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    {
+      name: "chromium",
+      use: {
+        ...devices["Desktop Chrome"],
+        // Two flags the browser needs inside a container, and only there.
+        //
+        // `--no-sandbox` is the one Playwright already passes; it is repeated
+        // here because `launchOptions` replaces nothing and somebody reading
+        // this file should be able to see every argument in one place.
+        //
+        // `--disable-gpu` is not a preference. On the arm64 node Chromium dies
+        // at launch, before a single page loads:
+        //
+        //   Received signal 11 SEGV_MAPERR 000000000000
+        //   FATAL: gpu_data_manager_impl_private.cc:417] GPU process isn't
+        //   usable. Goodbye.
+        //   Error: browserType.launch: Target page, context or browser has been
+        //   closed
+        //
+        // Nine times in one run, once per launch attempt, and all 21 tests in
+        // that run failed on it -- none of them on an assertion. The amd64 node
+        // has no such trouble, which is why the same commit was green there.
+        //
+        // The GPU process is what is being asked for and what cannot be had:
+        // error_code=1002 is the platform refusing a process, and the node has
+        // no D-Bus either (`Failed to connect to the bus`), so every graphics
+        // path Chromium tries ends in a fallback that also crashes. The suite
+        // never needed a GPU -- it reads text and clicks -- so asking for one
+        // is the part that is wrong.
+        launchOptions: {
+          args: ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"],
+        },
+      },
+    },
+  ],
 });

@@ -7080,6 +7080,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D382 | 2026-12-05 | 新增 `KITE_WATCH_LOG` 环境变量：置位后打印每个通知（过滤前）、被目录过滤丢掉的、以及每次唤醒重建循环；不置位时什么都不打印 | “磁盘改了索引没跟上”有三种截然不同的原因（没挂上 watch / 挂上了但内核不投递 / 投递了但被过滤器吞了），而原来的日志在三种情况下**完全一样**——只有两次 `indexed`。诊断代码留在源码里、由环境变量开关，比每轮改代码加 `println!` 再等十分钟便宜，而且这一轮的坏样本证明它真的会说话 |
 | D383 | 2026-12-05 | `web/e2e/site.ts` 的 `environment()` 显式放行 `KITE_WATCH_LOG`，其余 `KITE_*` 仍挡在外面 | e2e 为了让每次运行不受机器配置影响，会剔除所有 `KITE_*` 变量；新加的诊断开关因此从来没到过 `kite serve`，上一轮的构建日志里一条事件都没有，而我差点把它读成“事件真的没到”。**加开关的那一轮必须验证开关真的到达了子进程**，否则开关比没有更糟——它让沉默看起来像证据 |
 | D384 | 2026-12-05 | 监视器丢弃 `Access` 事件：`pub fn is_a_change(kind) -> !matches!(kind, Access(_))` | inotify 对每次 `open` 都发 `IN_OPEN`，而重建本身要读项目文件——一个读事件请求一次重建，重建又产生读事件，自我维持。容量 64 的通道被读事件长期占满，`try_send` 的 `let _ =` 于是丢掉真正的写事件，索引停在风暴开始时的 revision。Windows 的 `ReadDirectoryChangesW` 不发 `Access`，所以本机探测 `after 0 reads` 永远为 0，这个 bug 在 Windows 上不可能复现——**跨平台测试的意义不在于同一份代码跑两遍，而在于两个内核告诉你的话不一样** |
+| D385 | 2026-12-05 | 浏览器在容器里不要 GPU：`launchOptions.args = ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"]` | arm64 节点上 Chromium **启动即 SIGSEGV**（`Received signal 11 SEGV_MAPERR 000000000000`，一轮 9 次），21 条测试**全部**在 `browserType.launch` 失败，无一落在断言上。同一次运行里 `kite serve` 完全正常（`indexed 32 file(s)`、`serving`、`rebuilt 46 file(s)`）——坏的是浏览器对 GPU 进程的索取，不是产品。amd64 节点同一提交是绿的，所以这条只在该架构显形：**双架构不是把同一份代码跑两遍，是两个内核/平台告诉你不同的话** |
 ---
 
 ## 7. 未决问题
@@ -8267,3 +8268,57 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 
     **教训**：`let _ = try_send(...)` 只有在“通道里装的都是真正的变化”时才安全；
     一旦有什么东西能让通道被无意义的事件填满，这行就从“去重”变成“丢弃”。
+
+
+255. **双架构的读数会骗人：先看节点，再看数字（S97）**：
+    `cnb-s9q-1k91m2993`（`6ffb750`）第一次让我看清 CNB 是**两个节点并行**跑同一份
+    pipeline：`image (amd64 node)` 和 `image (arm64 node)`，各自独立，最后
+    `join the two architectures` 只在两边都成功时才过。
+
+    `build/status` 接口给出的独立判据（不是从日志里猜的）：
+
+    | 节点 | `stage-2`（构建镜像 + 在镜像里跑浏览器套件） |
+    |---|---|
+    | amd64 | **success**，568307 ms（9m29s） |
+    | arm64 | **error**，658294 ms（10m58s） |
+
+    **`amd64` 的 e2e 是绿的。** 这一条很重要，因为我此前把连续三轮的
+    “18 passed / 3 failed”都当成了整体读数，而它们全部来自 **arm64** 节点。
+    `is_a_change`（D384）的效果因此被低估了一轮：它在 amd64 上是 21/21。
+
+    **arm64 的失败与代码无关，是浏览器起不来**：
+    ```
+    [pid=2918][err] Received signal 11 SEGV_MAPERR 000000000000
+    [pid=2918][err] FATAL:content/browser/gpu/gpu_data_manager_impl_private.cc:417]
+                    GPU process isn't usable. Goodbye.
+    Error: browserType.launch: Target page, context or browser has been closed
+    ...
+    21 failed
+    ```
+    - 9 次 `SEGV_MAPERR 000000000000`，分布在 5 个 pid（2918 / 2995 / 3072 / 3148 / 3224）
+      —— **每次启动都崩**，不是跑着跑着崩
+    - `21 failed` 里**没有一条**是断言失败，全部是被这个启动崩溃带走的
+    - 每次启动都在 `--enable-unsafe-swiftshader`（Playwright 自带参数）之下，
+      说明软件光栅化也没救回来
+    - 同一份日志里 `[pid=...][err] Failed to connect to the bus: Failed to connect to
+      socket /run/dbus/system_bus_socket: No such file or directory` —— 容器里没有 D-Bus
+
+    **所以修的是索取，不是产品**：套件只读文字、点按钮，从来不需要 GPU。D385 加三个参数：
+    `--no-sandbox`（Playwright 已给，写明是为了让人在一个地方看全）、
+    `--disable-gpu`、`--disable-software-rasterizer`。
+
+    **读日志本身也踩了一次坑**：`--reporter=line` 的失败列表在 `21 failed` 之后**只列 10 条**
+    （剩下的被 `...` 截断），而 CNB 的 UI 把子构建日志折叠在节点卡片里、点三角还会被
+    浮动提示挡住。最后走通的是 **OpenAPI**：
+    `GET /{repo}/-/build/status/{sn}` 拿 stage 列表，
+    `GET /{repo}/-/build/logs/stage/{sn}/{pipelineId}/{stageId}` 拿该 stage 的完整
+    `content` 数组（已做 ANSI 转义剥离）。**这比截图可靠，而且能 grep。**
+
+    **教训**：`join` 阶段的 `amd64=1 arm64=0` 只说明“有一半没到”，不说明是哪一半坏了、
+    坏在哪一步；`build/status` 的 `stages[].status` 才是那条独立判据（#263）。
+    另外 CNB 的 stage 日志有 102400 字节上限，**开头的构建输出会被截掉**，
+    所以任何“日志里没看到 X”都不能单独当作 X 没发生的证据（#266）。
+
+    **待验证（S97 提交后）**：`--disable-gpu` 是否真让 arm64 起来。本机没有 node/Docker，
+    这个配置无法在本地被真解析过；`chk-pw4.py` 只证明了括号平衡（且对三个坏样本都报错），
+    它问的不是构建真正会问的问题。

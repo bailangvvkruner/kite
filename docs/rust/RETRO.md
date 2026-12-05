@@ -6953,3 +6953,77 @@ test result: FAILED. 0 passed; 1 failed
 镜像里：下一轮如果 `18 passed` 变成 `21 passed`，这条链就断了；
 如果还是三条红，那说明 `Access` 只是噪声而不是根因，得回头看别的。
 
+## S97：两个节点跑同一份代码，告诉你不一样的话
+
+### 我一直在读错那份日志
+
+连续三轮，我读到的都是"18 passed / 3 failed"，并且把它当成"整体"读数。
+它从来不是。`6ffb750` 这一轮我第一次同时看到两个节点：
+
+| 节点 | 构建镜像 + 在镜像里跑浏览器套件 |
+|---|---|
+| amd64 | **success**，9m29s |
+| arm64 | **error**，10m58s |
+
+`amd64` 是绿的。`is_a_change`（S96）在 amd64 上是 **21/21**，我上一轮却在这一头
+继续找根因。**读数没有错，是我没有先问它属于哪个节点。**
+
+这不是第一次：S95 里"开关没到达"的判定、S96 里"event 全是 Access"的证据，
+也都来自 arm64。同一条流水线的两个节点，输出的是两份不同的真相。
+
+### arm64 坏在哪：浏览器起不来
+
+```
+[pid=2918][err] Received signal 11 SEGV_MAPERR 000000000000
+[pid=2918][err] FATAL:...gpu_data_manager_impl_private.cc:417] GPU process isn't usable. Goodbye.
+Error: browserType.launch: Target page, context or browser has been closed
+...
+21 failed
+```
+
+- 9 次 `SEGV_MAPERR`，5 个 pid —— 每次启动都崩，不是跑到一半崩
+- `21 failed` 里**没有一条断言失败**
+- 同一份日志里 `kite serve` 完全正常：`indexed 32 file(s)`、`serving`、`rebuilt 46 file(s)`
+- 没有 `/run/dbus/system_bus_socket`
+
+套件只读文字、点按钮，从来不需要 GPU。所以修的是**索取**，不是产品：
+`--disable-gpu` / `--disable-software-rasterizer`。
+
+### 这一轮真正花时间的不是修，是读
+
+CNB 的 UI 把子构建日志折叠在节点卡片里，点那个三角会被浮动提示挡住；
+`--reporter=line` 在 `21 failed` 之后只列 10 条。我在这上面耗掉的时间，
+比修 bug 多得多。最后走通的是一条完全不同的路：
+
+```
+GET /{repo}/-/build/status/{sn}                              -> stages[].status
+GET /{repo}/-/build/logs/stage/{sn}/{pipelineId}/{stageId}    -> 完整 content 数组
+```
+
+`build/status` 给出的 `success/error` 是**独立判据**——我不需要从日志里猜
+"这一阶段算不算过了"。而且它能 grep。
+
+### 教训
+
+- **先问读数属于哪个节点，再问它说明什么。** `join` 的 `amd64=1 arm64=0`
+  只说"有一半没到"，不说哪一半、坏在哪一步。`stages[].status` 才是判据。
+- **同一份代码在两个架构上跑，价值不在"跑了两遍"，而在两个平台说的话不一样。**
+  Windows 不发 `Access`（S96），arm64 起不来的 `--disable-gpu`（S97）——
+  这两个 bug 在另一个平台上都是绿的。
+- **"日志里没看到"不是证据。** CNB 的 stage 日志有 102400 字节上限，
+  开头的构建输出会被截掉。任何"没看到 X"都必须先确认 X 该出现的位置还在窗口里。
+- **UI 不是唯一的接口。** 我在点击上花了半小时，OpenAPI 十分钟就给出了全部原文。
+  当一个界面反复挡路时，先找它的后端，而不是更用力地点。
+- **我差点又一次凭形态下结论。** 第一眼看到 GPU/D-Bus 就写下了"这必然是 ASLR
+  `mmap_rnd_bits=32`"，还准备改 Dockerfile 去 sysctl。实际证据只支持"GPU 进程
+  要不到"，`--disable-gpu` 是证据直接支持的最小修法；ASLR 那一步我没有验证过，
+  所以没有写进代码，只留在这一句里。
+
+### 还没验证的
+
+`--disable-gpu` 是否真让 arm64 起来。本机没有 node、没有 Docker，
+这个配置**没有被真正解析过**——`chk-pw4.py` 只证明了括号平衡（并且对三个坏样本
+都报了错），它问的不是构建真正会问的问题（#266）。
+
+这一轮的判决只能来自下一轮 CNB：`21 failed` 变成 `21 passed`，这条链才断。
+
