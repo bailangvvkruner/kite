@@ -220,7 +220,7 @@ impl Plan {
     }
 
     /// Replaces anything still unanswered with a default.
-    fn filled(self) -> Self {
+    pub(crate) fn filled(self) -> Self {
         let pick = |given: String, fallback: &str| {
             let trimmed = given.trim();
             if trimmed.is_empty() {

@@ -3,6 +3,7 @@ import { getRouteApi, Link } from "@tanstack/react-router";
 import type { OnChangeFn, RowSelectionState } from "@tanstack/react-table";
 import {
   ArrowLeftIcon,
+  FileArrowUpIcon,
   PlusIcon,
   ArrowCounterClockwiseIcon,
   TrashIcon,
@@ -42,6 +43,7 @@ import { QueryError } from "@/components/query-error";
 import { ReadOnlyNote } from "@/components/read-only-note";
 import { useContentsColumns } from "./components/contents-columns";
 import { ContentsTable } from "./components/contents-table";
+import { ImportDialog } from "./components/import-dialog";
 import { DEFAULT_PAGE_SIZE, defaultSort, termsOf, withTerms, type ContentSearch } from "./search";
 
 const route = getRouteApi("/_authenticated/content/$kind/");
@@ -119,6 +121,7 @@ export function ContentList() {
   const restore = useRestoreItems();
   const [confirming, setConfirming] = useState<Summary[] | null>(null);
   const [publishing, setPublishing] = useState<Summary[] | null>(null);
+  const [importing, setImporting] = useState(false);
   const [batchResult, setBatchResult] = useState<{
     action: "delete" | "restore";
     result: BatchResult;
@@ -249,12 +252,18 @@ export function ContentList() {
                 </Link>
               </Button>
               {writable && (
-                <Button asChild>
-                  <Link to="/content/$kind/$id" params={{ kind, id: "new" }}>
-                    <PlusIcon />
-                    {t("list.newKind", { kind: kindLabel.one(kind) })}
-                  </Link>
-                </Button>
+                <>
+                  <Button variant="outline" onClick={() => setImporting(true)}>
+                    <FileArrowUpIcon />
+                    {t("import.action")}
+                  </Button>
+                  <Button asChild>
+                    <Link to="/content/$kind/$id" params={{ kind, id: "new" }}>
+                      <PlusIcon />
+                      {t("list.newKind", { kind: kindLabel.one(kind) })}
+                    </Link>
+                  </Button>
+                </>
               )}
             </>
           )}
@@ -328,12 +337,18 @@ export function ContentList() {
                     <p className="text-sm text-muted-foreground">{t("list.emptyNote")}</p>
                   </div>
                   {writable && (
-                    <Button asChild size="sm">
-                      <Link to="/content/$kind/$id" params={{ kind, id: "new" }}>
-                        <PlusIcon />
-                        {t("list.newKind", { kind: kindLabel.one(kind) })}
-                      </Link>
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => setImporting(true)}>
+                        <FileArrowUpIcon />
+                        {t("import.action")}
+                      </Button>
+                      <Button asChild size="sm">
+                        <Link to="/content/$kind/$id" params={{ kind, id: "new" }}>
+                          <PlusIcon />
+                          {t("list.newKind", { kind: kindLabel.one(kind) })}
+                        </Link>
+                      </Button>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -401,6 +416,13 @@ export function ContentList() {
         open={publishing !== null}
         onOpenChange={(open) => !open && setPublishing(null)}
         onDone={() => setRowSelection({})}
+      />
+
+      <ImportDialog
+        kind={kind}
+        kindMany={kindLabel.many(kind)}
+        open={importing}
+        onOpenChange={setImporting}
       />
     </>
   );

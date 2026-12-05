@@ -8617,3 +8617,16 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
       - `python docker/dockerfile-check.py` & `python docker/cnb-check.py`：全绿
       - `rust/target/release/kite.exe`：12.87 MB，`has kite-route: True`
       - 待 CNB 验证：Linux amd64/arm64 镜像内体积、编译耗时与 21 条 Playwright e2e（含 S98f arm64 flaky 是否因事务原子性一起消失）。
+
+262. **S100 容器火焰图微优化 + 文章导入全套能力（D392–D393）**：
+    - **容器内火焰图指向的微优化（`1c1fa6e`）**：在目标 Linux 容器内以 500 篇文章基准压测并采样火焰图，定位并消除热路径开销（SQLite 语句缓存 / 扫描与渲染分配热点）：500 篇 `index --rebuild` 152.9→61.3 ms、增量 `index` 86.7→5.2 ms、`build` wall 410→254 ms；Linux 镜像内二进制 13.8 MB。
+    - **Rust CLI `kite import hexo <hexo-site> [dir]`（`crates/kite-cli/src/import.rs`，D392）**：完整移植 Go 的 Hexo 导入器（`_config.yml`、`source/_posts`、`source/_drafts`、`source/` 页面、同名资产目录与静态文件、`permalink` 转 `aliases`、`{% asset_img/link/path %}` 改写、`--workflow`/`--ping`/`--json`）。
+    - **Web Studio 后台文章导入（`POST /api/v1/import?kind=<kind>` + `ImportDialog`，D393）**：
+      - 后端：`api.rs` 注册 `POST /import`（受 `origin` → `claimed` → `session` 写门保护）并在 `assets/openapi.json` 补齐 `importContent` 描述；`multipart::parts` 支持多文件上传（单次 64 MB 上限）；`archive::unpack_any` 支持无 manifest 的任意 ZIP 安全解包（路径穿越/符号链接/macOS 垃圾过滤/文件数与解压体积限制）；自动解析 Kite/Hugo/Hexo（含无 `---` 开头）/纯 Markdown、分配新 ULID、自动规避 slug 与路径冲突、保留 bundle 图片与 Hexo 同名资产目录，并立即 `site::reindex`。
+      - 前端：`web/src/features/contents/components/import-dialog.tsx` + `web/src/features/contents/index.tsx` + `en.ts`/`zh-CN.ts`，在可写模式的内容列表顶栏与空态提供「导入 / Import」按钮，支持拖拽/多选 `.md`/`.markdown`/`.zip`，导入后刷新 React Query 列表与分类标签缓存。
+    - **本轮本地验证基线**：
+      - `cargo test --offline --locked --workspace`：全绿（`kite-cli` 411 + `kite-site` 156 + `kite-index` + `kite-core` + `bom`，含 `import::tests::*` 与 `openapi::tests::every_route_the_table_declares_is_described`）
+      - `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`：0 warnings
+      - `pnpm --dir web lint` & `pnpm --dir web build`：全绿
+      - `python docker/dockerfile-check.py` & `python docker/cnb-check.py`：全绿
+      - 注意：`assets/openapi.json` 新增了 `POST /import`（Rust 侧拓展能力，Go 侧尚未实现）；若未来需要跑 Go 侧 `openapi_parity_test.go`，需同步在 Go 侧补齐或调整该对拍。

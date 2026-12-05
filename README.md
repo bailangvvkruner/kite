@@ -217,7 +217,7 @@ Add Go's binary directory (usually `~/go/bin`) to your `PATH`. To build the cont
 
 </details>
 
-Coming from another generator? A Hugo site's content opens where it is, and `kite import hexo ../old-blog blog` brings a Hexo site into a new one, old addresses included. See [Moving from Hugo](docs/reference.md#moving-from-hugo) and [Moving from Hexo](docs/reference.md#moving-from-hexo).
+Coming from another generator? A Hugo site's content opens where it is, `kite import hexo ../old-blog blog` brings a Hexo site into a new one (old addresses included), and you can also upload `.md`, `.markdown`, or `.zip` bundles directly via the **Import** button on any content list in the studio. See [Moving from Hugo](docs/reference.md#moving-from-hugo) and [Moving from Hexo](docs/reference.md#moving-from-hexo).
 
 ## A look around
 

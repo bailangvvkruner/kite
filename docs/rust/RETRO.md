@@ -7418,3 +7418,23 @@ arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表
 ### 还没验证的
 
 - Linux amd64 / arm64 在 CNB 上的实际二进制大小、LTO 编译耗时，以及换成真 SQLite 事务后 arm64 e2e 的 21 条是否彻底消除了 flaky。由本轮推送到 CNB 的构建给出答案。
+
+---
+
+## S100（2026-12-05）：容器火焰图微优化 + 完整文章导入（CLI Hexo + Web Studio 上传导入）
+
+### 1. S99 CNB 与实机容器验证
+- CNB 双原生 4 核构建与 21 条 Playwright e2e 在 amd64 / arm64 上全部通过，Linux 镜像内二进制压到 **13.8 MB**。
+- 在目标 Linux Docker 容器内跑 500 篇文章基准并采火焰图后，针对热路径做了微优化（`1c1fa6e`）：`index --rebuild` 152.9→61.3 ms，增量 `index` 86.7→5.2 ms，`build` wall 410→254 ms。
+- 补全 `README.md` / `README.zh-CN.md` 的详细 `docker run`（含端口与 19 个 `-e` 环境变量）与局域网访问说明。
+
+### 2. 文章导入能力（CLI + Web Studio 双端补齐）
+- **CLI `kite import hexo <hexo-site> [dir]`**：移植 Go 的 `internal/importer/hexo` 到 `crates/kite-cli/src/import.rs`，补上 Rust 版此前缺失的 `import` 子命令（保留 `_config.yml`、`source/_posts`/`_drafts`、页面、资产目录、静态文件、`permalink`→`aliases` 和 `{% asset_img/link/path %}` 转换）。
+- **Web Studio `POST /api/v1/import?kind=<kind>` + 导入弹窗**：
+  - 扩展 `multipart::parts` 支持单次多文件上传（上限 64 MB），扩展 `archive::unpack_any` 复用 ZIP 安全解包逻辑而不强制要求 theme/plugin manifest。
+  - 支持单/多 `.md`/`.markdown` 与 `.zip`（含 bundle `slug/index.md` + 同级图片、扁平 `slug.md` + Hexo 同名资产目录），兼容 Kite/Hugo/Hexo（含无起始 `---` 围栏）/纯 Markdown，自动签发新 ULID、避免 slug/路径冲突，写盘后立刻 `site::reindex`。
+  - 前端在内容列表页顶栏与空态加入「导入 / Import」按钮与拖拽上传弹窗（`import-dialog.tsx`），中英文 i18n 完整。
+
+### 3. 踩坑与守门员
+- `openapi::tests::every_route_the_table_declares_is_described` 立刻拦住了未写入 `assets/openapi.json` 的新路由 `POST /import`——补齐 `importContent` 及其 schema 后单测全绿。
+- 所有改动经 `rustfmt --edition 2024`、`cargo clippy --all-targets -- -D warnings`（0 警告）、`cargo test --offline --locked --workspace`、`pnpm --dir web lint/build`、`dockerfile-check.py` / `cnb-check.py` 全量通过。

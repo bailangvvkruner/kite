@@ -46,6 +46,63 @@ pub async fn part(
     Ok(found)
 }
 
+/// Every uploaded file part named `name`, returning `(filename, bytes)` pairs.
+///
+/// The entire request body is bounded by `most` bytes plus multipart envelope
+/// overhead before parsing so an oversized batch upload is rejected early.
+pub async fn parts(
+    headers: &HeaderMap,
+    body: Body,
+    name: &str,
+    most: usize,
+) -> Result<Vec<(String, Vec<u8>)>, Why> {
+    const ENVELOPE: usize = 256 << 10;
+
+    let bytes = axum::body::to_bytes(body, most + ENVELOPE)
+        .await
+        .map_err(|_| Why::TooLarge)?;
+    let boundary = boundary(headers).ok_or(Why::NoPart)?;
+    let found = find_all(&bytes, boundary.as_bytes(), name);
+    if found.is_empty() {
+        return Err(Why::NoPart);
+    }
+    let total: usize = found.iter().map(|(_, data)| data.len()).sum();
+    if total > most {
+        return Err(Why::TooLarge);
+    }
+    Ok(found)
+}
+
+fn find_all(body: &[u8], boundary: &[u8], name: &str) -> Vec<(String, Vec<u8>)> {
+    let dash = [b"--".as_slice(), boundary].concat();
+    let Some(mut at) = start(body, &dash) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    loop {
+        let after = at + dash.len();
+        match body.get(after..) {
+            Some(rest) if rest.starts_with(b"--") => break,
+            Some(rest) if rest.starts_with(b"\r\n") => {}
+            _ => break,
+        }
+        let Some((headers, from)) = headers_at(body, after + 2) else {
+            break;
+        };
+        let Some(to) = end_of(body, from, &dash) else {
+            break;
+        };
+        if let Some((named, filename)) = disposition(&headers)
+            && named == name
+            && !filename.is_empty()
+        {
+            out.push((filename.to_owned(), body[from..to].to_vec()));
+        }
+        at = to + 2;
+    }
+    out
+}
+
 /// The boundary a `Content-Type` declares, when it declares a multipart body.
 ///
 /// The media type is compared without its case and the parameter is looked for

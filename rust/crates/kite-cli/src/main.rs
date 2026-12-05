@@ -45,6 +45,8 @@ mod meta;
 mod new;
 
 mod init;
+// Importing content from Hexo sites (CLI) or uploaded Markdown/ZIP archives (API).
+mod import;
 // `kite doctor`: what the project's own files say is wrong with it.
 mod doctor;
 // The site as a deployment would get it, in a zip: the one answer that hands the
@@ -205,6 +207,12 @@ enum Cmd {
 
     /// Find themes and plugins in the index, and keep them up to date
     Apps(appscmd::Apps),
+
+    /// Import content from another platform into a Kite site
+    Import {
+        #[command(subcommand)]
+        cmd: import::ImportCmd,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -279,5 +287,6 @@ fn main() -> std::process::ExitCode {
         Cmd::Help(cmd) => helpcmd::run(cmd, cli.json),
         Cmd::Completion(cmd) => completioncmd::run(cmd, cli.json),
         Cmd::Apps(cmd) => appscmd::run(cmd, cli.json),
+        Cmd::Import { cmd } => import::run(cmd, cli.json),
     }
 }

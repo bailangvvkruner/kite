@@ -58,6 +58,7 @@ pub(crate) const ROUTES: &[(&str, &str)] = &[
     ("PUT", "/github"),
     ("DELETE", "/github"),
     ("POST", "/export"),
+    ("POST", "/import"),
     ("GET", "/settings"),
     ("PUT", "/settings"),
     ("GET", "/contents"),
@@ -568,6 +569,9 @@ async fn answer(
     // linking here.
     if method == Method::POST && path == "/export" {
         return crate::export::post(&state).await;
+    }
+    if method == Method::POST && path == "/import" {
+        return crate::import::post(&state, headers, query, body).await;
     }
 
     // A term renamed or removed reaches every item carrying it, so both are

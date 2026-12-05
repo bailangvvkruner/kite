@@ -106,6 +106,58 @@ pub fn unpack(
     Ok(files)
 }
 
+/// Unpacks any zip archive without requiring a specific manifest file, keeping
+/// all path-traversal, symlink, macOS-junk, file-count and total-size guards.
+///
+/// Used by `POST /api/v1/import` for uploaded bundles of Markdown posts and
+/// images.
+pub fn unpack_any(
+    data: &[u8],
+    max_size: u64,
+    max_files: usize,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let entries = match entries_of(data) {
+        Some(entries) => entries,
+        None => return Err("the file is not a zip archive".to_owned()),
+    };
+
+    let mut files = BTreeMap::new();
+    let mut total = 0u64;
+    for entry in &entries {
+        let name = archived(&entry.name);
+        if name.is_empty() || name.ends_with('/') {
+            continue;
+        }
+        if !valid_path(&name) {
+            return Err(format!("the archive holds an unsafe path: {}", entry.name));
+        }
+        if !entry.plain_file() {
+            return Err(format!(
+                "the archive holds something other than a plain file: {}",
+                entry.name
+            ));
+        }
+        if files.len() == max_files {
+            return Err(format!("the archive may hold at most {max_files} files"));
+        }
+        let bytes = entry
+            .read(data)
+            .map_err(|err| format!("the archive cannot be read: {err}"))?;
+        total += bytes.len() as u64;
+        if total > max_size {
+            return Err(format!(
+                "the archive may take at most {} MB unpacked",
+                max_size >> 20
+            ));
+        }
+        files.insert(name, bytes);
+    }
+    if files.is_empty() {
+        return Err("the archive is empty".to_owned());
+    }
+    Ok(files)
+}
+
 /// Whether a slash-separated path is something a computer adds to a folder on
 /// its own, which an archive leaves out of a package.
 pub fn ignored(name: &str) -> bool {
