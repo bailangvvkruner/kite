@@ -7163,3 +7163,53 @@ chromium.launch() -> newPage() -> setContent() -> textContent() 读回来
 - **两次同形状的失败，第三次要换的是问题，不是参数。** 我先换了参数（`--disable-gpu`），
   又换了观测（preflight），但观测问的还是同一个错问题。
 
+### 补二：仪器和被测对象一起死了
+
+`b1eaba5` 换成真启动之后，arm64 上**1.4 秒就红了**。红得对，但红的原因不是它测出的结论：
+
+```
+the node this runs on
+  kernel:         5.4.241-24.0017.44.3 arm64
+  cpus:           4
+  memory:         8192 MiB
+  mmap_rnd_bits: (not present)
+  seccomp:        2
+can it open a page, under each flag set?
+  gpu in the browser's own process   .../coreBundle.js:838
+Error: Assertion error
+    at _CRSession._onMessage (coreBundle.js:35014:11)
+```
+
+第一个候选刚启动，浏览器的崩溃通过 Playwright 的协议处理器**异步**回来了，
+处理器 assert，那个 assert 从 `try`/`catch` 外面把整个 Node 进程带走了。
+七组候选我只问到第一组。
+
+**一个会跟着被测对象一起死的检查器，比没有检查器更危险**——
+它至少还会输出一个看起来像结论的东西。
+
+修法不聪明但正确：每组候选放进**子进程**。子进程死了只是一个候选失败，
+父进程继续问下一组；子进程的输出里没有那行 JSON，就把它的遗言
+（`Received signal` / `Assertion` / `error_code`）当答案。
+
+### 顺带排掉了一个我本来要动手改的假设
+
+这两行是这一轮真正的收获，比修 preflight 重要：
+
+```
+mmap_rnd_bits: (not present)
+mmap_rnd_compat_bits: (not present)
+```
+
+S97 我一度想写 `sysctl vm.mmap_rnd_bits=28` 去降 ASLR 熵，
+理由是"Chromium 在 vm.mmap_rnd_bits=32 上会崩"。这台 arm64 节点**根本没有这个旋钮**。
+假设不是被我论证掉的，是被节点的输出否掉的——这才是我上一轮就该做的事情。
+
+同样被排掉的还有配额和沙箱：4 cpus / 8192 MiB / `seccomp: 2`，和 amd64 节点一模一样。
+
+### 教训
+
+- **测"某物能不能起来"的工具，必须活到把"不能"写完。** 同一个进程里，
+  被测对象崩溃会把仪器一起带走，而仪器死亡的样子和"测出结论"长得一样。
+- **能被节点的输出否掉的假设，不要用推理否掉。** 我上一轮关于 ASLR 的推理
+  听起来很专业，而这台机器连那个 sysctl 都没有。读一行 `/proc` 比写一段论证便宜。
+

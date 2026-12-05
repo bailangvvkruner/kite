@@ -8398,3 +8398,44 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     **没验的**：新版 JS 的语法和真实启动——本机没有 node、没有 Docker。
     这个风险由构建自己承担：如果它语法错，`RUN node ./browsers-preflight.mjs` 立刻红，
     而且报的是语法错而不是测试失败，两者在日志里分得很开。
+
+
+257. **测量仪器不能跟着被测对象一起死（S98c）**：
+    `b1eaba5`（`cnb-4lv-1k92h2nov`）的 preflight 换成真启动之后，arm64 上**1.4 秒就红了**：
+    ```
+    #38 0.912 the node this runs on
+    #38 0.913   kernel:         5.4.241-24.0017.44.3 arm64
+    #38 0.933   cpus:           4
+    #38 0.934   memory:         8192 MiB
+    #38 0.934   mmap_rnd_bits: (not present)
+    #38 0.934   mmap_rnd_compat_bits: (not present)
+    #38 0.935   unprivileged_userns_clone: (not present)
+    #38 0.935   seccomp:        2
+    #38 0.936 can it open a page, under each flag set?
+    #38 0.936   gpu in the browser's own process   .../coreBundle.js:838
+    #38 1.448 Error: Assertion error
+    #38 1.448     at assert (coreBundle.js:838:11)
+    #38 1.448     at _CRSession._onMessage (coreBundle.js:35014:11)
+    #38 ERROR: process "/bin/sh -c node ./browsers-preflight.mjs" did not complete successfully: exit code: 1
+    ```
+    **它红得对，但原因是它自己死了**：第一个候选一启动，浏览器的崩溃通过 Playwright 的
+    协议处理器**异步**回来，处理器 assert，那个 assert 从 `try`/`catch` 外面把整个 Node
+    进程带走。于是我只得到一组的答案，剩下六组根本没被问。
+
+    **这条比那个 bug 更值得记**：测量仪器和被测对象在同一个进程里，
+    被测对象把仪器一起带走的时候，你会得到一条看起来像结论的报错。
+    修法是把每个候选放进**子进程**（`spawnSync(process.execPath, [self, "--try", i])`）：
+    子进程死了只是一个候选失败，父进程继续问下一组。父进程是从子进程的
+    stdout 里 parse 那一行 JSON；parse 不出来，就把子进程自己的话（`Received signal` /
+    `Assertion` / `error_code`）当答案。
+
+    **顺带得到两个此前不知道的事实**：
+    - 这台 arm64 节点的内核是 `5.4.241-24.0017.44.3 arm64`，**`mmap_rnd_bits` 不存在**
+      （读不到会打 `(not present)`）。所以我此前怀疑的“ASLR 熵太高”在这台机器上
+      **连那个旋钮都没有**——这个假设被排除了，不是被我否定，是被节点的输出否定。
+    - 4 cpus / 8192 MiB，和 amd64 节点一致；`seccomp: 2` 也一致。
+      所以差异不在配额，也不在 seccomp。
+
+    **教训**：一个会跟着被测对象一起崩的检查器，比不合格的检查器更危险——
+    它至少还会给出一个看起来像答案的东西。测“某物能不能起来”的工具，
+    本身必须活到把“不能”写完。
