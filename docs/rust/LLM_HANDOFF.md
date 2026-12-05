@@ -7083,7 +7083,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D385 | 2026-12-05 | 容器里不要 GPU：`launchOptions.args = ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"]`；**但它不是解药**——参数确实到达了子进程（stage 日志里 argv 末尾可见），浏览器仍然启动即崩。真正的诊断手段是 D386 | arm64 节点上 Chromium **启动即 SIGSEGV**（`Received signal 11 SEGV_MAPERR 000000000000`，一轮 9 次），21 条测试**全部**在 `browserType.launch` 失败，无一落在断言上。同一次运行里 `kite serve` 完全正常（`indexed 32 file(s)`、`serving`、`rebuilt 46 file(s)`）——坏的是浏览器，不是产品。amd64 节点同一提交是绿的，所以这条只在该架构显形：**双架构不是把同一份代码跑两遍，是两个内核/平台告诉你不同的话** |
 | D386 | 2026-12-05 | e2e 阶段先跑 `docker/browsers-preflight.mjs`：**用真实启动**逐个试候选参数组（开页面 + 读回文字），把第一个能用的写进 `/tmp/kite-browser-args.json` 给 `playwright.config.ts` 读；全都不行就在这里停，并打印内核/CPU/内存/`mmap_rnd_bits` 和每组的原话 | 第一版 preflight 问的是 `--version`，**它在跑不起来的那台节点上通过了**——打印版本从不创建 GPU 进程，所以它问的不是套件要问的问题（#266 的现场）。套件照样 `21 failed`。第二版改成“能不能开一个页面”，把“能不能用”从推理变成测量：**能被问住的问题才是真问题**，而一个永远回答“OK”的检查器比没有检查器更糟 |
 | D387 | 2026-12-05 | arm64 的浏览器要 `--no-zygote --in-process-gpu --disable-gpu`；写在 `docker/browsers-preflight.mjs` 的候选表里，由它在本节点实测选出，`playwright.config.ts` 从 `/tmp/kite-browser-args.json` 读 | **根因是 zygote 派生 GPU 子进程失败**（`GPU process launch failed: error_code=1002`）。前两组候选：`--in-process-gpu` 单独用仍然 FAILED（Playwright 协议层 assert 把进程带走），`--no-zygote --in-process-gpu --disable-gpu` 0.8 秒开出页面。去掉的是**两次 fork**，不是 GPU 本身。D385 的 `--disable-gpu` 单用无效，因为它关的是“用”，而失败发生在“派生” |
-| D388 | 2026-12-05 | 保留 `retries: 1`，并规定 `N passed` 必须连同 **`flaky` 行一起读** | `a91ed05` 的 arm64 读数是 `20 passed` + **`1 flaky`**（`editor.spec.ts:198`，`page.goto` 后 10 秒没找到 `[tides](<tide table.pdf>)` 渲染出的链接，重试通过）。退出码 0。三次 amd64 读数（`6ffb750`/`b1eaba5`/`c63c3cf`）都是干净的 `21 passed`。**一个被重试吞掉的间歇性失败仍然是一次失败**——把它读成“21 全绿”就是我刚犯过的那个错。暂时不改 `failOnFlakyTests`：那会让流水线随机红，而在还不知道原因时红，只是把同一个问题换成另一种噪音。先记下来，复发时按 S98 的办法处理：建仪器，不猜 |
+| D388 | 2026-12-05 | e2e 步骤**无论成败都打印** `test-results/**/error-context.md`，退出码先存进 `code` 再用 `test "$code" -eq 0` 判；**保留 `retries: 1`** | arm64 上重试吞掉的失败是会**累积**的：`c63c3cf` 干净 `21 passed`，`a91ed05` 是 `20 passed + 1 flaky`，`abc8fe1` 是 **`19 passed + 2 flaky`**（`editor.spec.ts:198`、`list.spec.ts:26`、`watching.spec.ts:106` 轮流中招）。退出码全是 0。**`--reporter=line` 只留断言和栈，不留下“当时页面长什么样”**，而那个快照 Playwright 本来就写了（`error-context.md`），只是构建结束容器就没了。所以让产出它的那一步自己打印。**`flaky` 不是“通过了一次”，是“失败了一次并且没被追究”** |
 ---
 
 ## 7. 未决问题
@@ -8530,3 +8530,68 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     **暂时不改成 `failOnFlakyTests`**：会让流水线随机红，而在还不知道原因时红，
     只是把同一个问题换成另一种噪音。但这是**记账**，不是遗忘——复发时按 S98 的办法，
     建仪器（把错误快照 `error-context.md` 取回来），不猜参数。
+
+
+260. **重试吞掉的失败会累积（S98f）——三次 arm64 读数排在一起才看得见**：
+    单看每一轮都是 `Finished, code: 0`。三次排在一起：
+    ```
+    c63c3cf   arm64   21 passed                    <- 说“修好了”的那一轮
+    a91ed05   arm64   20 passed + 1 flaky
+    abc8fe1   arm64   19 passed + 2 flaky          <- 本轮
+    ```
+    **每轮都绿，数字每轮都更差。** 三条不同的测试轮流中招：
+    ```
+    editor.spec.ts:198   getByRole('link', { name: 'tides' })     element(s) not found
+    list.spec.ts:26      expect(page.getByText("32 items"))      element(s) not found
+    watching.spec.ts:106 删除后的列表                             element(s) not found
+    ```
+    形状完全一致：**页面在 10 秒内没渲染出预期内容**。重试一次就过。
+
+    这不是三个 bug，是**一台机器上的一个现象**。同一时段 amd64 三次都是干净的
+    `21 passed`。arm64 那台明显更慢（14m5s vs 10m44s，`Finished release` 5m57s vs 3m49s）。
+
+    **为什么之前看不见**：`--reporter=line` 会打印断言和栈，但“页面当时长什么样”
+    在 `test-results/**/error-context.md` 里。Playwright 一直在写这个文件，
+    而构建一结束容器就没了。**我三次都在猜一个已经写在磁盘上、
+    却在读之前被丢掉的文件。**
+
+    所以 D388 的改法不是调参数，是**让产出它的那一步自己打印**：
+    ```sh
+    code=0; \
+    KITE_WATCH_LOG=1 pnpm exec playwright test --reporter=line --workers=1 || code=$?; \
+    snapshots="$(find test-results -name error-context.md 2>/dev/null | wc -l)"; \
+    echo "the suite left $snapshots page snapshot(s) under test-results (exit $code)"; \
+    find test-results -name error-context.md 2>/dev/null | sort | \
+      while read -r file; do echo "----- $file"; cat "$file"; echo; done; \
+    test "$code" -eq 0; \
+    echo "the browser suite passed against $KITE_BIN"
+    ```
+    三个细节都是必需的：
+    - `code=0 ... || code=$?` 先把退出码接住，否则后面的 `cat` 会决定这一步的成败
+      ——**这正是“红变绿”的标准写法**，只是这次它是被故意写成安全的
+    - **成功时也打印**：flaky 的第一次失败只在成功那一轮留下现场，失败那轮反而
+      因为 `--reporter=line` 不列全部名字更难读
+    - `test "$code" -eq 0` 放在最后，`echo "...passed"` 之前：说“通过了”的那一句
+      只能在真的通过之后执行
+
+    **本地验证**（`.git/e2e-step-test.sh`，`sh` 真跑三种情况）：
+    ```
+    failed: 1 page snapshot(s) under test-results (exit 3)   -> 步骤 exit 1，没有打印“passed”
+    passed: 1 page snapshot(s) under test-results (exit 0)   -> 打印了 flaky 那次的现场
+    passed: 0 page snapshot(s) under test-results (exit 0)   -> 没有 test-results 也不报错
+    ```
+    第一条是关键：**失败没有被后面的打印步骤洗成成功**。
+
+    **顺带修了检查器自己的一个错**：新加的 `while read -r file` 被
+    `docker/dockerfile-check.py` 判成“读了没有声明的构建参数”，exit 1。
+    那是它不认识 shell 的循环变量和 `$REPLY`。**检查器对正确输入报错，
+    和漏报一样有害**——它会教人加一个毫无意义的 `ARG`，或者干脆不看它的输出。
+    修完之后按 #265 双向验了五个样本：
+    ```
+    $KITE_NOPE（真未声明）      want=True  got=True
+    $REMOVED_ARG（真未声明）     want=True  got=True
+    while read -r; $REPLY      want=False got=False
+    while read -r file; $file  want=False got=False
+    code=0; $code              want=False got=False
+    ```
+    **放宽必须同时在两个方向上有样本**，否则“修检查器”就是“把检查器关掉”。

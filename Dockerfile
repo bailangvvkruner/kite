@@ -513,10 +513,33 @@ RUN node ./browsers-preflight.mjs
 # the one that is missing is the answer. It costs two relaxed loads per event on
 # a server that is not being asked, and it is set here rather than in the code
 # because a production server should not narrate.
+# A run leaves Playwright's own record of what the page looked like when a wait
+# gave up: test-results/.../error-context.md. `--reporter=line` prints an
+# assertion and a stack, which says a locator was not found and nothing about
+# what was there instead. The build log truncates at 100 KB and eats the
+# beginning, so these have to be printed by the step that produced them -- once
+# the build is over the container is gone.
+#
+# Printed on success too, because a test that failed and passed on retry leaves
+# its first attempt's snapshot behind, and that is the only description of an
+# intermittent failure anyone will get. The exit code is the suite's own, kept
+# in `code` before anything else runs, so the printing can never turn a red run
+# green.
 RUN set -eu; \
     test -x "$KITE_BIN"; \
-    KITE_WATCH_LOG=1 pnpm exec playwright test --reporter=line --workers=1; \
+    code=0; \
+    KITE_WATCH_LOG=1 pnpm exec playwright test --reporter=line --workers=1 || code=$?; \
+    snapshots="$(find test-results -name error-context.md 2>/dev/null | wc -l)"; \
+    echo "the suite left $snapshots page snapshot(s) under test-results (exit $code)"; \
+    find test-results -name error-context.md 2>/dev/null | sort | \
+      while read -r file; do \
+        echo "----- $file"; \
+        cat "$file"; \
+        echo; \
+      done; \
+    test "$code" -eq 0; \
     echo "the browser suite passed against $KITE_BIN"
+
 
 # The runtime image.
 #

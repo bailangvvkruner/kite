@@ -166,6 +166,20 @@ for number, body in instructions:
     # A RUN assigns shell variables of its own with `name=` or `name=$(...)`.
     for match in re.finditer(r"(?:^|[\s;(])([A-Za-z_][A-Za-z0-9_]*)=", body):
         stage.shell.add(match.group(1))
+    # ...or binds one as a loop variable, with `while read -r name`.
+    #
+    # Left out of this set, `find ... | while read -r file; do cat "$file"; done`
+    # reads as a build argument that was never declared, and the checker rejects
+    # a layer that is correct. A checker that is wrong about correct input is
+    # worse than no checker: it teaches the reader to add an ARG that means
+    # nothing, or to stop reading its output.
+    for match in re.finditer(
+            r"\bread\b(?:\s+-[A-Za-z]+)*\s+([A-Za-z_][A-Za-z0-9_]*)", body):
+        stage.shell.add(match.group(1))
+    # `read` with no name stores the line in REPLY, so a `read` without a name
+    # is still a declaration of one variable.
+    for match in re.finditer(r"\bread\b(?:\s+-[A-Za-z]+)*\s*(?:;|\||$)", body):
+        stage.shell.add("REPLY")
 
 # --- every variable a stage reads -----------------------------------------
 BUILTIN = {

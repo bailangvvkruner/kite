@@ -7314,3 +7314,69 @@ Timeout: 10000ms | Error: element(s) not found
 只是把同一个问题换成另一种噪音。但这是记账，不是遗忘：复发时按 S98 的办法，
 把 `error-context.md` 取回来，建仪器，不猜参数。
 
+### 补五：重试吞掉的失败会累积
+
+单看每一轮，都是 `Finished, code: 0`。三次排在一起：
+
+```
+c63c3cf   arm64   21 passed                    <- 我说"修好了"的那一轮
+a91ed05   arm64   20 passed + 1 flaky
+abc8fe1   arm64   19 passed + 2 flaky          <- 这一轮
+```
+
+**每轮都绿，数字每轮都更差。** 三条不同的测试轮流中招，形状完全一致：
+**页面在 10 秒内没渲染出预期内容**，重试一次就过。
+`editor.spec.ts:198` 少一个链接，`list.spec.ts:26` 少 `32 items`，`watching.spec.ts:106` 删除后列表没更新。
+
+同一时段 amd64 三次都是干净的 `21 passed`。arm64 那台明显更慢（14m5s vs 10m44s）。
+所以这不是三个 bug，是**一台机器上的一个现象**。
+
+### 最难受的地方
+
+`--reporter=line` 打印断言和栈，但"页面当时长什么样"在
+`test-results/**/error-context.md` 里。Playwright **一直在写这个文件**。
+
+我三轮都在猜一个已经写在磁盘上、却在读之前被销毁的文件——构建一结束容器就没了。
+
+这不是"信息不足"，是"我把仪器关掉了然后抱怨看不见"。
+
+### 改法
+
+不是调参数，是让产出它的那一步自己打印。三个细节都是必需的：
+
+```sh
+code=0; \
+KITE_WATCH_LOG=1 pnpm exec playwright test --reporter=line --workers=1 || code=$?; \
+snapshots="$(find test-results -name error-context.md 2>/dev/null | wc -l)"; \
+echo "the suite left $snapshots page snapshot(s) under test-results (exit $code)"; \
+find test-results -name error-context.md 2>/dev/null | sort | \
+  while read -r file; do echo "----- $file"; cat "$file"; echo; done; \
+test "$code" -eq 0; \
+echo "the browser suite passed against $KITE_BIN"
+```
+
+- `code=0 ... || code=$?`：先把退出码接住，否则后面的 `cat` 会决定这一步的成败。
+  **这正是"红变绿"的标准写法**，只是这次故意写成安全的。
+- **成功时也打印**：flaky 的第一次失败只在成功那一轮留下现场。
+- `test "$code" -eq 0` 放在 `echo "passed"` 之前：说"通过了"的那句只能在真通过之后执行。
+
+本地用 `sh` 真跑了三种情况（失败 / 成功带现场 / 没有 test-results），
+第一条是关键——**失败没有被后面的打印步骤洗成成功**。
+
+### 顺带：检查器对正确输入报错，和漏报一样有害
+
+新加的 `while read -r file` 被判成"读了没有声明的构建参数"，exit 1。
+它不认识 shell 的循环变量和 `$REPLY`。
+
+我差点就加一个 `ARG file` 让它闭嘴。那会让检查器以后再说什么都不可信。
+
+修完后双向验了五个样本：两个真问题仍然报错，三种合法写法不再误报。
+**放宽必须同时在两个方向上有样本**，否则"修检查器"就是"把检查器关掉"。
+
+### 还没验证的
+
+新的打印步骤会第一次把 `error-context.md` 的内容带回来。到那时才知道
+arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表数据没到"。
+**这一轮我没有修那个现象，我修的是"看不见那个现象"。** 这个区别要写在前面，
+因为下一轮如果绿了，也不该记成"修好了"——那只是重试没有中招。
+
