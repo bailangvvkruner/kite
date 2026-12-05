@@ -7438,3 +7438,13 @@ arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表
 ### 3. 踩坑与守门员
 - `openapi::tests::every_route_the_table_declares_is_described` 立刻拦住了未写入 `assets/openapi.json` 的新路由 `POST /import`——补齐 `importContent` 及其 schema 后单测全绿。
 - 所有改动经 `rustfmt --edition 2024`、`cargo clippy --all-targets -- -D warnings`（0 警告）、`cargo test --offline --locked --workspace`、`pnpm --dir web lint/build`、`dockerfile-check.py` / `cnb-check.py` 全量通过。
+
+---
+
+## S101（2026-12-05）：编译镜像迁回 Alpine（静态 musl），运行镜像迁回 `busybox:musl`
+
+### 为什么当年 D370 迁去 Debian，而现在可以两者兼得
+- D370 当初放弃 Alpine 的唯一原因是旧 `Dockerfile` 把 `e2e` 建在 `FROM build AS e2e` 之上，而 Chromium 需要 glibc；
+- 改成 **`build` 基于 `alpine:3.21`**（产出 rustup 默认 `+crt-static` 的纯静态 musl 二进制，用 `readelf -l` 强制断言无 `PT_INTERP`）+ **`e2e` 基于 `node`（Debian）并 `COPY --from=build /out/kite`** 后，Chromium 继续原生跑在 glibc 上，却测试着与最终镜像逐字节相同的 musl 静态二进制。
+- 最终运行镜像基于 **`busybox:musl`**，通过 `tar` + `ldd` 直接从 Alpine `build` 阶段收集 `git`（含 `git-remote-https` 完整 HTTPS 推送能力，免去从 GitHub 拉源码编译 git 且不再丢 `NO_CURL`），并在镜像构建期现场执行 `kite version`、`git --version`、`git init` 与 `git-remote-https` 链接检查。
+- 同步将 `HEALTHCHECK` 与 `.cnb.yml` 冒烟测试从 `curl` 切为 BusyBox 内置 `wget`，并在 `.cnb.yml` 与 `docker/cnb-check.py` 加入 `ALPINE_MIRROR`。

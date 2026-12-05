@@ -39,6 +39,7 @@
 # they justify.
 
 # The mirrors, named once and referenced by every entry.
+ALPINE_MIRROR: &alpineMirror "https://mirrors.cloud.tencent.com/alpine"
 DEBIAN_MIRROR: &debianMirror "https://mirrors.cloud.tencent.com/debian"
 NODE_MIRROR: &nodeMirror "https://mirrors.cloud.tencent.com/nodejs-release"
 NPM_REGISTRY: &npmRegistry "https://registry.npmmirror.com"
@@ -67,6 +68,7 @@ JOB_TIMEOUT: &jobTimeout "4h"
           enabled: true
   env:
     BUILDKIT_PROGRESS: plain
+    ALPINE_MIRROR: *alpineMirror
     DEBIAN_MIRROR: *debianMirror
     NODE_MIRROR: *nodeMirror
     NPM_REGISTRY: *npmRegistry
@@ -163,6 +165,7 @@ JOB_TIMEOUT: &jobTimeout "4h"
           --build-arg VERSION=$VERSION
           --build-arg COMMIT=$COMMIT
           --build-arg DATE=$DATE
+          --build-arg ALPINE_MIRROR=$ALPINE_MIRROR
           --build-arg DEBIAN_MIRROR=$DEBIAN_MIRROR
           --build-arg NODE_MIRROR=$NODE_MIRROR
           --build-arg NPM_REGISTRY=$NPM_REGISTRY
@@ -207,6 +210,7 @@ JOB_TIMEOUT: &jobTimeout "4h"
           --load \
           -t "$IMAGE" .
         echo "built $IMAGE at $(date -u +%H:%M:%S)"
+        docker image inspect "$IMAGE" --format 'image size: {{.Size}} bytes'
 
         # The image is asked what it is before it is published, and asked for the
         # two things that make it a deployment rather than a compile: the version
@@ -224,7 +228,7 @@ JOB_TIMEOUT: &jobTimeout "4h"
         # `--addr 127.0.0.1 --port 1717` rather than `--addr 127.0.0.1:1717`: both
         # are read, but this one cannot be misread, and the entrypoint uses it.
         # `--watch=false` because a test of "does it answer" should not also start
-        # a file watcher.
+        # a file watcher. Uses busybox's `wget` since busybox:musl ships no curl.
         docker run --rm --entrypoint sh "$IMAGE" -eu -c '
           kite init --yes --workflow=false /tmp/site >/dev/null
           cd /tmp/site
@@ -233,12 +237,12 @@ JOB_TIMEOUT: &jobTimeout "4h"
           trap "kill $server" EXIT
           i=0
           while [ $i -lt 60 ]; do
-            if curl -fsS -o /dev/null http://127.0.0.1:1717/api/v1/site 2>/dev/null; then break; fi
+            if wget -q -O /dev/null http://127.0.0.1:1717/api/v1/site 2>/dev/null; then break; fi
             i=$((i + 1))
             sleep 1
           done
-          curl -fsS http://127.0.0.1:1717/api/v1/site | grep -q "\"store\":\"file\""
-          curl -fsS http://127.0.0.1:1717/admin/ | grep -q "<div id=\"root\">"
+          wget -q -O - http://127.0.0.1:1717/api/v1/site | grep -q "\"store\":\"file\""
+          wget -q -O - http://127.0.0.1:1717/admin/ | grep -q "<div id=\"root\">"
           echo "the studio is embedded and answers"
         '
 
@@ -358,6 +362,7 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: *alpineMirror
         DEBIAN_MIRROR: *debianMirror
         NODE_MIRROR: *nodeMirror
         NPM_REGISTRY: *npmRegistry
@@ -373,6 +378,7 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: *alpineMirror
         DEBIAN_MIRROR: *debianMirror
         NODE_MIRROR: *nodeMirror
         NPM_REGISTRY: *npmRegistry
@@ -406,6 +412,7 @@ $:
               enabled: true
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: *alpineMirror
         DEBIAN_MIRROR: *debianMirror
         NODE_MIRROR: *nodeMirror
         NPM_REGISTRY: *npmRegistry
@@ -433,6 +440,7 @@ $:
               enabled: true
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: *alpineMirror
         DEBIAN_MIRROR: *debianMirror
         NODE_MIRROR: *nodeMirror
         NPM_REGISTRY: *npmRegistry
@@ -453,6 +461,7 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: *alpineMirror
         DEBIAN_MIRROR: *debianMirror
         NODE_MIRROR: *nodeMirror
         NPM_REGISTRY: *npmRegistry
@@ -468,6 +477,7 @@ $:
         cpus: 4
       env:
         BUILDKIT_PROGRESS: plain
+        ALPINE_MIRROR: *alpineMirror
         DEBIAN_MIRROR: *debianMirror
         NODE_MIRROR: *nodeMirror
         NPM_REGISTRY: *npmRegistry

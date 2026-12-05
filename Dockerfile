@@ -7,40 +7,28 @@
 #
 # Stages, and what uses them:
 #
-#   admin   the studio, built from web/ (Node)          plain `docker build .`
-#   build   the server, compiled for this platform      plain `docker build .`
-#   e2e     the same server, driven in a browser        `--target e2e`
-#   (last)  the image that ships
+#   admin   the studio, built from web/ (Node)              plain `docker build .`
+#   build   the server, compiled on Alpine (static musl)    plain `docker build .`
+#   e2e     the same static binary, driven in Chromium      `--target e2e`
+#   (last)  the minimal runtime image (`busybox:musl`)
 #
-# Build and runtime are both debian:bookworm-slim. The binary is linked against
-# the same glibc it runs on -- there is no second toolchain between compiling
-# and running, and nothing is emulated.
+# Build is alpine:3.21 (musl) and runtime is busybox:musl. rustup's musl
+# toolchain links `kite` statically (`+crt-static`, verified by `readelf` below),
+# so the exact same binary runs inside both the `busybox:musl` runtime image and
+# the Debian `e2e` stage (where Chromium still runs natively on glibc with no
+# `gcompat` translation layer).
 #
-# WHY DEBIAN AND NOT ALPINE (D370). The browser suite in web/e2e runs inside this
-# image. Running it outside would need a Rust toolchain, Node, pnpm and a
-# Chromium download on the build node -- four more things to install, each with
-# its own mirror question -- and it would then test a binary the image does not
-# contain. Chromium for Linux is built against glibc; running it on Alpine means
-# `gcompat` plus the whole glibc dependency set, a translation layer underneath
-# the thing being tested, which is exactly what a test must not have. Debian
-# brings glibc, apt's Chromium dependencies and a Rust toolchain from one
-# distribution.
-#
-# The runtime stage carries what the binary needs and nothing else: git, because
-# `kite` shells out to it in three places that matter in a container (`build`
-# records the head, `init` makes the first commit, `publish` commits content);
-# curl, for the healthcheck; tzdata, because dates are rendered in a zone; and
-# certificates, so `publish` can push over https. Everything else kite runs is
-# the kernel, plus `xdg-open` only when `serve --open` is asked for, which a
-# container never does. None of the browser's libraries are here: the suite runs
-# in the `e2e` stage, whose output does not reach this one, so a server asked
-# only to serve does not carry them.
+# The runtime stage carries only what the binary needs: git (copied from Alpine
+# together with its musl shared libraries so `publish` over HTTPS works without
+# compiling git from source), tzdata, and ca-certificates. `busybox:musl`
+# provides /bin/sh and wget (for the healthcheck).
 #
 # Every version below is pinned for the reason it is pinned everywhere else in
 # this repository: the same commit should produce the same image next year.
-# DEBIAN_VERSION is a release and not `latest`; NODE_VERSION must match
-# web/.nvmrc, which is 22.19.0.
+# NODE_VERSION must match web/.nvmrc, which is 22.19.0.
 
+ARG ALPINE_VERSION=3.21
+ARG BUSYBOX_VERSION=musl
 ARG DEBIAN_VERSION=bookworm-slim
 ARG NODE_VERSION=22.19.0
 ARG PNPM_VERSION=10.11.1
@@ -61,13 +49,14 @@ ARG RUST_VERSION=1.100.1
 #   * one package install spent 977 seconds and was then killed for printing
 #     nothing for ten minutes, on a native node with no emulation;
 #   * a `.crate` from `static.crates.io` arrived at 65 KB/s while the same crate
-#     from `rsproxy.cn` arrived at 2.2 MB/s, and this tree has 451 of them;
+#     from `rsproxy.cn` arrived at 2.2 MB/s;
 #   * Chromium from `cdn.playwright.dev` arrives at 37 KB/s -- ninety minutes for
 #     the 196 MB Linux build -- and the mirror of that CDN has no arm64 browser.
 #
 # Mirrors are build settings, not properties of the product: nothing about the
 # resulting image depends on them, and an empty value means "the official host",
 # so the recipe still works from outside the mainland.
+ARG ALPINE_MIRROR=https://mirrors.cloud.tencent.com/alpine
 ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
 ARG NODE_MIRROR=https://mirrors.cloud.tencent.com/nodejs-release
 ARG NPM_REGISTRY=https://registry.npmmirror.com
@@ -196,9 +185,9 @@ RUN pnpm build
 # architecture (D356), where this stage needs no emulation at all -- and keeping
 # it unpinned is what makes that work, because the compiler that runs is the one
 # native to the node rather than the one native to some other machine.
-FROM node AS build
+FROM alpine:${ALPINE_VERSION} AS build
 ARG TARGETPLATFORM
-ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+ARG ALPINE_MIRROR=https://mirrors.cloud.tencent.com/alpine
 ARG RUST_VERSION=1.100.1
 ARG RUSTUP_DIST_SERVER=https://rsproxy.cn
 ARG CRATES_MIRROR=https://rsproxy.cn/index
@@ -206,48 +195,24 @@ ARG CRATES_MIRROR=https://rsproxy.cn/index
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
-    DEBIAN_FRONTEND=noninteractive \
     RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER}
 
-# Point apt at a mirror that answers, then fetch the index. The `-security` suite
-# is on the same host with the suite name inserted before it, which is how the
-# distribution's own sources.list spells it; every line is derived from
-# DEBIAN_MIRROR, so an empty value leaves the distribution's own host in place.
-#
-# `apt-get update` is not silenced. A step that fails silently is what turned a
-# missing mirror into "no such package: build-essential" with no line saying why.
+# Point apk at a mirror that answers, then install the minimal C toolchain for
+# bundled SQLite (`libsqlite3-sys`), `zstd-sys` and `ring`, plus `git`,
+# `ca-certificates` and `tzdata` (which are also copied into busybox:musl).
 RUN set -eu; \
-    if [ -n "$DEBIAN_MIRROR" ]; then \
-      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
-      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
-        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
-        > /etc/apt/sources.list; \
+    if [ -n "$ALPINE_MIRROR" ]; then \
+      sed -i "s#https\?://[^ ]*/alpine#$ALPINE_MIRROR#g" /etc/apk/repositories; \
     fi; \
-    cat /etc/apt/sources.list; \
-    apt-get update
-
-# build-essential is gcc, make and the glibc headers: exactly what zstd-sys and
-# libsqlite3-sys (rusqlite bundled) need, since both compile C. cmake is for the crates that probe for
-# it. pkg-config, libssl-dev and zlib1g-dev are for the -sys crates that look for
-# headers -- without them a build fails late with a message about a header
-# instead of about a missing package. git is here, and in the runtime stage,
-# because the suite runs in this one: `kite` shells out to git for `init`,
-# `build` and `publish`, and the suite does all three. unzip is for the browser in
-# the `e2e` stage, which inherits this layer rather than installing it again.
-RUN set -eu; \
-    apt-get install -y --no-install-recommends \
-        build-essential \
+    cat /etc/apk/repositories; \
+    apk update; \
+    apk add --no-cache \
+        build-base \
         ca-certificates \
-        cmake \
         curl \
         git \
-        libssl-dev \
-        perl \
-        pkg-config \
-        unzip \
-        xz-utils \
-        zlib1g-dev; \
-    rm -rf /var/lib/apt/lists/*
+        linux-headers \
+        tzdata
 
 # Rust from rustup, pinned to RUST_VERSION, from a mirror of the release channel
 # named by RUSTUP_DIST_SERVER.
@@ -372,30 +337,40 @@ RUN set -eu; \
     cargo build --release --locked -p kite-cli; \
     mkdir -p /out; \
     cp target/release/kite /out/kite; \
-    ls -l /out/kite; \
+    ls -lh /out/kite; \
+    if readelf -l /out/kite | grep -q INTERP; then \
+      echo 'expected a statically linked musl binary, found PT_INTERP' >&2; \
+      readelf -d /out/kite >&2; \
+      exit 1; \
+    fi; \
     if ! grep -qa 'kite-route' /out/kite; then \
       echo 'the binary has no admin embedded -- the studio COPY did not land' >&2; \
       exit 1; \
     fi; \
-    echo 'the admin is embedded'
+    echo 'the admin is embedded in a static musl binary'; \
+    mkdir -p /out/git-root/lib; \
+    git_paths="usr/bin/git usr/libexec/git-core"; \
+    if [ -d /usr/share/git-core ]; then git_paths="$git_paths usr/share/git-core"; fi; \
+    tar -cf - -C / $git_paths | tar -xf - -C /out/git-root; \
+    { ldd /usr/bin/git /usr/libexec/git-core/git-remote-https /usr/libexec/git-core/git-http-fetch 2>/dev/null || true; } \
+      | awk '/=> \//{print $3}' | sort -u \
+      | while read -r lib; do \
+          dir="$(dirname "$lib")"; \
+          mkdir -p "/out/git-root$dir"; \
+          cp -pL "$lib" "/out/git-root$lib"; \
+        done; \
+    cp -pL /lib/ld-musl-*.so.1 /out/git-root/lib/; \
+    cp -a /lib/libc.musl-*.so.1 /out/git-root/lib/ 2>/dev/null || true
 
 # The browser suite, in a target of its own: a test suite is not part of the
 # product, so `docker build .` builds the server and `docker build --target e2e .`
 # builds the server and then drives it in a browser.
 #
-# Everything a browser needs is installed here rather than in `build`, so the
-# shipped image carries none of it.
-#
-# The suite drives `/src/target/release/kite` -- the binary this very image is
-# made from, studio and all -- because KITE_BIN is set. Without it,
-# web/e2e/global-setup.ts would rebuild both, and the suite could pass against a
-# bundle newer or older than the binary under test.
-#
-# `CI=1` is Playwright's own switch for one retry and no `forbidOnly`; the line
-# reporter because a build log is read as text; two workers on a four-core node
-# because playwright.config.ts records what a merely busy machine did to a
-# parallel run.
-FROM build AS e2e
+# Everything a browser needs is installed here on Debian (glibc for Chromium),
+# while `KITE_BIN` is copied from the Alpine `build` stage: because `/out/kite`
+# is a static musl ELF, the browser suite drives the exact same bytes that ship
+# inside `busybox:musl`.
+FROM node AS e2e
 ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
 ARG NODE_VERSION=22.19.0
 ARG PNPM_VERSION=10.11.1
@@ -404,7 +379,7 @@ ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG CFT_MIRROR=https://cdn.npmmirror.com/binaries/chrome-for-testing
 
 ENV CI=1 \
-    KITE_BIN=/src/target/release/kite \
+    KITE_BIN=/usr/local/bin/kite \
     NODE_VERSION=${NODE_VERSION} \
     PNPM_VERSION=${PNPM_VERSION} \
     NODE_MIRROR=${NODE_MIRROR} \
@@ -412,12 +387,12 @@ ENV CI=1 \
     CFT_MIRROR=${CFT_MIRROR} \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
+COPY --from=build /out/kite /usr/local/bin/kite
+
 # The browser's own libraries, from Playwright's own list for a Debian Chromium
 # (playwright-core/lib/coreBundle.js, `nativeDeps` under `debian12-x64`, which
-# arm64 shares) answered by apt rather than by `playwright install --with-deps`,
-# which would run apt for us but expects a package manager the shipped image does
-# not have. It is `libasound2` and not `libasound2t64`: that is the bookworm name,
-# and the t64 rename belongs to trixie.
+# arm64 shares) plus curl/git/unzip/xz-utils needed by node.sh, browsers.sh and
+# `kite init`/`publish` during e2e.
 RUN set -eu; \
     if [ -n "$DEBIAN_MIRROR" ]; then \
       suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
@@ -427,9 +402,12 @@ RUN set -eu; \
     fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
         fonts-liberation \
         fonts-noto-color-emoji \
         fonts-wqy-zenhei \
+        git \
         libasound2 \
         libatk-bridge2.0-0 \
         libatk1.0-0 \
@@ -453,7 +431,9 @@ RUN set -eu; \
         libxext6 \
         libxfixes3 \
         libxkbcommon0 \
-        libxrandr2; \
+        libxrandr2 \
+        unzip \
+        xz-utils; \
     rm -rf /var/lib/apt/lists/*
 
 RUN . /usr/local/lib/kite/node.sh && install_node
@@ -541,49 +521,37 @@ RUN set -eu; \
     echo "the browser suite passed against $KITE_BIN"
 
 
-# The runtime image.
-#
-# Debian installs git from the distribution, which is the whole difference
-# between this stage and the busybox one it replaced: no compiled git, no second
-# copy of it, and the same 1717 uid, so a volume an older container created is
-# still owned by the user that runs now.
-FROM debian:${DEBIAN_VERSION}
-ARG DEBIAN_MIRROR=https://mirrors.cloud.tencent.com/debian
+# The runtime image: busybox:musl + static musl `kite` + Alpine's `git` (with
+# HTTPS support), timezone database and CA certificates.
+FROM busybox:${BUSYBOX_VERSION}
 
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN set -eu; \
-    if [ -n "$DEBIAN_MIRROR" ]; then \
-      suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"; \
-      printf 'deb %s %s main\ndeb %s-security %s-security main\ndeb %s %s-updates main\n' \
-        "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" "$DEBIAN_MIRROR" "$suite" \
-        > /etc/apt/sources.list; \
-    fi; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        git \
-        tzdata; \
-    rm -rf /var/lib/apt/lists/*; \
-    # Printed rather than assumed: `publish` is half a kite without git, and the
-    # line `git --exec-path` prints is the one that says whether a second copy is
-    # there when it should not be.
-    git --version; \
-    git --exec-path
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 COPY --from=build /out/kite /usr/local/bin/kite
+COPY --from=build /out/git-root/ /
+COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY docker/entrypoint.sh /usr/local/bin/kite-entrypoint
 
-# An unprivileged user, made with useradd now that there is a package manager to
-# make it with. 1717 is what every published image has used, so a volume created
-# by an older container is still owned by the user that runs now.
+# busybox:musl has no package manager or useradd, so the 1717 uid/gid used by
+# every published image is written directly into /etc/passwd and /etc/group.
+# Verify kite, git and git-remote-https actually execute inside busybox:musl.
 RUN set -eu; \
-    groupadd --gid 1717 kite; \
-    useradd --uid 1717 --gid 1717 --home-dir /data --shell /bin/sh --create-home kite; \
-    mkdir -p /data; \
+    mkdir -p /data /etc/ssl /tmp; \
+    chmod 1777 /tmp; \
+    ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem; \
+    grep -q '^kite:' /etc/passwd || printf 'kite:x:1717:1717:kite:/data:/bin/sh\n' >> /etc/passwd; \
+    grep -q '^kite:' /etc/group  || printf 'kite:x:1717:\n' >> /etc/group; \
     chown 1717:1717 /data; \
-    chmod +x /usr/local/bin/kite /usr/local/bin/kite-entrypoint
+    chmod +x /usr/local/bin/kite /usr/local/bin/kite-entrypoint /usr/bin/git; \
+    kite version; \
+    git --version; \
+    git --exec-path; \
+    git init /tmp/gcheck >/dev/null; \
+    rm -rf /tmp/gcheck; \
+    set +e; /usr/libexec/git-core/git-remote-https 2>/tmp/grh.err; rc=$?; set -e; \
+    if [ "$rc" -eq 127 ]; then cat /tmp/grh.err >&2; exit 1; fi; \
+    rm -f /tmp/grh.err
 
 WORKDIR /data
 VOLUME /data
@@ -591,11 +559,9 @@ VOLUME /data
 USER 1717:1717
 EXPOSE 1717
 
-# curl, because the image already has it and busybox's wget is gone. It asks for
-# the site, which answers whether or not the studio is mounted and whether this
-# server has been claimed.
+# busybox's own wget, so the healthcheck needs nothing extra installed.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD curl -fsS -o /dev/null http://127.0.0.1:1717/ || exit 1
+    CMD wget -q -O /dev/null http://127.0.0.1:1717/ || exit 1
 
 ENTRYPOINT ["kite-entrypoint"]
 CMD ["serve"]

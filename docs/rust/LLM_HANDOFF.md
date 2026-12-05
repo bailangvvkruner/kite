@@ -8630,3 +8630,9 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
       - `pnpm --dir web lint` & `pnpm --dir web build`：全绿
       - `python docker/dockerfile-check.py` & `python docker/cnb-check.py`：全绿
       - 注意：`assets/openapi.json` 新增了 `POST /import`（Rust 侧拓展能力，Go 侧尚未实现）；若未来需要跑 Go 侧 `openapi_parity_test.go`，需同步在 Go 侧补齐或调整该对拍。
+
+263. **S101 容器架构切换为 Alpine 编译 + `busybox:musl` 运行（D394）**：
+    - `Dockerfile` 的 `build` 阶段改为 `alpine:3.21`（通过 `ALPINE_MIRROR=https://mirrors.cloud.tencent.com/alpine` 安装 `build-base ca-certificates curl git linux-headers tzdata`），用 rustup `1.100.1` 编译出**纯静态 musl ELF**（构建内由 `readelf -l /out/kite` 强制校验无 `PT_INTERP`）。
+    - `e2e` 阶段改为 `FROM node AS e2e`（Debian + Chromium 原生 glibc，零 `gcompat`）并通过 `COPY --from=build /out/kite /usr/local/bin/kite` 直接驱动同一份 Alpine 编译出的静态 musl 二进制跑完 21 条 Playwright 浏览器测试。
+    - 最终运行阶段改为 `busybox:musl`，仅拷入静态 `/usr/local/bin/kite`、Alpine 的 `git`（含 `git-remote-https` 及其 `ldd` 收集的 musl 动态库与 `ld-musl`）、`zoneinfo`、`ca-certificates.crt` 与 `entrypoint.sh`；`HEALTHCHECK` 与 `.cnb.yml` 冒烟测试改用 BusyBox 内置 `wget`。
+    - `.cnb.yml` 与 `docker/cnb-check.py` 补齐 `ALPINE_MIRROR`，仍保持双原生 4 核（`amd64` + `arm64`）。

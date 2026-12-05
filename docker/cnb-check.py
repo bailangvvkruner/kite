@@ -80,6 +80,7 @@ for e in entries:
 
 # Every job must carry every mirror.
 mirrors = {
+    "ALPINE_MIRROR",
     "DEBIAN_MIRROR",
     "NODE_MIRROR",
     "NPM_REGISTRY",
