@@ -352,7 +352,11 @@ RUN set -eu; \
     git_paths="usr/bin/git usr/libexec/git-core"; \
     if [ -d /usr/share/git-core ]; then git_paths="$git_paths usr/share/git-core"; fi; \
     tar -cf - -C / $git_paths | tar -xf - -C /out/git-root; \
-    { ldd /usr/bin/git /usr/libexec/git-core/git-remote-https /usr/libexec/git-core/git-http-fetch 2>/dev/null || true; } \
+    printf '%s\n' \
+      /usr/bin/git \
+      /usr/libexec/git-core/git-remote-https \
+      /usr/libexec/git-core/git-http-fetch \
+      | while read -r bin; do ldd "$bin" 2>/dev/null || true; done \
       | awk '/=> \//{print $3}' | sort -u \
       | while read -r lib; do \
           dir="$(dirname "$lib")"; \
