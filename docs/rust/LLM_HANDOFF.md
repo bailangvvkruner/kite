@@ -7083,6 +7083,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D385 | 2026-12-05 | 容器里不要 GPU：`launchOptions.args = ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"]`；**但它不是解药**——参数确实到达了子进程（stage 日志里 argv 末尾可见），浏览器仍然启动即崩。真正的诊断手段是 D386 | arm64 节点上 Chromium **启动即 SIGSEGV**（`Received signal 11 SEGV_MAPERR 000000000000`，一轮 9 次），21 条测试**全部**在 `browserType.launch` 失败，无一落在断言上。同一次运行里 `kite serve` 完全正常（`indexed 32 file(s)`、`serving`、`rebuilt 46 file(s)`）——坏的是浏览器，不是产品。amd64 节点同一提交是绿的，所以这条只在该架构显形：**双架构不是把同一份代码跑两遍，是两个内核/平台告诉你不同的话** |
 | D386 | 2026-12-05 | e2e 阶段先跑 `docker/browsers-preflight.mjs`：**用真实启动**逐个试候选参数组（开页面 + 读回文字），把第一个能用的写进 `/tmp/kite-browser-args.json` 给 `playwright.config.ts` 读；全都不行就在这里停，并打印内核/CPU/内存/`mmap_rnd_bits` 和每组的原话 | 第一版 preflight 问的是 `--version`，**它在跑不起来的那台节点上通过了**——打印版本从不创建 GPU 进程，所以它问的不是套件要问的问题（#266 的现场）。套件照样 `21 failed`。第二版改成“能不能开一个页面”，把“能不能用”从推理变成测量：**能被问住的问题才是真问题**，而一个永远回答“OK”的检查器比没有检查器更糟 |
 | D387 | 2026-12-05 | arm64 的浏览器要 `--no-zygote --in-process-gpu --disable-gpu`；写在 `docker/browsers-preflight.mjs` 的候选表里，由它在本节点实测选出，`playwright.config.ts` 从 `/tmp/kite-browser-args.json` 读 | **根因是 zygote 派生 GPU 子进程失败**（`GPU process launch failed: error_code=1002`）。前两组候选：`--in-process-gpu` 单独用仍然 FAILED（Playwright 协议层 assert 把进程带走），`--no-zygote --in-process-gpu --disable-gpu` 0.8 秒开出页面。去掉的是**两次 fork**，不是 GPU 本身。D385 的 `--disable-gpu` 单用无效，因为它关的是“用”，而失败发生在“派生” |
+| D388 | 2026-12-05 | 保留 `retries: 1`，并规定 `N passed` 必须连同 **`flaky` 行一起读** | `a91ed05` 的 arm64 读数是 `20 passed` + **`1 flaky`**（`editor.spec.ts:198`，`page.goto` 后 10 秒没找到 `[tides](<tide table.pdf>)` 渲染出的链接，重试通过）。退出码 0。三次 amd64 读数（`6ffb750`/`b1eaba5`/`c63c3cf`）都是干净的 `21 passed`。**一个被重试吞掉的间歇性失败仍然是一次失败**——把它读成“21 全绿”就是我刚犯过的那个错。暂时不改 `failOnFlakyTests`：那会让流水线随机红，而在还不知道原因时红，只是把同一个问题换成另一种噪音。先记下来，复发时按 S98 的办法处理：建仪器，不猜 |
 ---
 
 ## 7. 未决问题
@@ -8488,3 +8489,44 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     这里接受它是因为：(1) 它只在**镜像内的测试阶段**生效，
     发布出去的 `kite` 二进制不带任何浏览器；(2) 不这样这台节点跑不了套件，
     而跑不了套件就等于这条流水线在该架构上是空的。**这是测试环境的例外，不是产品的配置。**
+
+
+259. **“20 passed + 1 flaky”不是“21 passed”（S98e）**：
+    `a91ed05`（`cnb-7lm-1k92jvktc`）两次连续 `Finished, code: 0`，但两次的 arm64 读数不同：
+    ```
+    #39 82.75   1 flaky
+    #39 82.75     [chromium] › e2e/editor.spec.ts:198:1 › a link to a file whose name holds spaces survives an edit beside it
+    #39 82.75   20 passed (1.3m)
+    ```
+    上一轮（`c63c3cf`）同一节点是干净的 `21 passed`。所以这不是“修好了”，
+    是**修好了一半**：浏览器能起来了，但有一条测试在 arm64 上偶尔失败。
+
+    **失败本身**：
+    ```
+    Error: expect(locator).toBeVisible() failed
+    Locator: locator('[contenteditable="true"]').getByRole('link', { name: 'tides' })
+    Expected: visible | Timeout: 10000ms | Error: element(s) not found
+    202 | await expect(bodyOf(page).getByRole("link", { name: "tides" })).toBeVisible();
+    ```
+    重试一次就过了（`[22/21] (retry #1)`），所以是**间歇性**的，不是必现。
+
+    **能排除的**：写入路径没问题。`site.edit()` 里的 `change()` 会等到 API 的 ETag 变成新值才返回
+    （10 秒 deadline，超时会抛 `why()`）；它没抛，说明服务端已经读到磁盘上的新内容。
+    所以失败发生在“读到之后、页面渲染出来之前”这一段。
+
+    **不能排除的**：arm64 这次负载更重（arm64 13m39s vs amd64 10m12s，
+    `Finished release` 5m57s vs 3m49s）。可能是页面加载慢，可能是真的渲染竞态。
+    只有一次样本，区分不了。
+
+    **三次 amd64 对照**（`6ffb750` / `b1eaba5` / `c63c3cf`）都是干净的 `21 passed`，
+    所以这条不是全平台问题，也不是我这几轮改动引入的回归    （`is_a_change`、`KITE_WATCH_LOG`、浏览器参数都不在渲染路径上）。
+
+    **读法**（D388）：`N passed` 这一行**必须**和它上面那行一起看。
+    Playwright 把重试通过的算 `passed`、单独计一条 `flaky`、退出码 0。
+    只看 `21 passed` 或只看退出码，就会把一个间歇性失败读成一次成功
+    ——这正是我上一轮刚写下的那条“一个永远回答 OK 的检查器比没有更糟”，
+    只不过这次 OK 是 `flaky` 行替我回答的。
+
+    **暂时不改成 `failOnFlakyTests`**：会让流水线随机红，而在还不知道原因时红，
+    只是把同一个问题换成另一种噪音。但这是**记账**，不是遗忘——复发时按 S98 的办法，
+    建仪器（把错误快照 `error-context.md` 取回来），不猜参数。

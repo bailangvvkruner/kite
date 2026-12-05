@@ -7270,3 +7270,47 @@ the browser opens a page with: no zygote, no separate gpu process
 行为可能不同，而 CNB 的 arm64 节点不是恒定的机器。但至少现在，
 如果它再红，preflight 会在十秒内说出是哪一组参数、在什么内核上、失败在第几步。
 
+### 补四：`1 flaky` 也是失败
+
+绿了两次，我差点就这样收尾了。第三次读数把我拦住：
+
+```
+1 flaky
+  [chromium] › e2e/editor.spec.ts:198:1 › a link to a file whose name holds spaces survives an edit beside it
+20 passed (1.3m)
+```
+
+退出码 0，上一轮同一台节点是干净的 `21 passed`。所以不是"修好了"，
+是**修好了一半**：浏览器能起来了，但有一条测试在 arm64 上偶尔失败。
+
+```
+Error: expect(locator).toBeVisible() failed
+Locator: locator('[contenteditable="true"]').getByRole('link', { name: 'tides' })
+Timeout: 10000ms | Error: element(s) not found
+```
+
+重试一次就过，所以是间歇的。
+
+能排除的：写入路径没问题。`site.edit()` 会等到 API 的 ETag 变成新值才返回，
+没抛 `why()` 就说明服务端已经读到磁盘上的新内容。失败在"读到之后、页面渲染出来之前"。
+
+不能排除的：这次 arm64 负载明显更重（13m39s vs amd64 的 10m12s，
+`Finished release` 5m57s vs 3m49s）。可能是加载慢，可能是真的渲染竞态。一次样本区分不了。
+
+三次 amd64 对照都是干净的 `21 passed`，所以这既不是全平台问题，
+也不是我这几轮改动引入的回归——`is_a_change`、`KITE_WATCH_LOG`、浏览器参数
+都不在渲染路径上。
+
+### 这条教训是针对我自己的
+
+上一轮我刚写下"**一个永远回答 OK 的检查器，比没有检查器更糟**"。
+这一轮 Playwright 就用 `flaky` 行给我发了一张 OK：退出码 0，`20 passed`，
+如果不是多看了一眼上面那行，我会把它记成"21 全绿，收尾"。
+
+**`N passed` 必须和它上面那行一起读。** 一个被重试吞掉的失败仍然是一次失败，
+只是它把噪音留在了下一轮。
+
+暂时不改成 `failOnFlakyTests`——会让流水线随机红，而在还不知道原因时红，
+只是把同一个问题换成另一种噪音。但这是记账，不是遗忘：复发时按 S98 的办法，
+把 `error-context.md` 取回来，建仪器，不猜参数。
+
