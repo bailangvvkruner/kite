@@ -7213,3 +7213,60 @@ S97 我一度想写 `sysctl vm.mmap_rnd_bits=28` 去降 ASLR 熵，
 - **能被节点的输出否掉的假设，不要用推理否掉。** 我上一轮关于 ASLR 的推理
   听起来很专业，而这台机器连那个 sysctl 都没有。读一行 `/proc` 比写一段论证便宜。
 
+### 补三：两次 fork
+
+`c63c3cf` 跑完，`Finished, code: 0`，`amd64` 和 `arm64` 都 success。
+arm64 的 e2e **`21 passed (1.4m)`** —— 这台节点第一次把套件跑完。
+
+答案不是我推出来的，是 preflight 打印出来的：
+
+```
+can it open a page, under each flag set?
+  gpu in the browser's own process   FAILED (0.9s)
+      Error: Assertion error
+  no zygote, no separate gpu process ok (0.8s)
+the browser opens a page with: no zygote, no separate gpu process
+  args: ["--no-sandbox","--no-zygote","--in-process-gpu","--disable-gpu"]
+```
+
+两组候选的差别把范围夹死了：
+
+- `--in-process-gpu` **单独**用：FAILED。所以"把 GPU 放进主进程"不够——
+  zygote 还在 fork。
+- 再加 `--no-zygote`：ok。**去掉的是第二次 fork，不是 GPU 本身。**
+
+`--disable-gpu` 为什么没用，现在也说得清了：它关的是"**用**"，
+而失败发生在"**派生**"（`GPU process launch failed`）。两个动词，两种处方。
+我上一轮读那句话时，把它读成了前者。
+
+### 这一轮真正学到的
+
+不是那个参数。是**找参数的方法**：
+
+| 轮次 | 方法 | 结果 |
+|---|---|---|
+| S97 | 猜（`--disable-gpu`） | 没修好 |
+| S98 | 问错问题（`--version`） | 在坏节点上通过了 |
+| S98c | 问对问题，但仪器会被带走 | 只问到七分之一 |
+| S98d | **列举 + 实测 + 落盘** | 一次就中 |
+
+把"推理该用什么参数"换成"让这台机器自己说"，代价是一个 preflight 脚本，
+收益是这台节点从"永远红"变成"永远绿"，而且**它自己知道为什么**。
+
+### 一处需要说清楚的取舍
+
+`--no-zygote --in-process-gpu` 比默认配置**弱**：渲染器和浏览器同进程，
+渲染器崩了浏览器就崩了。我接受它，因为
+
+1. 它只镜像内的**测试阶段**生效，发布出去的 `kite` 二进制不带任何浏览器；
+2. 不这样这台节点跑不了套件，而跑不了套件就等于这条流水线在该架构上是空的。
+
+**这是测试环境的例外，不是产品的配置。** 这个区别我写进了 D387，
+因为一个"让测试变绿"的开关，最容易被后人当成"正确的配置"抄走。
+
+### 还没验证的
+
+`amd64` 和 `arm64` 各绿一次。一次不够——`--no-zygote` 这类参数在不同内核补丁上
+行为可能不同，而 CNB 的 arm64 节点不是恒定的机器。但至少现在，
+如果它再红，preflight 会在十秒内说出是哪一组参数、在什么内核上、失败在第几步。
+

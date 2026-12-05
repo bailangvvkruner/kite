@@ -7082,6 +7082,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D384 | 2026-12-05 | 监视器丢弃 `Access` 事件：`pub fn is_a_change(kind) -> !matches!(kind, Access(_))` | inotify 对每次 `open` 都发 `IN_OPEN`，而重建本身要读项目文件——一个读事件请求一次重建，重建又产生读事件，自我维持。容量 64 的通道被读事件长期占满，`try_send` 的 `let _ =` 于是丢掉真正的写事件，索引停在风暴开始时的 revision。Windows 的 `ReadDirectoryChangesW` 不发 `Access`，所以本机探测 `after 0 reads` 永远为 0，这个 bug 在 Windows 上不可能复现——**跨平台测试的意义不在于同一份代码跑两遍，而在于两个内核告诉你的话不一样** |
 | D385 | 2026-12-05 | 容器里不要 GPU：`launchOptions.args = ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"]`；**但它不是解药**——参数确实到达了子进程（stage 日志里 argv 末尾可见），浏览器仍然启动即崩。真正的诊断手段是 D386 | arm64 节点上 Chromium **启动即 SIGSEGV**（`Received signal 11 SEGV_MAPERR 000000000000`，一轮 9 次），21 条测试**全部**在 `browserType.launch` 失败，无一落在断言上。同一次运行里 `kite serve` 完全正常（`indexed 32 file(s)`、`serving`、`rebuilt 46 file(s)`）——坏的是浏览器，不是产品。amd64 节点同一提交是绿的，所以这条只在该架构显形：**双架构不是把同一份代码跑两遍，是两个内核/平台告诉你不同的话** |
 | D386 | 2026-12-05 | e2e 阶段先跑 `docker/browsers-preflight.mjs`：**用真实启动**逐个试候选参数组（开页面 + 读回文字），把第一个能用的写进 `/tmp/kite-browser-args.json` 给 `playwright.config.ts` 读；全都不行就在这里停，并打印内核/CPU/内存/`mmap_rnd_bits` 和每组的原话 | 第一版 preflight 问的是 `--version`，**它在跑不起来的那台节点上通过了**——打印版本从不创建 GPU 进程，所以它问的不是套件要问的问题（#266 的现场）。套件照样 `21 failed`。第二版改成“能不能开一个页面”，把“能不能用”从推理变成测量：**能被问住的问题才是真问题**，而一个永远回答“OK”的检查器比没有检查器更糟 |
+| D387 | 2026-12-05 | arm64 的浏览器要 `--no-zygote --in-process-gpu --disable-gpu`；写在 `docker/browsers-preflight.mjs` 的候选表里，由它在本节点实测选出，`playwright.config.ts` 从 `/tmp/kite-browser-args.json` 读 | **根因是 zygote 派生 GPU 子进程失败**（`GPU process launch failed: error_code=1002`）。前两组候选：`--in-process-gpu` 单独用仍然 FAILED（Playwright 协议层 assert 把进程带走），`--no-zygote --in-process-gpu --disable-gpu` 0.8 秒开出页面。去掉的是**两次 fork**，不是 GPU 本身。D385 的 `--disable-gpu` 单用无效，因为它关的是“用”，而失败发生在“派生” |
 ---
 
 ## 7. 未决问题
@@ -8439,3 +8440,51 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     **教训**：一个会跟着被测对象一起崩的检查器，比不合格的检查器更危险——
     它至少还会给出一个看起来像答案的东西。测“某物能不能起来”的工具，
     本身必须活到把“不能”写完。
+
+
+258. **arm64 的答案是两次 fork（S98d，本轮解决）**：
+    `c63c3cf`（`cnb-i28-1k92ivfbl`）—— `Finished, code: 0`，`amd64` 和 `arm64` 都 success。
+    arm64 的 e2e `21 passed (1.4m)`，是这台节点**第一次**把套件跑完。
+
+    preflight 的输出把答案直接写了出来：
+    ```
+    the node this runs on
+      kernel:         5.4.241-24.0017.44.3 arm64
+      cpus:           4
+      memory:         8192 MiB
+      mmap_rnd_bits: (not present)
+      mmap_rnd_compat_bits: (not present)
+      unprivileged_userns_clone: (not present)
+      seccomp:        2
+
+    can it open a page, under each flag set?
+      gpu in the browser's own process   FAILED (0.9s)
+          Error: Assertion error
+      no zygote, no separate gpu process ok (0.8s)
+
+    the browser opens a page with: no zygote, no separate gpu process
+      args: ["--no-sandbox","--no-zygote","--in-process-gpu","--disable-gpu"]
+      written to /tmp/kite-browser-args.json; the suite runs next
+    ```
+    然后 `[1/21]` 到 `[21/21]`，`21 passed (1.4m)`。
+
+    **根因：这台 arm64 节点上 zygote 派生 GPU 子进程失败。**
+    两组候选的差别正好把范围夹住了：
+    - `--in-process-gpu` **单独**用：FAILED（0.9s，Playwright 协议层 assert）。
+      所以“把 GPU 放进主进程”还不够——zygote 仍然在 fork。
+    - 加上 `--no-zygote`：ok（0.8s）。**去掉的是第二次 fork，不是 GPU 本身。**
+
+    这也解释了 D385 为什么无效：`--disable-gpu` 关的是“**用**”，
+    而失败发生在“**派生**”（`GPU process launch failed`）。两个动词，两种处方。
+
+    **这次值得记的不是修法，是修法怎么被找到的**：
+    三轮里我猜了两次（`--disable-gpu`，然后是一个问错问题的 preflight），
+    第三次改成**列举 + 实测 + 落盘**：七组候选各跑一次真启动，
+    哪个开得出页面就用哪个，结果写进文件给套件读。
+    从“推理该用什么参数”变成“让这台机器自己说”，一次就中。
+
+    **`--no-zygote --in-process-gpu` 的安全含义要说清楚**：它确实比默认配置弱
+    ——同一进程里跑渲染器意味着渲染器的崩溃等于浏览器的崩溃。
+    这里接受它是因为：(1) 它只在**镜像内的测试阶段**生效，
+    发布出去的 `kite` 二进制不带任何浏览器；(2) 不这样这台节点跑不了套件，
+    而跑不了套件就等于这条流水线在该架构上是空的。**这是测试环境的例外，不是产品的配置。**
