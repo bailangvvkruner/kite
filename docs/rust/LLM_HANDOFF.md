@@ -7081,7 +7081,7 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
 | D383 | 2026-12-05 | `web/e2e/site.ts` 的 `environment()` 显式放行 `KITE_WATCH_LOG`，其余 `KITE_*` 仍挡在外面 | e2e 为了让每次运行不受机器配置影响，会剔除所有 `KITE_*` 变量；新加的诊断开关因此从来没到过 `kite serve`，上一轮的构建日志里一条事件都没有，而我差点把它读成“事件真的没到”。**加开关的那一轮必须验证开关真的到达了子进程**，否则开关比没有更糟——它让沉默看起来像证据 |
 | D384 | 2026-12-05 | 监视器丢弃 `Access` 事件：`pub fn is_a_change(kind) -> !matches!(kind, Access(_))` | inotify 对每次 `open` 都发 `IN_OPEN`，而重建本身要读项目文件——一个读事件请求一次重建，重建又产生读事件，自我维持。容量 64 的通道被读事件长期占满，`try_send` 的 `let _ =` 于是丢掉真正的写事件，索引停在风暴开始时的 revision。Windows 的 `ReadDirectoryChangesW` 不发 `Access`，所以本机探测 `after 0 reads` 永远为 0，这个 bug 在 Windows 上不可能复现——**跨平台测试的意义不在于同一份代码跑两遍，而在于两个内核告诉你的话不一样** |
 | D385 | 2026-12-05 | 容器里不要 GPU：`launchOptions.args = ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"]`；**但它不是解药**——参数确实到达了子进程（stage 日志里 argv 末尾可见），浏览器仍然启动即崩。真正的诊断手段是 D386 | arm64 节点上 Chromium **启动即 SIGSEGV**（`Received signal 11 SEGV_MAPERR 000000000000`，一轮 9 次），21 条测试**全部**在 `browserType.launch` 失败，无一落在断言上。同一次运行里 `kite serve` 完全正常（`indexed 32 file(s)`、`serving`、`rebuilt 46 file(s)`）——坏的是浏览器，不是产品。amd64 节点同一提交是绿的，所以这条只在该架构显形：**双架构不是把同一份代码跑两遍，是两个内核/平台告诉你不同的话** |
-| D386 | 2026-12-05 | e2e 阶段先跑 `docker/browsers-preflight.sh`：在跑套件之前问浏览器“你能在这台节点上回答 `--version` 吗”，并打印内核版本、`mmap_rnd_bits`、CPU、内存、seccomp | `--disable-gpu` 一轮就被证明不是解药：参数到了、照样崩。继续在 21 条测试的失败里找线索是低效的——它们共享同一个原因。preflight 把“能不能起”从“跑完 10 分钟才知道”提到“几秒就知道”，并且**让下一次失败自己说出内核长什么样**，而不是要一张仪表盘截图 |
+| D386 | 2026-12-05 | e2e 阶段先跑 `docker/browsers-preflight.mjs`：**用真实启动**逐个试候选参数组（开页面 + 读回文字），把第一个能用的写进 `/tmp/kite-browser-args.json` 给 `playwright.config.ts` 读；全都不行就在这里停，并打印内核/CPU/内存/`mmap_rnd_bits` 和每组的原话 | 第一版 preflight 问的是 `--version`，**它在跑不起来的那台节点上通过了**——打印版本从不创建 GPU 进程，所以它问的不是套件要问的问题（#266 的现场）。套件照样 `21 failed`。第二版改成“能不能开一个页面”，把“能不能用”从推理变成测量：**能被问住的问题才是真问题**，而一个永远回答“OK”的检查器比没有检查器更糟 |
 ---
 
 ## 7. 未决问题
@@ -8325,8 +8325,9 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     它问的不是构建真正会问的问题。
 
 
-256. **一次没修好，就把“修”改成“问”（S98）**：
-    `ffb04f3`（`cnb-ma0-1k92dquc9`）加了 `--disable-gpu --disable-software-rasterizer`。
+
+256. **一次没修好，就把“修”改成“问”——但问题必须问对（S98）**：
+    `ffb04f3`（`cnb-ma0-1k92dquc9`）加 `--disable-gpu --disable-software-rasterizer`。
     **没修好**：`21 failed` 照旧，`SEGV_MAPERR` 从 9 次涨到 15 次。
 
     关键是**参数确实到达了子进程**（S95 铁律的独立验证）——stage 日志里 argv 的尾部：
@@ -8351,29 +8352,49 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     所以 `--disable-gpu` 是**容器里正确的请求**，但不是这个崩溃的解药。两条事实分开记，
     否则下一轮又会以为“我已经修过 GPU 了”。
 
-    栈顶线索（被 CNB 的 102400 字节上限切掉了开头，只余尾巴）：
-    `[vdso]+0x5b3` -> `libc.so.6+0x8701b` -> 二进制 `+0x49a7c77`。`0x49a7c77` 是约 77MB 偏移，
-    形态上像 V8 的指针压缩预留区；容器里也没有 `/run/dbus/system_bus_socket`。
-    **这些都只是形态，不是判据**——我没有在 arm64 上验证过任何一条。
+    **第一版 preflight 问错了问题，并且在错的地方通过了。**
+    `5559ee2`（`cnb-u2f-1k92fmefe`）加了 `docker/browsers-preflight.sh`，
+    它问浏览器 `--version`。结果是这本轮最重要的一条读数：
+    ```
+    #38 0.680 the kernel this runs on
+    #38 0.681   release:        5.4.241-1-tlinux4-0025.17
+    #38 0.681   machine:        x86_64
+    #38 0.682   cpus:           4
+    #38 0.682   memory:         8192 MiB
+    #38 0.683   seccomp:        2
+    #38 0.693   bare                         ok -- Google Chrome for Testing 153.0.8010.12
+    #38 0.702   --disable-gpu                ok -- Google Chrome for Testing 153.0.8010.12
+    #38 0.712   the suite's own flags        ok -- Google Chrome for Testing 153.0.8010.12
+    #38 0.721 the browser answers --version; the suite runs next
+    #39 74.87   21 passed (1.2m)
+    ```
+    **`--version` 只是打印版本就退出，从不创建 GPU 进程**，所以它不可能以套件的方式失败。
+    它在“浏览器起不来”的那台节点上**照样通过**，然后套件又跑了 10 分钟、又 21 条全红。
+    这是 #266 的现场：检查器问的不是构建真正会问的问题。**一个永远回答 OK 的检查器，
+    比没有检查器更糟**——它给了我一轮“已经诊断过了”的错觉。
 
-    **所以改成“问”，而不是继续猜**（D386）：e2e 阶段在跑套件之前先执行
-    `docker/browsers-preflight.sh`，它
-    1. 打印 `uname -a`、`/proc/sys/vm/mmap_rnd_bits`、`nproc`、`MemTotal`、
-       `Seccomp`、`unprivileged_userns_clone`
-    2. 用三组参数各问一次 `--version`（裸的 / `--disable-gpu` / 套件自己的三个），
-       逐组报成功或失败**并把浏览器的原话打出来**
-    3. 如果套件那组失败，**就在这里停下**，并明说“这不是测试失败，跑套件只会把它
-       复现二十一次”
+    **第二版改成“能不能开一个页面”（D386）**：`docker/browsers-preflight.mjs`
+    - 读 `/proc/sys/vm/mmap_rnd_bits`、`mmap_rnd_compat_bits`、
+      `unprivileged_userns_clone`、`Seccomp`、内核 release、CPU、内存，逐条打印
+      （读不到也打印 `(not present)`——缺一条也是事实，不说会显得报告是完整的）
+    - 逐个候选参数组**真启动** `chromium.launch()` → `newPage()` → `setContent()`
+      → `textContent()` 读回，30 秒超时；唯一的 `ok` 判据是**页面真的渲染出了那段文字**
+    - 第一个成功的写进 `/tmp/kite-browser-args.json`，`playwright.config.ts` 读它
+    - 全都不行就退出 1，并说明“这不是测试失败，跑套件只会把它复现二十一次”
 
-    为什么是 `--version`：它是最短的启动，答不上来的浏览器什么都答不上来，
-    而且它几秒就失败，不是十分钟。
+    候选组的顺序来自错误本身，不是随机试：`--in-process-gpu` 排第一，因为失败叫
+    **`GPU process launch failed`**——GPU 是独立进程，创建它才是返回 `error_code=1002` 的动作，
+    把它放进浏览器自己的进程，是**取消那次启动**而不是要求它成功。
+    但这也只是候选，所以每一组都**测**而不是信。
 
-    **本地验证（#265：检查器必须对坏样本报错）**：
-    - `sh -n` 语法通过
-    - 好样本（`C:/Windows/System32/cmd.exe`，一个会忽略 `--version` 的真可执行文件）：
-      退出 0，三组都打 `ok --`
-    - 坏样本（`find.exe`，拒绝这个参数）：退出 **1**，三组都 `FAILED (exit 2)`，
-      并打出那段“这不是测试失败”的话
+    **两个会让 preflight 自己挂掉的 bug，写的时候就被找出来了**：
+    1. `import("playwright-core")` —— 它是**传递依赖**，pnpm 不会把它链接到顶层
+       `node_modules`；改成直接依赖 `@playwright/test`
+    2. 脚本放在 `/usr/local/lib/kite/` —— Node 的裸说明符按**文件自身位置**向上查找，
+       从那里找不到 `/src/web/node_modules`，第一行就会失败；改成 `COPY` 到配置文件旁边
 
-    这一步**没有**验证“arm64 上的浏览器能不能起来”——那只能由下一轮 CNB 回答。
-    它验证的是：这个检查器在该失败的时候真的失败，并且它的输出里包含了定位所需的内核信息。
+    **本地验证（能验的都验了）**：`sh -n` 通过；旧版脚本好样本（`cmd.exe`）退出 0、
+    坏样本（`find.exe`）退出 1 并打出那段话；新版 JS 括号平衡。
+    **没验的**：新版 JS 的语法和真实启动——本机没有 node、没有 Docker。
+    这个风险由构建自己承担：如果它语法错，`RUN node ./browsers-preflight.mjs` 立刻红，
+    而且报的是语法错而不是测试失败，两者在日志里分得很开。

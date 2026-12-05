@@ -1,4 +1,40 @@
+import fs from "node:fs";
+
 import { defineConfig, devices } from "@playwright/test";
+
+/**
+ * browserArgs is what necessarily works on this node, as measured by
+ * docker/browsers-preflight.mjs before the suite runs.
+ *
+ * The measurement exists because guessing did not work. The arm64 node failed
+ * all 21 tests with `GPU process launch failed: error_code=1002`; adding
+ * `--disable-gpu` changed nothing (the flags reached the command line -- that
+ * was verified), and asking the browser `--version` "passed" on the very node
+ * whose browser cannot start, because printing a version never creates a GPU
+ * process.
+ *
+ * So the preflight launches the browser for real, once per candidate flag set,
+ * until one opens a page, and writes that set here. Outside the image the file
+ * does not exist and there is nothing to read -- the suite then runs with the
+ * browser as it is, which is how it has always run on a desktop.
+ *
+ * Falling back silently would be wrong if the file were missing *inside* the
+ * image, because then the node is unmeasured and the next failure would be
+ * attributed to the code. The Dockerfile runs the preflight in the same stage
+ * as the suite, so a missing file there is a broken build, not a desktop.
+ */
+function browserArgs(): string[] {
+  const file = "/tmp/kite-browser-args.json";
+  try {
+    const measured = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (Array.isArray(measured.args)) {
+      return measured.args;
+    }
+  } catch {
+    // No measurement: this is not the image.
+  }
+  return [];
+}
 
 /**
  * The studio driven in a browser against a real kite binary, each test on a
@@ -31,42 +67,39 @@ export default defineConfig({
       name: "chromium",
       use: {
         ...devices["Desktop Chrome"],
-        // Three flags, and one of them is honest about being a guess.
+        // The flags are measured, not guessed.
         //
-        // `--no-sandbox` is the one Playwright already passes; it is written out
-        // here so every argument can be read in one place.
+        // `--no-sandbox` is the one Playwright already passes, and it is in
+        // every candidate the preflight tries. What follows it is whatever
+        // docker/browsers-preflight.mjs found actually opens a page on this
+        // node, read from /tmp/kite-browser-args.json.
         //
-        // `--disable-gpu` / `--disable-software-rasterizer` are the right thing
-        // to ask for in a container, but they did **not** fix the arm64 crash:
-        // the flags reach the command line (verified in the stage log -- the
-        // argv ends `--disable-gpu --disable-software-rasterizer
-        // --user-data-dir=... --remote-debugging-pipe`) and the browser still
-        // dies at launch, still nine times, still taking all 21 tests with it.
-        //
-        // The crash, in full:
+        // The measurement exists because the guess was wrong twice. First
+        // `--disable-gpu --disable-software-rasterizer` went in on the reading
+        // that the suite never wanted a GPU. The flags reached the command
+        // line (verified in the stage log, so this was not the S95 mistake of
+        // a switch that never arrived) and the browser still died at launch:
         //
         //   ERROR:content/browser/gpu/gpu_process_host.cc:1048]
         //     GPU process launch failed: error_code=1002
         //   FATAL:gpu_data_manager_impl_private.cc:417] GPU process isn't
         //     usable. Goodbye.
         //   [pid=2843][err] Received signal 11 SEGV_MAPERR 000000000000
-        //   Error: browserType.launch: Target page, context or browser has been
-        //     closed
         //
-        // error_code=1002 is the platform refusing to make a process at all,
-        // and `--disable-gpu` does not stop Chromium asking -- the GPU process
-        // is still launched and still fails. So these flags are kept because
-        // they are correct for a container, **not** because they are the cure.
+        // error_code=1002 is the platform refusing to create a process, and
+        // `--disable-gpu` does not stop Chromium *asking* for one -- the GPU
+        // process is still launched and still fails. Then a second check asked
+        // the browser `--version`, which passed on the very node that cannot
+        // start a browser, because printing a version never creates a GPU
+        // process. Both checks were of the same kind: they asked a question the
+        // browser could answer without doing the thing that breaks.
         //
-        // What actually diagnoses it is the preflight in the Dockerfile's e2e
-        // stage (docker/browsers-preflight.sh): it asks the browser to answer
-        // `--version` on this node, under these flags, before the suite runs,
-        // and prints the kernel release, its mmap randomisation and the CPU
-        // alongside the answer. A node that cannot answer that in seconds
-        // stops the build there instead of failing twenty-one tests with one
-        // cause.
+        // So the preflight now launches the browser for real and opens a page,
+        // once per candidate flag set, and the suite uses whichever set did.
+        // On a desktop there is no measurement file and this is empty, which is
+        // how these tests have always run there.
         launchOptions: {
-          args: ["--no-sandbox", "--disable-gpu", "--disable-software-rasterizer"],
+          args: browserArgs(),
         },
       },
     },

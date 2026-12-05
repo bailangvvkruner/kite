@@ -7096,3 +7096,70 @@ FATAL:...gpu_data_manager_impl_private.cc:417] GPU process isn't usable. Goodbye
 下一轮 CNB 会第一次告诉我们：那台节点的内核版本、`mmap_rnd_bits`、以及浏览器
 在三种参数下各自的回答。那时候才知道该修什么——或者是否该修。
 
+### 补：我建的仪器也是坏的
+
+上面那段"还没验证的"写完不到半小时就被自己推翻了，记下来。
+
+`5559ee2` 跑完，`cnb-u2f-1k92fmefe`。preflight 的输出终于出现了——**在 amd64 上**：
+
+```
+the kernel this runs on
+  release:        5.4.241-1-tlinux4-0025.17
+  machine:        x86_64
+  cpus:           4
+  memory:         8192 MiB
+  seccomp:        2
+  bare                         ok -- Google Chrome for Testing 153.0.8010.12
+  --disable-gpu                ok -- Google Chrome for Testing 153.0.8010.12
+  the suite's own flags        ok -- Google Chrome for Testing 153.0.8010.12
+the browser answers --version; the suite runs next
+21 passed (1.2m)
+```
+
+漂亮。然后 arm64 那边：**preflight 通过了**（否则构建会在那里停下，套件根本不会跑），
+套件照样 `21 failed`，照样 `GPU process launch failed: error_code=1002`。
+
+**`--version` 只是打印版本就退出。** 它从不创建 GPU 进程，所以它不可能以套件的方式失败。
+我建了一个检查器，问了一个无论如何都会答"OK"的问题，然后它就在跑不起来的那台机器上
+通过了，然后套件又跑了十分钟、又红了二十一条。
+
+这是 #266 本人的现场直播：**检查器要问构建真正会问的问题**。
+更糟的是它不是无害的——它让我有一轮"我已经诊断过了"的错觉，
+而实际上我只是给一台坏机器发了一张健康证明。
+
+### 所以现在问的是真问题
+
+`docker/browsers-preflight.mjs` 不再问"你活着吗"，而是**真的开一个页面**：
+
+```
+chromium.launch() -> newPage() -> setContent() -> textContent() 读回来
+```
+
+唯一的 `ok` 判据是**那段文字真的被读回来了**。三十分之一秒的回答不算，
+十秒钟能开出一个能读的页面才算。哪组参数做到了，那组就写进
+`/tmp/kite-browser-args.json`，套件就用它。全都不行，构建在这里停。
+
+候选的顺序来自错误本身：失败叫 `GPU process launch failed`，GPU 是**独立进程**，
+创建它才是返回 `error_code=1002` 的那个动作。所以 `--in-process-gpu` 排第一——
+它不是"再试一个开关"，它是**取消那次启动**。但这仍然只是推理，所以每一组都测。
+
+写的时候找出两个会让 preflight 自己挂掉的 bug：
+
+- `import("playwright-core")` —— 传递依赖，pnpm 不链接到顶层 `node_modules`
+- 脚本放 `/usr/local/lib/kite/` —— Node 的裸说明符按**文件自身位置**向上找，
+  从那儿找不到 `/src/web/node_modules`，第一行就死
+
+两个都会让构建红在"preflight 挂了"而不是"浏览器起不来"，日志上分得开，但它们本来
+不该发生。
+
+### 教训（这条比上面那些都贵）
+
+- **一个永远回答 OK 的检查器，比没有检查器更糟。** 没有检查器，我知道我不知道；
+  有了它，我以为我知道了。坏样本测试（#265）能证明检查器会报错，
+  但**证明不了它问的是对的问题**——`find.exe` 会让 `--version` 失败，
+  所以我那个坏样本测试通过了，而真实场景里没有 `find.exe`。
+- **要在会失败的那条路径上验证检查器。** 我该问的不是"给它一个坏二进制它会红吗"，
+  而是"在浏览器起不来的那台节点上它会红吗"。答案在下一轮就有了，我却没有先想去要。
+- **两次同形状的失败，第三次要换的是问题，不是参数。** 我先换了参数（`--disable-gpu`），
+  又换了观测（preflight），但观测问的还是同一个错问题。
+
