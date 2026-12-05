@@ -65,6 +65,14 @@ impl Site {
                     );
                 }
             }
+            // Include files emitted by WASM `build_complete` hooks so live preview
+            // serves the same plugin artifacts (e.g. `plugins/search/index.json`)
+            // as `kite build`.
+            if let Ok(emitted) = self.run_build_complete() {
+                for (path, bytes) in emitted {
+                    files.insert(path, axum::body::Bytes::from(bytes));
+                }
+            }
             files
         })
     }
@@ -92,8 +100,24 @@ impl Site {
         let name = segments.join("/");
         self.extras().get(&name).map(|body| Extra {
             body: body.clone(),
-            content_type: XML,
+            content_type: content_type_for(&name),
         })
+    }
+}
+
+/// MIME type for a generated extra file by its extension.
+fn content_type_for(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "xml" => XML,
+        "json" => "application/json; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
     }
 }
 

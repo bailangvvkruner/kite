@@ -230,9 +230,20 @@ struct Stats {
 fn render(site: &Site, staging: &mut Staging) -> anyhow::Result<Stats> {
     let mut extra = 0;
 
-    // The theme's own files come first, then the project's `static/`: a file
-    // both of them have is the project's, which is the one the project meant.
+    // The theme's own files come first, then enabled plugins' static assets
+    // under `plugins/<id>/`, then the project's `static/`: a file both have is
+    // the project's, which is the one the project meant.
     copy_theme(site, staging)?;
+    for id in &site.config().plugins.enabled {
+        let assets = site
+            .root()
+            .join(crate::plugin::DIR)
+            .join(id)
+            .join(crate::plugin::ASSETS);
+        if assets.is_dir() {
+            staging.copy_tree(&assets, &format!("{}/{id}", crate::plugin::DIR))?;
+        }
+    }
     staging.copy_tree(&site.root().join("static"), "")?;
 
     let planned = site.planned();
@@ -293,11 +304,17 @@ fn render(site: &Site, staging: &mut Staging) -> anyhow::Result<Stats> {
         }
     }
 
-    // The feed, the sitemap, and the stamp: written after the pages and over
-    // any static file of the same name, because they are what *this* build says
-    // about the site.
+    // The feed, the sitemap, WASM `build_complete` outputs, and the stamp:
+    // written after the pages and over any static file of the same name.
     for (out, body) in site.extras() {
         staging.write(out, body)?;
+        extra += 1;
+    }
+    for (out, body) in site
+        .run_build_complete()
+        .map_err(|err| anyhow::anyhow!("{err}"))?
+    {
+        staging.write(&out, &body)?;
         extra += 1;
     }
     // The stamp is the site's own statement about which commit is live, so a

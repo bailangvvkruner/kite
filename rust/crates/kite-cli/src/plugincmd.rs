@@ -218,9 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_that_declares_a_hook_says_so_instead_of_being_offered() {
-        // This build runs no hooks, so enabling one would be a switch that does
-        // nothing.
+    fn a_plugin_that_declares_a_hook_without_wasm_says_so() {
         let root = scratch("hooks");
         write_plugin(
             &root,
@@ -231,9 +229,12 @@ mod tests {
             ),
         );
         let rows = rows(&root, &[]);
-        assert_eq!(
-            rows[0].problem,
-            "plugin one declares hooks, which this build does not run"
+        assert!(
+            rows[0]
+                .problem
+                .starts_with("plugin one declares hooks but has no plugin.wasm:"),
+            "unexpected problem: {}",
+            rows[0].problem
         );
     }
 

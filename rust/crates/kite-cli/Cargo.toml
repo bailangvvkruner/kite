@@ -78,6 +78,9 @@ syntect = { version = "5", default-features = false, features = ["default-syntax
 # `minijinja` is the smallest engine that renders one without a build step. Its
 # auto-escape is per template, and escaping is what a page's data is for.
 minijinja = { version = "2", default-features = false, features = ["loader", "macros", "builtins", "multi_template", "adjacent_loop_items", "serde"] }
+# Sandboxed WebAssembly plugin runtime (pure Rust, zero C deps, ~1 MB release
+# footprint, with native fuel metering and memory caps).
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "simd", "auto-dispatch", "deterministic"] }
 
 # The index of themes and plugins is fetched with this, and an index this
 # Kite did not sign is refused. `ureq` because the fetches are plain GETs of

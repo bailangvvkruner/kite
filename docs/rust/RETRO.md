@@ -7461,3 +7461,21 @@ arm64 的页面到底是"还在加载"、"渲染了别的版本"、还是"列表
   4. `/admin/deploy` 页同时提供「导出搬家备份包」「导出静态网站」与「导入 / 还原」标签页。
 - 踩坑记录：单测第一时间抓出 `Kind.dir` 是相对 `content/` 的子目录名（如 `"posts"` 而非 `"content/posts"`），修正前缀匹配后所有内容类型准确归位。
 - 实机回归又抓出一处 `kite-site` 原有的 UTF-8 字符边界切片 bug：`paths::is_markdown` 与 `item::is_markdown` 均用 `name[name.len() - 3..]` 切字节，导入 `content/posts/探针b`（多字节中文后跟 1 个 ASCII 字符）时 `len - 3` 切进 `'针'` 内部导致 `panic = "abort"`。两处统一改用 `name.as_bytes().last_chunk::<3>()` 并补齐中英混合回归单测，同时审计了全库所有 `.len() -` 切片。
+
+---
+
+## S103（2026-12-05）：修复多次访问卡死（SSE 6 连接耗尽）+ 纯 Rust `wasmi` WASM 插件系统
+
+### 1. 线上多次访问卡死根因与修复
+- 现象：多次打开/切换页面后站点响应卡死，但容器内 `kite` 进程 CPU/内存正常、本地 `wget` 瞬回。
+- 根因：`reload.rs` 注入的 `new EventSource("/_kite/reload")` 在页面切后台、跳转、关闭时从未调用 `close()`；在 HTTP/1.1 明文端口下 Chrome 每个 origin 仅有 6 个并发连接，很快被后台/残留标签页的 SSE 长连接占满；此外服务端 `Events::poll_next` 每次 `Poll::Pending` 都会 `tokio::spawn(sleep_until(...))` 泄漏后台任务，`Hub::subscribe` 也不回收已断开连接。
+- 修复：客户端监听 `visibilitychange`/`pagehide`/`pageshow`/`beforeunload` 及时关闭并在恢复可见时重连；服务端改用结构体持有的 `Pin<Box<Sleep>>` 并在 `subscribe`/`broadcast` 时 `retain(|tx| !tx.is_closed())`。
+- 同步在 `web/index.html` 加入 `<meta name="referrer" content="same-origin" />`，解决外链防盗链图床在 Studio 编辑器内 403 问题。
+
+### 2. 纯 Rust WASM 插件运行时（`wasmi 2.0.5` + Extism v1 + WASI preview1）
+- 选型：放弃会带来 +20 MB 体积与复杂交叉编译的 `wasmtime`，采用纯 Rust 解释器 `wasmi 2.0.5`（仅 9 个纯 Rust crate，零 C 依赖，支持 fuel 计量与 `StoreLimits` 64 MiB 内存上限）。
+- 真 Go `testguest.wasm` 端到端对拍抓出两处关键坑（如果不拿真实 Go `wasip1` 模块跑一遍根本发现不了）：
+  1. **`wasmi 2.0` 的 `auto-dispatch` 特性必须开启**：关闭 `default-features` 时若漏掉 `auto-dispatch`，`wasmi` 在 debug/test 模式（`opt-level = 0`）仍强制使用尾调用分派，LLVM 不会做 sibling tail-call 优化，导致每条 Wasm 指令压一层 Rust 栈帧并瞬间 `STATUS_STACK_OVERFLOW`；开启 `auto-dispatch` 后 debug 自动切为可移植循环分派、release 自动启用高效尾调用分派。
+  2. **Go `wasip1` 的 `nanotime returning zero` 致命校验**：Go 运行时启动 `_start` 时检查 `CLOCK_MONOTONIC != 0`，全返回 `0` 会直接 `exit(2)` 崩溃；将 `clock_time_get` 改为实时时钟（`id == 0`）返回 `0`、单调时钟（`id != 0`）返回固定 `1`，同时在 `HostState` 捕获最多 4 KiB 客体 `stderr` 拼入报错信息，既满足 Go 运行时又保持跨次构建 100% 确定性。
+- 同时补齐了实时预览（`Site::static_file` 挂入启用插件的 `plugins/<id>/assets/`，`Site::extra` 挂入 `build_complete` 产出并按扩展名返回正确 MIME），使 `kite serve` 与 `kite build` 行为完全一致。
+- 本地验证：`cargo clippy --offline --locked --workspace --all-targets -- -D warnings`（0 警告）、`cargo test --offline --locked --workspace`（`kite-cli` 420 + `kite-site` 156 等全绿，含真 Go `testguest.wasm` 端到端测试）、`pnpm --dir web lint/build`、`dockerfile-check.py` & `cnb-check.py` 全绿。

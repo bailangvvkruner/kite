@@ -28,6 +28,12 @@ pub const DIR: &str = "plugins";
 /// The descriptor's file name.
 pub const MANIFEST: &str = "plugin.yaml";
 
+/// The WebAssembly module whose exports run as build hooks.
+pub const WASM: &str = "plugin.wasm";
+
+/// The directory holding static files a plugin publishes under `plugins/<id>/`.
+pub const ASSETS: &str = "assets";
+
 /// The plugin contract this build implements.
 pub const API_VERSION: &str = "kite/plugin/v1";
 
@@ -180,6 +186,19 @@ pub fn installable(files: &BTreeMap<String, Vec<u8>>) -> Result<Manifest, String
             manifest.id
         ));
     }
+    if !manifest.hooks.is_empty() {
+        let Some(wasm) = files.get(WASM) else {
+            return Err(format!(
+                "plugin {} declares hooks but has no {WASM}",
+                manifest.id
+            ));
+        };
+        let compiled = crate::wasm::compile(wasm)
+            .map_err(|err| format!("plugin {}: {WASM}: {err}", manifest.id))?;
+        compiled
+            .check_exports(&manifest.hooks)
+            .map_err(|err| format!("plugin {}: {err}", manifest.id))?;
+    }
     Ok(manifest)
 }
 
@@ -220,12 +239,13 @@ pub fn open(root: &Path, id: &str) -> Result<Manifest, String> {
     // read here as there, in the same words.
     packs::load(&dir, &format!("plugin {id}"))?;
     if !manifest.hooks.is_empty() {
-        // Go compiles the module here. This build runs no hooks at all, so a
-        // plugin that declares one cannot be run by it, and saying that now is
-        // better than enabling it and having nothing happen at build time.
-        return Err(format!(
-            "plugin {id} declares hooks, which this build does not run"
-        ));
+        let wasm = std::fs::read(dir.join(WASM))
+            .map_err(|err| format!("plugin {id} declares hooks but has no {WASM}: {err}"))?;
+        let compiled =
+            crate::wasm::compile(&wasm).map_err(|err| format!("plugin {id}: {WASM}: {err}"))?;
+        compiled
+            .check_exports(&manifest.hooks)
+            .map_err(|err| format!("plugin {id}: {err}"))?;
     }
     Ok(manifest)
 }

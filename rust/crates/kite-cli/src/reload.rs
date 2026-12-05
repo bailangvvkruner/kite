@@ -62,9 +62,16 @@ impl Hub {
     pub fn broadcast(&self) {
         let mut clients = self.locked();
         clients.generation += 1;
-        for waiting in clients.waiting.iter().flatten() {
-            let _ = waiting.try_send(());
-        }
+        clients.waiting.retain(|slot| {
+            let Some(tx) = slot else {
+                return false;
+            };
+            if tx.is_closed() {
+                return false;
+            }
+            let _ = tx.try_send(());
+            true
+        });
     }
 
     fn generation(&self) -> u64 {
@@ -73,7 +80,11 @@ impl Hub {
 
     fn subscribe(&self) -> tokio::sync::mpsc::Receiver<()> {
         let (sender, events) = tokio::sync::mpsc::channel(1);
-        self.locked().waiting.push(Some(sender));
+        let mut clients = self.locked();
+        clients
+            .waiting
+            .retain(|slot| slot.as_ref().is_some_and(|tx| !tx.is_closed()));
+        clients.waiting.push(Some(sender));
         events
     }
 
@@ -105,7 +116,7 @@ pub async fn stream(hub: std::sync::Arc<Hub>) -> Response {
             greeting: Some(format!("event: hello\ndata: {greeting}\n\n").into_bytes()),
             events,
             hub,
-            ping: std::time::Instant::now() + PING,
+            ping: Box::pin(tokio::time::sleep(PING)),
         }),
     )
         .into_response()
@@ -121,8 +132,9 @@ struct Events {
     greeting: Option<Vec<u8>>,
     events: tokio::sync::mpsc::Receiver<()>,
     hub: std::sync::Arc<Hub>,
-    /// When the next idle comment is due.
-    ping: std::time::Instant,
+    /// Timer for the next idle comment, owned by the stream so dropping the
+    /// connection cancels the timer cleanly without spawning detached tasks.
+    ping: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl futures_core::Stream for Events {
@@ -132,15 +144,6 @@ impl futures_core::Stream for Events {
         if let Some(greeting) = self.greeting.take() {
             return Poll::Ready(Some(Ok(Bytes::from(greeting))));
         }
-        // The comment is not a wake-up call: it is sent when this stream is
-        // polled after its due time, and a page that is between changes is
-        // woken by the timer rather than by a change.
-        let now = std::time::Instant::now();
-        if now >= self.ping {
-            self.ping = now + PING;
-            return Poll::Ready(Some(Ok(Bytes::from_static(b": ping\n\n"))));
-        }
-        let ping = self.ping;
         match self.events.poll_recv(cx) {
             // The other end is gone, which is the rebuild loop having stopped;
             // there is nothing more to say, and ending the stream is what tells
@@ -150,19 +153,18 @@ impl futures_core::Stream for Events {
                 // It names the generation the reloaded page will be greeted
                 // with, which is how that page knows it is not behind.
                 let generation = self.hub.generation();
+                self.ping.as_mut().reset(tokio::time::Instant::now() + PING);
                 Poll::Ready(Some(Ok(format!("event: reload\ndata: {generation}\n\n")
                     .into_bytes()
                     .into())))
             }
             Poll::Pending => {
-                // Woken at the ping's due time rather than by a change: a
-                // stream nobody is changing still has to say it is alive.
-                let wake = cx.waker().clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep_until(ping.into()).await;
-                    wake.wake();
-                });
-                Poll::Pending
+                if self.ping.as_mut().poll(cx).is_ready() {
+                    self.ping.as_mut().reset(tokio::time::Instant::now() + PING);
+                    Poll::Ready(Some(Ok(Bytes::from_static(b": ping\n\n"))))
+                } else {
+                    Poll::Pending
+                }
             }
         }
     }
@@ -252,14 +254,20 @@ fn escape(text: &str) -> String {
 /// in one place.
 const SCRIPT: &str = r#"<script>
 (function () {
-  var es, retry = 0;
+  var es, timer, retry = 0;
+  function close() {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (es) { es.close(); es = null; }
+  }
   // The generation is stored before reloading, or the page that loads would
   // find itself behind and reload again, and again.
   function reload(gen) {
+    close();
     sessionStorage.setItem("kite:gen", gen);
     location.reload();
   }
   function connect() {
+    if (es || document.visibilityState === "hidden") return;
     es = new EventSource("{PATH}");
     es.addEventListener("reload", function (e) { reload(e.data); });
     es.addEventListener("hello", function (e) {
@@ -271,11 +279,21 @@ const SCRIPT: &str = r#"<script>
       retry = 0;
     });
     es.onerror = function () {
-      es.close();
+      close();
+      if (document.visibilityState === "hidden") return;
       retry = Math.min(retry + 1, 10);
-      setTimeout(connect, retry * 200);
+      timer = setTimeout(connect, retry * 200);
     };
   }
+  // Release the HTTP/1.1 connection slot immediately on navigation or when the
+  // tab goes to the background so multiple tabs never exhaust the 6-socket cap.
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") close();
+    else connect();
+  });
+  window.addEventListener("pagehide", close);
+  window.addEventListener("pageshow", connect);
+  window.addEventListener("beforeunload", close);
   connect();
 })();
 </script>
@@ -337,5 +355,22 @@ mod tests {
         hub.broadcast();
         hub.broadcast();
         assert_eq!(hub.generation(), 2);
+    }
+
+    #[test]
+    fn dropped_subscribers_are_pruned_and_script_closes_on_hide() {
+        let hub = Hub::new();
+        for _ in 0..10 {
+            let rx = hub.subscribe();
+            drop(rx);
+        }
+        let _live = hub.subscribe();
+        let count = hub.clients.lock().expect("lock").waiting.len();
+        assert_eq!(count, 1, "closed subscribers must be pruned on subscribe");
+
+        let html = String::from_utf8(inject(b"<body></body>".to_vec(), &[])).expect("html");
+        assert!(html.contains("visibilitychange"));
+        assert!(html.contains("pagehide"));
+        assert!(html.contains("beforeunload"));
     }
 }

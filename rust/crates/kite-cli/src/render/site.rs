@@ -74,6 +74,9 @@ pub struct Site {
     /// The enabled plugins' injections, in the order `plugins.enabled` names
     /// them: the order they are written into a page.
     injectors: Vec<crate::render::inject::Injector>,
+    /// Enabled WASM plugin hook runners (`transform_markdown`, `transform_html`,
+    /// `build_complete`), in `plugins.enabled` order.
+    wasm_plugins: Vec<crate::wasm::PluginRunner>,
 }
 
 /// A page a path names.
@@ -565,15 +568,70 @@ impl Site {
             visible.push(item);
         }
 
+        // Load enabled plugins BEFORE rendering pages so `transform_markdown`
+        // WASM hooks can transform item sources before Markdown -> HTML.
+        let mut injectors = Vec::new();
+        let mut wasm_plugins = Vec::new();
+        let links = crate::url::Resolver::new(&config, &kinds);
+        let info = crate::render::inject::SiteInfo {
+            title: &config.site.title,
+            description: &config.site.description,
+            base_url: &config.site.base_url,
+            language: &config.site.language,
+        };
+        let hook_site = crate::wasm::HookSite {
+            title: config.site.title.clone(),
+            description: config.site.description.clone(),
+            base_url: config.site.base_url.clone(),
+            language: config.site.language.clone(),
+        };
+        for id in &config.plugins.enabled {
+            let settings: BTreeMap<String, serde_json::Value> = config
+                .plugins
+                .settings
+                .get(id)
+                .map(|one| {
+                    one.iter()
+                        .map(|(key, value)| (key.clone(), crate::render::inject::json_of(value)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match crate::render::inject::Injector::new(root, id, &settings, &info, &links) {
+                Ok(Some(one)) => injectors.push(one),
+                Ok(None) => {}
+                Err(why) => {
+                    problems.push(why);
+                    continue;
+                }
+            }
+            match crate::wasm::PluginRunner::open(root, id, &settings, hook_site.clone()) {
+                Ok(Some(runner)) => wasm_plugins.push(runner),
+                Ok(None) => {}
+                Err(why) => problems.push(why),
+            }
+        }
+
         let words = theme.words();
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
         let mut pages: Vec<Page> = if visible.len() < 16 || workers <= 1 {
-            visible
-                .into_iter()
-                .map(|item| page(&config, &kinds, &prefix, style, words, build_year, item))
-                .collect()
+            let mut out = Vec::with_capacity(visible.len());
+            for item in visible {
+                let (p, hook_errs) = page(
+                    &config,
+                    &kinds,
+                    &prefix,
+                    style,
+                    words,
+                    build_year,
+                    &wasm_plugins,
+                    item,
+                );
+                problems.extend(hook_errs);
+                out.push(p);
+            }
+            out
         } else {
             let chunk_size = visible.len().div_ceil(workers);
             let mut chunks: Vec<Vec<Item>> = Vec::with_capacity(workers);
@@ -593,18 +651,31 @@ impl Site {
                         let config = &config;
                         let kinds = &kinds;
                         let prefix = &prefix;
+                        let wasm_plugins = &wasm_plugins;
                         s.spawn(move || {
                             chunk
                                 .into_iter()
                                 .map(|item| {
-                                    page(config, kinds, prefix, style, words, build_year, item)
+                                    page(
+                                        config,
+                                        kinds,
+                                        prefix,
+                                        style,
+                                        words,
+                                        build_year,
+                                        wasm_plugins,
+                                        item,
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         })
                     })
                     .collect();
                 for handle in handles {
-                    out.extend(handle.join().expect("page worker panicked"));
+                    for (p, hook_errs) in handle.join().expect("page worker panicked") {
+                        problems.extend(hook_errs);
+                        out.push(p);
+                    }
                 }
             });
             out
@@ -615,42 +686,9 @@ impl Site {
                 .cmp(&a.item.published_at)
                 .then_with(|| a.item.path.cmp(&b.item.path))
         });
-        // The order the files are read in, which is the order a build says
-        // what it could not read in.
-        problems.sort();
 
         let taxonomies = types::taxonomy_names(&kinds);
         let routes = routes(&pages, &kinds, &taxonomies, &config);
-
-        // The plugins, read after the site so that an injection can be told
-        // what the site is. A plugin that cannot be read is a problem for the
-        // build to say: a switch left on with nothing behind it is the one
-        // thing worse than a switch left off.
-        let mut injectors = Vec::new();
-        let links = crate::url::Resolver::new(&config, &kinds);
-        let info = crate::render::inject::SiteInfo {
-            title: &config.site.title,
-            description: &config.site.description,
-            base_url: &config.site.base_url,
-            language: &config.site.language,
-        };
-        for id in &config.plugins.enabled {
-            let settings: BTreeMap<String, serde_json::Value> = config
-                .plugins
-                .settings
-                .get(id)
-                .map(|one| {
-                    one.iter()
-                        .map(|(key, value)| (key.clone(), crate::render::inject::json_of(value)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            match crate::render::inject::Injector::new(root, id, &settings, &info, &links) {
-                Ok(Some(one)) => injectors.push(one),
-                Ok(None) => {}
-                Err(why) => problems.push(why),
-            }
-        }
         problems.sort();
 
         Ok(Site {
@@ -672,6 +710,7 @@ impl Site {
             next_due,
             problems,
             injectors,
+            wasm_plugins,
         })
     }
 
@@ -941,12 +980,13 @@ impl Site {
     fn not_found_injected(&self, path: &str, url: &str) -> String {
         // Credited first, injected second: the same order a found page is.
         let html = generated(self.not_found(path));
-        if self.injectors.is_empty() {
+        if self.injectors.is_empty() && self.wasm_plugins.iter().all(|p| !p.has_html) {
             return html;
         }
+        let permalink = self.absolute(url);
         let info = crate::render::inject::PageInfo {
             url,
-            permalink: self.absolute(url),
+            permalink: permalink.clone(),
             kind: "notFound",
             title: "",
             id: "",
@@ -958,23 +998,35 @@ impl Site {
         for injector in &self.injectors {
             match injector.apply(html.clone(), &info) {
                 Ok(one) => html = one,
-                // A page it could not draw is the page the theme drew: a
-                // missing page with half its code in it is worse than one
-                // with none.
                 Err(_err) => return html,
+            }
+        }
+        let hook_page = crate::wasm::HookPage {
+            url: url.to_owned(),
+            permalink,
+            kind: "notFound".to_owned(),
+            title: String::new(),
+            id: String::new(),
+            type_: String::new(),
+            params: BTreeMap::new(),
+            taxonomies: BTreeMap::new(),
+            published_at: None,
+        };
+        for plugin in &self.wasm_plugins {
+            if plugin.has_html {
+                match plugin.transform_html(&hook_page, &html) {
+                    Ok(one) => html = one,
+                    Err(_err) => return html,
+                }
             }
         }
         html
     }
 
-    /// A page with every enabled plugin's code in it.
-    ///
-    /// The page is told what it is -- home, single, a listing -- and what it is
-    /// a page of, which is what a plugin's own conditions are read against.
-    /// Nothing is done to a page when no plugin is enabled, so the cost of the
-    /// feature is paid only by a site that asked for it.
+    /// A page with every enabled plugin's code and `transform_html` hooks in it.
     fn injected(&self, html: String, route: &Route, path: &str) -> Result<String, String> {
-        if self.injectors.is_empty() {
+        let has_wasm_html = self.wasm_plugins.iter().any(|p| p.has_html);
+        if self.injectors.is_empty() && !has_wasm_html {
             return Ok(html);
         }
         let (kind, item) = match route {
@@ -984,35 +1036,177 @@ impl Site {
             Route::Term { .. } => ("term", None),
             Route::Single(at) => ("single", Some(*at)),
         };
-        let (url, title, id, type_, params, published_at) = match item {
+        let (url, title, id, type_, params, taxonomies, published_at) = match item {
             Some(at) => {
                 let page = &self.pages[at];
+                let tax: BTreeMap<String, Vec<String>> = page
+                    .item
+                    .taxonomies
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 (
                     page.url.as_str(),
                     page.item.title.as_str(),
                     page.item.id.as_str(),
                     page.item.kind.as_str(),
                     crate::render::inject::params_of(&page.item),
+                    tax,
                     page.item.published_at,
                 )
             }
-            None => (path, "", "", "", BTreeMap::new(), None),
+            None => (path, "", "", "", BTreeMap::new(), BTreeMap::new(), None),
         };
+        let permalink = self.absolute(url);
         let info = crate::render::inject::PageInfo {
             url,
-            permalink: self.absolute(url),
+            permalink: permalink.clone(),
             kind,
             title,
             id,
             type_,
-            params,
+            params: params.clone(),
             published_at,
         };
         let mut html = html;
         for injector in &self.injectors {
             html = injector.apply(html, &info)?;
         }
+        if has_wasm_html {
+            let hook_page = crate::wasm::HookPage {
+                url: url.to_owned(),
+                permalink,
+                kind: kind.to_owned(),
+                title: title.to_owned(),
+                id: id.to_owned(),
+                type_: type_.to_owned(),
+                params,
+                taxonomies,
+                published_at: published_at.map(|unix| {
+                    crate::render::time::instant(unix)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                }),
+            };
+            for plugin in &self.wasm_plugins {
+                if plugin.has_html {
+                    html = plugin.transform_html(&hook_page, &html)?;
+                }
+            }
+        }
         Ok(html)
+    }
+
+    /// Runs `build_complete` on every enabled WASM plugin declaring it and
+    /// returns the files emitted under `plugins/<id>/`.
+    pub(crate) fn run_build_complete(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        if self.wasm_plugins.iter().all(|p| !p.has_complete) {
+            return Ok(Vec::new());
+        }
+        let mut built_pages = Vec::with_capacity(self.routes.len());
+        let mut ordered: Vec<(String, crate::wasm::BuiltPage)> = Vec::new();
+        for route in self.routes.values() {
+            let (kind, url, title, page_ref) = match route {
+                Route::Home { page } => (
+                    "home",
+                    paginate(self.style, &self.home_url(), *page),
+                    self.listing_title("post"),
+                    None,
+                ),
+                Route::List { kind, page } => {
+                    let list = address(&self.prefix, self.style, &kind_slug_of(kind, &self.kinds));
+                    (
+                        "list",
+                        paginate(self.style, &list, *page),
+                        self.listing_title(kind),
+                        None,
+                    )
+                }
+                Route::Taxonomy { name } => (
+                    "taxonomy",
+                    address(&self.prefix, self.style, &term::slug(name)),
+                    self.taxonomy_title(name),
+                    None,
+                ),
+                Route::Term {
+                    taxonomy,
+                    term,
+                    page,
+                } => {
+                    let base = address(
+                        &self.prefix,
+                        self.style,
+                        &format!("{}/{}", term::slug(taxonomy), term),
+                    );
+                    (
+                        "term",
+                        paginate(self.style, &base, *page),
+                        self.term_name(taxonomy, term),
+                        None,
+                    )
+                }
+                Route::Single(at) => {
+                    let p = &self.pages[*at];
+                    ("single", p.url.clone(), p.item.title.clone(), Some(p))
+                }
+            };
+            let output = output_of(&self.prefix, self.style, &url);
+            let permalink = self.absolute(&url);
+            let (id, type_, params, taxonomies, published_at, excerpt, text) = match page_ref {
+                Some(p) => (
+                    p.item.id.clone(),
+                    p.item.kind.clone(),
+                    crate::render::inject::params_of(&p.item),
+                    p.item
+                        .taxonomies
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    p.item.published_at.map(|unix| {
+                        crate::render::time::instant(unix)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    }),
+                    p.excerpt.clone(),
+                    html_to_plain_text(&p.content),
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    None,
+                    String::new(),
+                    String::new(),
+                ),
+            };
+            ordered.push((
+                output,
+                crate::wasm::BuiltPage {
+                    page: crate::wasm::HookPage {
+                        url,
+                        permalink,
+                        kind: kind.to_owned(),
+                        title,
+                        id,
+                        type_,
+                        params,
+                        taxonomies,
+                        published_at,
+                    },
+                    excerpt,
+                    text,
+                },
+            ));
+        }
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        built_pages.extend(ordered.into_iter().map(|(_, p)| p));
+
+        let mut emitted = Vec::new();
+        for plugin in &self.wasm_plugins {
+            if plugin.has_complete {
+                emitted.extend(plugin.build_complete(&built_pages)?);
+            }
+        }
+        Ok(emitted)
     }
 
     /// A path on the site as an address a browser can be given from anywhere.
@@ -1181,15 +1375,19 @@ impl Site {
         if item.status == "draft" && item.published_at.is_none() {
             item.published_at = Some(now());
         }
-        let page = page(
+        let (page, hook_errs) = page(
             &self.config,
             &self.kinds,
             &self.prefix,
             self.style,
             self.theme.words(),
             self.build_year,
+            &self.wasm_plugins,
             item,
         );
+        if !hook_errs.is_empty() {
+            anyhow::bail!("{}", hook_errs.join("; "));
+        }
         // A saved item keeps the neighbours its place among the others gave it;
         // they come from where it sits, which editing its text does not move.
         let neighbors = match self
@@ -1597,7 +1795,9 @@ impl Page {
     }
 }
 
-/// Reads one item into the page it is.
+/// Reads one item into the page it is, running any enabled WASM
+/// `transform_markdown` hooks before Markdown -> HTML rendering.
+#[allow(clippy::too_many_arguments)]
 fn page(
     config: &Config,
     kinds: &[Kind],
@@ -1605,15 +1805,55 @@ fn page(
     style: Style,
     words: &Words,
     build_year: i32,
+    wasm_plugins: &[crate::wasm::PluginRunner],
     item: Item,
-) -> Page {
+) -> (Page, Vec<String>) {
     let kind = kinds
         .iter()
         .find(|kind| kind.kind == item.kind)
         .cloned()
         .unwrap_or_default();
-    let rendered = markdown::render(&item.body, &config.markdown);
-    let skim = kite_site::skim::skim(&item.body);
+    let url = address(prefix, style, &expand(&kind.route, &kind.kind, &item.slug));
+
+    let mut source = item.body.clone();
+    let mut hook_errs = Vec::new();
+    if wasm_plugins.iter().any(|p| p.has_markdown) {
+        let base = config.site.base_url.trim_end_matches('/');
+        let permalink = if base.is_empty() {
+            url.clone()
+        } else {
+            format!("{base}{url}")
+        };
+        let hook_page = crate::wasm::HookPage {
+            url: url.clone(),
+            permalink,
+            kind: "single".to_owned(),
+            title: item.title.clone(),
+            id: item.id.clone(),
+            type_: item.kind.clone(),
+            params: crate::render::inject::params_of(&item),
+            taxonomies: item
+                .taxonomies
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            published_at: item.published_at.map(|unix| {
+                crate::render::time::instant(unix)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            }),
+        };
+        for plugin in wasm_plugins {
+            if plugin.has_markdown {
+                match plugin.transform_markdown(&hook_page, &source) {
+                    Ok(rewritten) => source = rewritten,
+                    Err(err) => hook_errs.push(err),
+                }
+            }
+        }
+    }
+
+    let rendered = markdown::render(&source, &config.markdown);
+    let skim = kite_site::skim::skim(&source);
     let words_in_body = skim.words;
     let minutes = reading_time(skim.words, skim.cjk);
     let date = item.published_at.map(|unix| {
@@ -1624,7 +1864,6 @@ fn page(
             build_year,
         )
     });
-    let url = address(prefix, style, &expand(&kind.route, &kind.kind, &item.slug));
     let terms = item
         .taxonomies
         .iter()
@@ -1637,20 +1876,115 @@ fn page(
         })
         .collect();
 
-    Page {
-        excerpt: summary_of(&item).unwrap_or_else(|| skim.excerpt.clone()),
-        skim_excerpt: skim.excerpt,
-        content: rendered.html,
-        toc: rendered.toc,
-        date,
-        words: words_in_body,
-        minutes,
-        terms,
-        output: output_of(prefix, style, &url),
-        url,
-        item,
-        kind,
+    (
+        Page {
+            excerpt: summary_of(&item).unwrap_or_else(|| skim.excerpt.clone()),
+            skim_excerpt: skim.excerpt,
+            content: rendered.html,
+            toc: rendered.toc,
+            date,
+            words: words_in_body,
+            minutes,
+            terms,
+            output: output_of(prefix, style, &url),
+            url,
+            item,
+            kind,
+        },
+        hook_errs,
+    )
+}
+
+/// Strips HTML tags from rendered body markup to produce plain text (a block to
+/// a line) for `build_complete` plugins such as site search indexers.
+fn html_to_plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut chars = html.chars().peekable();
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    let mut skip_depth = 0usize;
+
+    while let Some(c) = chars.next() {
+        if in_tag {
+            if c == '>' {
+                in_tag = false;
+                let tag = tag_buf.trim().to_ascii_lowercase();
+                let name = tag.split_whitespace().next().unwrap_or("");
+                if matches!(name, "script" | "style") {
+                    skip_depth += 1;
+                } else if matches!(name, "/script" | "/style") {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if skip_depth == 0
+                    && matches!(
+                        name,
+                        "/p" | "/h1"
+                            | "/h2"
+                            | "/h3"
+                            | "/h4"
+                            | "/h5"
+                            | "/h6"
+                            | "/li"
+                            | "/blockquote"
+                            | "/pre"
+                            | "/tr"
+                            | "br"
+                            | "br/"
+                    )
+                    && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                }
+                tag_buf.clear();
+            } else {
+                tag_buf.push(c);
+            }
+            continue;
+        }
+        if c == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            continue;
+        }
+        if skip_depth > 0 {
+            continue;
+        }
+        if c == '&' {
+            let mut entity = String::new();
+            while let Some(&nc) = chars.peek() {
+                if nc == ';' || entity.len() >= 10 {
+                    if nc == ';' {
+                        chars.next();
+                    }
+                    break;
+                }
+                if !nc.is_ascii_alphanumeric() && nc != '#' {
+                    break;
+                }
+                entity.push(nc);
+                chars.next();
+            }
+            match entity.as_str() {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" | "#34" => out.push('"'),
+                "apos" | "#39" => out.push('\''),
+                "nbsp" => out.push(' '),
+                "#43" => out.push('+'),
+                other => {
+                    out.push('&');
+                    out.push_str(other);
+                }
+            }
+        } else {
+            out.push(c);
+        }
     }
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Whether an item is on the site at that instant.

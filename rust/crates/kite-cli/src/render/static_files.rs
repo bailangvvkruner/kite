@@ -217,7 +217,15 @@ impl Site {
             if name != theme::BUILTIN {
                 let dir = self.root().join(theme).join(name);
                 roots.push(Root::Plain(dir.join("static")));
-                roots.push(Root::Under(dir.join("assets"), "assets"));
+                roots.push(Root::Under(dir.join("assets"), "assets".to_owned()));
+            }
+            for id in &self.config().plugins.enabled {
+                let assets = self
+                    .root()
+                    .join(crate::plugin::DIR)
+                    .join(id)
+                    .join(crate::plugin::ASSETS);
+                roots.push(Root::Under(assets, format!("{}/{id}", crate::plugin::DIR)));
             }
             roots
         })
@@ -265,16 +273,19 @@ pub(crate) enum Root {
     /// The root itself.
     Plain(PathBuf),
     /// A root whose contents are published under a prefix, as a theme's
-    /// `assets/` is.
-    Under(PathBuf, &'static str),
+    /// `assets/` or a plugin's `plugins/<id>/` is.
+    Under(PathBuf, String),
 }
 
 impl Root {
     fn join(&self, rel: &str) -> PathBuf {
         match self {
             Root::Plain(dir) => join(dir, rel),
-            Root::Under(dir, prefix) => match rel.strip_prefix(*prefix) {
-                Some(rest) => join(dir, rest.trim_start_matches('/')),
+            Root::Under(dir, prefix) => match rel
+                .strip_prefix(prefix.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(rest) => join(dir, rest),
                 // Named under another prefix, this root has nothing to say.
                 None => PathBuf::new(),
             },

@@ -8642,3 +8642,12 @@ registry（两处 `:latest` 会各自漂移，和 D355 同一类问题）。
     - **归档解包升级（`archive::unpack_archive`）**：零新增 crate（复用已有 `flate2`），新增 POSIX USTAR + GNU LongName + PAX UTF-8 长路径 `.tar` / `.tar.gz` / `.tgz` 解析，并支持单层嵌套归档（兼容 Docker 卷导出的 `posts.tar.gz.tar`）。
     - **导入升级（`POST /api/v1/import?kind=&restore_config=&conflict=`）**：自动剥离 `data/` 等外层目录、按 `content/<dir>/` 路由全部内容类型、对原生 Kite Markdown 字节级无损保留 front matter（含 `id`/`slug`/`created_at`/`published_at`/`deleted_at`/`aliases`/注释），支持 `restore_config` 校验并还原 `kite.yaml` + `static/` + `themes/` + `plugins/`（绝不覆盖 `.kite/` 密码）和 `conflict=skip|overwrite|rename`。
     - **Web Studio UI**：`/admin/deploy` 页「导出 zip」卡片拆分为「导出搬家备份包（Markdown + 配置）」与「导出静态网站（HTML zip）」，新增并列「导入 / 还原」标签页（与 `/admin/content/$kind` 共用 `ImportPanel`）。
+
+265. **S103 修复多次访问卡死（SSE 连接耗尽）+ 完整纯 Rust WASM 插件运行时（D396–D397）**：
+    - **根因定位与修复（`reload.rs`，D396）**：用户在 `http://192.168.10.183:1717` 多次打开/跳转页面后站点完全无响应，排查为每个页面注入的 `new EventSource("/_kite/reload")` 在页面切后台/跳转时从未 `close()`，在 HTTP/1.1 明文端口下迅速耗尽 Chrome 的单源 6 连接上限，同时服务端 `Events::poll_next` 在每次 `Poll::Pending` 时 `tokio::spawn(sleep_until(...))` 泄漏孤立任务且 `Hub::subscribe` 从不清理已断开的发送端。现已在客户端监听 `visibilitychange`/`pagehide`/`pageshow`/`beforeunload` 立即释放/按需重连 `EventSource`，服务端改为持有单个 `Pin<Box<Sleep>>` 并在 `subscribe`/`broadcast` 清理已关闭连接。
+    - **Web Studio 外链防盗链图片修复（`web/index.html`）**：加入 `<meta name="referrer" content="same-origin" />`，使外链图床（如 `r2.lovelyy.eu.org`）在 Studio 编辑器预览中也不再因带局域网 `Referer` 被 403。
+    - **完整 WASM 插件系统（`crates/kite-cli/src/wasm.rs`，D397）**：
+      - 引入纯 Rust 解释器 `wasmi = "2"`（`features = ["std", "validate", "simd", "auto-dispatch", "deterministic"]`，仅增 9 个轻量纯 Rust crate，零 C 依赖，兼容 Alpine 静态 musl amd64/arm64）。
+      - 实现 Extism v1 Host ABI（`extism:host/env` 全套内存/输入输出/错误/配置/变量/日志，拒绝 `http_request`）+ 确定性沙箱 WASI preview1（`clock_time_get` 实时返回 `0`、单调时钟返回 `1` 满足 Go `nanotime != 0`，SplitMix64 固定种子 `random_get`，无文件系统预打开目录，捕获 `stderr` 用于诊断报错），64 MiB 内存与主机分配上限 + `wasmi` fuel 计量防死循环 + SHA-256 模块编译缓存与线程安全实例池。
+      - 完整接入 3 个 Kite 钩子（`transform_markdown`、`transform_html`、`build_complete` 含 `within()` 路径逃逸拦截）、`plugin::open`/`installable` 的 `plugin.wasm` 编译与导出校验、`kite build` 发布 `plugins/<id>/assets/` 与 `build_complete` 产出文件，以及实时预览 `Site::static_file`/`Site::extra` 同步提供插件资源与 `build_complete` 产物。
+      - 已通过真实 Go 1.27 编译的 `internal/plugin/testguest`（`GOOS=wasip1 GOARCH=wasm`，4.49 MB `extism/go-pdk` 模块）全量端到端验证（`transform_markdown`、`transform_html`、`build_complete`、8 线程并发、跨次构建字节级确定性、`escape`/`fail`/`fetch`/`spin` 沙箱拦截）。

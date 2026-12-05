@@ -115,6 +115,7 @@ mod openapicmd;
 mod origin;
 mod ping;
 mod version;
+mod wasm;
 mod web;
 mod wire;
 mod wordcount;
