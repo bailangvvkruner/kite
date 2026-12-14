@@ -6,7 +6,8 @@ import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 
-import { sourceBlocks, type Block } from "@/components/editor/scrollSync";
+import { sourceBlocks } from "@/components/editor/sourceBlocks";
+import type { Block } from "@/components/editor/scrollSync";
 
 /** What the page can ask of the source view. */
 export interface SourceHandle {
@@ -82,9 +83,15 @@ export function SourceEditor({ value, onChange, placeholder, onDropFiles, onExit
   const ready = useRef(onReady);
   ready.current = onReady;
   const exitTop = useRef(onExitTop);
-  exitTop.current = onExitTop;
-  // The last text handed out, which is what a value prop is compared against.
+  // The last text handed out, which is what a value prop is compared against,
+  // and the few before it: the page takes what is typed every so often, so it
+  // may hand back one of them a moment after the next was sent.
   const emitted = useRef(value);
+  const handed = useRef<string[]>([value]);
+  const hand = (text: string) => {
+    emitted.current = text;
+    handed.current = [...handed.current.slice(-7), text];
+  };
 
   useEffect(() => {
     if (!host.current) return;
@@ -118,7 +125,7 @@ export function SourceEditor({ value, onChange, placeholder, onDropFiles, onExit
           EditorView.updateListener.of((update) => {
             if (!update.docChanged) return;
             if (update.transactions.some((tr) => tr.annotation(loaded))) return;
-            emitted.current = update.state.doc.toString();
+            hand(update.state.doc.toString());
             emit.current(emitted.current);
           }),
           theme,
@@ -151,15 +158,16 @@ export function SourceEditor({ value, onChange, placeholder, onDropFiles, onExit
 
   // Replaced only when it differs, so typing never moves the cursor. A
   // difference of surrounding blank lines is the store's own tidying of what
-  // was just sent, not a new document.
+  // was just sent, not a new document, and a text this view wrote itself is the
+  // page catching up rather than a document to put back.
   useEffect(() => {
     const editor = view.current;
     if (!editor || value === emitted.current) return;
-    if (value.trim() === emitted.current.trim()) {
+    if (value.trim() === emitted.current.trim() || handed.current.includes(value)) {
       emitted.current = value;
       return;
     }
-    emitted.current = value;
+    hand(value);
     editor.dispatch({
       changes: { from: 0, to: editor.state.doc.length, insert: value },
       annotations: loaded.of(true),

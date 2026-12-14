@@ -126,7 +126,10 @@ export function extensions(env: Env) {
     }),
     PlainParagraph,
     HorizontalRule,
-    HighlightedCode.configure({ lowlight, defaultLanguage: null, labels: () => env.labels() }),
+    // A block whose fence names no language stays plain: left to guess, the
+    // highlighter runs every language it has over the block, and an article of
+    // command snippets is two dozen such blocks to draw before the first paint.
+    HighlightedCode.configure({ lowlight, defaultLanguage: "plaintext", labels: () => env.labels() }),
     RelativeImage.configure({ base: env.base, home: env.home }),
     // The drop zone the toolbar's image button puts in. It is never saved:
     // it has no markdown, and it becomes an image once the file is up.

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChainedCommands, Editor } from "@tiptap/react";
 import {
   CaretLeftIcon,
@@ -52,7 +52,7 @@ import { RichEditor } from "@/components/editor/RichEditor";
 import { ShipButton } from "@/components/editor/ShipButton";
 import { renderedBlocks, useScrollSync } from "@/components/editor/scrollSync";
 import type { SlashItem } from "@/components/editor/SlashMenu";
-import { SourceEditor, type SourceHandle } from "@/components/editor/SourceEditor";
+import type { SourceHandle } from "@/components/editor/SourceEditor";
 import { BlockquoteIcon } from "@/components/tiptap-icons/blockquote-icon";
 import { CodeBlockIcon } from "@/components/tiptap-icons/code-block-icon";
 import { HeadingFourIcon } from "@/components/tiptap-icons/heading-four-icon";
@@ -73,6 +73,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import "@/styles/_variables.scss";
 import "@/styles/_keyframe-animations.scss";
 import "@/components/editor/editor.scss";
+
+/** How long a body being typed waits before the page is told of it. */
+const bodyPause = 200;
+
+// The source view is CodeMirror and its languages, which only an author who
+// opens it needs: fetched then, so the page that stays in the visual editor
+// does not carry them.
+const SourceEditor = lazy(() =>
+  import("@/components/editor/SourceEditor").then((module) => ({ default: module.SourceEditor })),
+);
 
 export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
   const { t, locale } = useI18n();
@@ -133,6 +143,49 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
   const dirty = useRef(false);
   dirty.current = item.dirty;
 
+  // Typing hands the body over every so often rather than on every key: the
+  // page redraws whole for a new body, and redrawing it under each keystroke
+  // is what made a long article feel heavy. A burst of typing starts by handing
+  // over what has been typed at once, so the save button, the shortcut and the
+  // save that may be in flight all see it, and the rest follows together.
+  // Whatever reads the body asks for what is waiting first.
+  const pendingBody = useRef<string | null>(null);
+  const bodyTimer = useRef<number | undefined>(undefined);
+  const handedAt = useRef(0);
+  const commitBody = useRef(item.edit);
+  commitBody.current = item.edit;
+  const flushBody = useCallback(() => {
+    window.clearTimeout(bodyTimer.current);
+    const body = pendingBody.current;
+    if (body === null) return;
+    pendingBody.current = null;
+    handedAt.current = Date.now();
+    commitBody.current({ body });
+  }, []);
+  const editBody = useCallback(
+    (body: string) => {
+      pendingBody.current = body;
+      window.clearTimeout(bodyTimer.current);
+      if (Date.now() - handedAt.current >= bodyPause) {
+        flushBody();
+        return;
+      }
+      bodyTimer.current = window.setTimeout(flushBody, bodyPause);
+    },
+    [flushBody],
+  );
+  // A page that is hidden or left takes the last keystrokes with it.
+  useEffect(() => {
+    const flush = () => flushBody();
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", flush);
+      flushBody();
+    };
+  }, [flushBody]);
+
   // Work that is not saved is asked about before anything navigates away.
   // It is kept in this browser too, so a session that ends can go to the
   // sign-in form without losing it.
@@ -160,6 +213,8 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
     }
     if (!item.autosaves) return;
     let cancelled = false;
+    // What is still being typed goes out with the save.
+    flushBody();
     void item.save().then((saved) => {
       if (cancelled) return;
       if (saved) guard.discard();
@@ -201,7 +256,12 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
     setMode(found.length > 0 ? "source" : preferredMode());
   }, [id, item.status]);
 
-  const save = item.save;
+  // A save starts with what is still being typed, so the body in it is the one
+  // on screen and not the one the page was last told of.
+  const save = useCallback(async () => {
+    flushBody();
+    return item.save();
+  }, [flushBody, item.save]);
 
   // Read through a ref so the listener is not rebound on every keystroke.
   const saveRef = useRef(save);
@@ -210,7 +270,8 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key.toLowerCase() === "s" && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
-        if (dirty.current) void saveRef.current();
+        // What is still being typed counts as a change to save.
+        if (dirty.current || pendingBody.current !== null) void saveRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -336,8 +397,11 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
 
   const switchMode = (next: Mode) => {
     if (next === mode) return;
+    // What is still being typed is the text the other view opens with.
+    const text = pendingBody.current ?? body.current;
+    flushBody();
     if (next === "visual") {
-      const found = losses(body.current);
+      const found = losses(text);
       if (found.length > 0) {
         setSwitching(found);
         return;
@@ -668,7 +732,7 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
               {mode === "visual" ? (
                 <RichEditor
                   value={draft.body}
-                  onChange={(body) => item.edit({ body })}
+                  onChange={editBody}
                   placeholder={{ empty: t("editor.bodyPlaceholder"), line: t("editor.slashHint") }}
                   base={item.base?.url}
                   home={home}
@@ -685,17 +749,26 @@ export function EditorPage({ id, kind }: { id: string | null; kind: string }) {
                   editable={writable}
                 />
               ) : (
-                <SourceEditor
-                  value={draft.body}
-                  onChange={(body) => item.edit({ body })}
-                  placeholder={t("editor.bodyPlaceholder")}
-                  onDropFiles={writable ? attach : undefined}
-                  onExitTop={aboveText}
-                  readOnly={!writable}
-                  onReady={(handle) => {
-                    source.current = handle;
-                  }}
-                />
+                <Suspense
+                  fallback={
+                    <div className="flex items-center justify-center gap-2 py-24 text-sm text-muted-foreground">
+                      <Spinner />
+                      {t("editor.loading")}
+                    </div>
+                  }
+                >
+                  <SourceEditor
+                    value={draft.body}
+                    onChange={editBody}
+                    placeholder={t("editor.bodyPlaceholder")}
+                    onDropFiles={writable ? attach : undefined}
+                    onExitTop={aboveText}
+                    readOnly={!writable}
+                    onReady={(handle) => {
+                      source.current = handle;
+                    }}
+                  />
+                </Suspense>
               )}
             </div>
           </div>

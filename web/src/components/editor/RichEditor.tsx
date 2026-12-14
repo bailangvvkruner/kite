@@ -72,8 +72,15 @@ export function RichEditor({
   latest.current = current;
 
   const instance = useRef<Editor | null>(null);
-  // The last markdown handed out, which is what a value prop is compared against.
+  // The last markdown handed out, which is what a value prop is compared
+  // against, and the few before it: the page takes what is typed every so
+  // often, so it may hand back one of them a moment after the next was sent.
   const emitted = useRef(value);
+  const handed = useRef<string[]>([value]);
+  const hand = (markdown: string) => {
+    emitted.current = markdown;
+    handed.current = [...handed.current.slice(-7), markdown];
+  };
   // keep writes the blocks an edit left alone as the body has them.
   const keep = useRef<(fresh: string) => string>((fresh) => fresh);
   const follow = (editor: Editor, markdown: string) => {
@@ -159,7 +166,7 @@ export function RichEditor({
       // appends an empty paragraph to a body that does not end in one on the
       // first click, and that alone must not mark the item changed.
       if (!transaction.docChanged) return;
-      emitted.current = keep.current(editor.getMarkdown());
+      hand(keep.current(editor.getMarkdown()));
       latest.current.onChange(emitted.current);
     },
   });
@@ -180,14 +187,15 @@ export function RichEditor({
 
   // Replaced only when it differs, so typing never moves the cursor. A
   // difference of surrounding blank lines is the store's own tidying of what
-  // was just sent, not a new document.
+  // was just sent, not a new document, and a value this editor wrote itself is
+  // the page catching up rather than a document to put back.
   useEffect(() => {
     if (value === emitted.current) return;
-    if (value.trim() === emitted.current.trim()) {
+    if (value.trim() === emitted.current.trim() || handed.current.includes(value)) {
       emitted.current = value;
       return;
     }
-    emitted.current = value;
+    hand(value);
     editor.commands.setContent(value, { contentType: "markdown", emitUpdate: false });
     follow(editor, value);
   }, [editor, value]);

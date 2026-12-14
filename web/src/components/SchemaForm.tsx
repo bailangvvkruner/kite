@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useRef, useState, type ReactNode } from "react";
 import { UploadSimpleIcon, ArrowCounterClockwiseIcon, XIcon } from "@phosphor-icons/react";
 
 import type { Field } from "@/api/client";
@@ -22,10 +22,16 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { CodeField } from "@/components/CodeField";
 import { ColorField } from "@/components/ColorField";
 import { DateTimePicker } from "@/components/DateTimePicker";
 import { RepeatField } from "@/components/RepeatField";
+
+// A code field is CodeMirror and its language packages. Most forms have none,
+// and the ones that do can wait the moment it takes to fetch them, so the
+// editor and the settings pages that never show one do not carry them.
+const CodeField = lazy(() =>
+  import("@/components/CodeField").then((module) => ({ default: module.CodeField })),
+);
 
 /** What an image field needs to take a file: somewhere to put it. */
 export interface Uploads {
@@ -202,13 +208,15 @@ function FieldRow({
           onChange={(event) => onChange(event.target.value)}
         />
       ) : field.type === "code" ? (
-        <CodeField
-          id={id}
-          value={asString(value)}
-          language={field.language}
-          placeholder={field.placeholder}
-          onChange={onChange}
-        />
+        <Suspense fallback={<div className="h-32 animate-pulse rounded-md border bg-muted/40" aria-hidden />}>
+          <CodeField
+            id={id}
+            value={asString(value)}
+            language={field.language}
+            placeholder={field.placeholder}
+            onChange={onChange}
+          />
+        </Suspense>
       ) : field.type === "select" ? (
         <Select value={asString(value)} onValueChange={(next) => next && onChange(next)}>
           <SelectTrigger id={id} className="w-full">
